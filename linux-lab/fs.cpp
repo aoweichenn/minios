@@ -29379,6 +29379,58 @@ bool cgroup_io_delegation_checks() {
            cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX);
 }
 
+bool cgroup_writeback_count(const char* path, decltype(UINT64_C(0))& writes) {
+    constexpr auto MINIOS_LAB_FS_WRITEBACK_STAT_BYTES = 256;
+    constexpr char MINIOS_LAB_FS_WRITEBACK_IOS_KEY[] = " wios=";
+    char text[MINIOS_LAB_FS_WRITEBACK_STAT_BYTES]{};
+    auto length = sizeof(text);
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    const auto* const key = strstr(text, MINIOS_LAB_FS_WRITEBACK_IOS_KEY);
+    if (!key) {
+        return false;
+    }
+    const auto* const first = key + sizeof(MINIOS_LAB_FS_WRITEBACK_IOS_KEY) - 1;
+    const auto* const end = strchr(first, ' ');
+    return end && parse_u64_token(first, end - first, writes);
+}
+
+bool cgroup_writeback_after_exit(decltype(STDIN_FILENO) fd) {
+    constexpr char MINIOS_LAB_FS_WRITEBACK_INITIAL[] = "a";
+    constexpr char MINIOS_LAB_FS_WRITEBACK_DIRTY[] = "b";
+    constexpr char MINIOS_LAB_FS_WRITEBACK_SELF[] = "0\n";
+    if (!write_text(fd, MINIOS_LAB_FS_WRITEBACK_INITIAL) || fsync(fd) != 0) {
+        return false;
+    }
+    if (lseek(fd, 0, SEEK_SET) != 0) {
+        return false;
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, MINIOS_LAB_FS_WRITEBACK_SELF)) {
+            _exit(1);
+        }
+        _exit(write_text(fd, MINIOS_LAB_FS_WRITEBACK_DIRTY) ? 0 : 1);
+    }
+    if (!waited_child_ok(child)) {
+        return false;
+    }
+    auto before = UINT64_C(0);
+    auto after = UINT64_C(0);
+    auto parent = UINT64_C(0);
+    if (!cgroup_writeback_count(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT, before) || fsync(fd) != 0) {
+        return false;
+    }
+    if (!cgroup_writeback_count(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT, after) || after != before + 1) {
+        return false;
+    }
+    return cgroup_writeback_count(MINIOS_LAB_FS_CGROUP_PARENT_IO_STAT, parent) && parent == after;
+}
+
 bool cgroup_io_limit_checks() {
     constexpr char MINIOS_LAB_FS_CGROUP_IO_CONFIG[] = "0:1 rbps=4096 wbps=131072 riops=12 wiops=32\n";
     constexpr char MINIOS_LAB_FS_CGROUP_IO_PARTIAL[] = "0:1 rbps=max wbps=131072 riops=max wiops=32\n";
@@ -29478,7 +29530,20 @@ bool cgroup_io_limit_checks() {
     const auto elapsed_us = (finish.tv_sec - start.tv_sec) * MINIOS_LAB_FS_CGROUP_IO_US_PER_SECOND +
                             (finish.tv_nsec - start.tv_nsec) / MINIOS_LAB_FS_CGROUP_IO_NS_PER_US;
     const auto minimum_us = writes * MINIOS_LAB_FS_CGROUP_IO_US_PER_SECOND / MINIOS_LAB_FS_CGROUP_IO_WRITES_PER_SECOND;
-    return elapsed_us >= 0 && static_cast<uint64_t>(elapsed_us) + MINIOS_LAB_FS_CGROUP_IO_TICK_US >= minimum_us;
+    if (elapsed_us < 0 || static_cast<uint64_t>(elapsed_us) + MINIOS_LAB_FS_CGROUP_IO_TICK_US < minimum_us) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_WRITEBACK_PROBE_PATH[] = "/mnt/abi-writeback";
+    constexpr mode_t MINIOS_LAB_FS_WRITEBACK_PROBE_MODE = 0600;
+    const auto fd =
+        open(MINIOS_LAB_FS_WRITEBACK_PROBE_PATH, O_CREAT | O_EXCL | O_RDWR, MINIOS_LAB_FS_WRITEBACK_PROBE_MODE);
+    if (fd < 0) {
+        return false;
+    }
+    const auto attributed = cgroup_writeback_after_exit(fd);
+    const auto closed = close(fd);
+    const auto removed = unlink(MINIOS_LAB_FS_WRITEBACK_PROBE_PATH);
+    return attributed && !closed && !removed;
 }
 
 // The reference image has PSI disabled. Use fresh groups without delegated

@@ -815,9 +815,9 @@ usize shrink_inactive_list(usize target_reclaim) {
     return reclaimed;
 }
 
-static usize reclaim_files(usize budget) {
+static usize reclaim_files(usize budget, u64& retry_us) {
     const auto count = fs::page_cache::stats().cached_pages;
-    return fs::page_cache::shrink_lru(count > budget ? count - budget : 0);
+    return fs::page_cache::shrink_lru(count > budget ? count - budget : 0, &retry_us);
 }
 
 static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages) {
@@ -851,6 +851,25 @@ usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages) {
     return group ? reclaim_batch(group, nullptr, target_pages) : 0;
 }
 
+static void retry_writeback(u64 deadline_us) {
+    constexpr u64 MINIOS_MM_RECLAIM_IO_TICK_US =
+        arch::timer::MINIOS_ARCH_TIMER_MICROSECONDS_PER_SECOND / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    constexpr u64 MINIOS_MM_RECLAIM_IO_RECHECK_TICKS = 10;
+    const auto now_us = arch::timer::microseconds();
+    if (now_us < deadline_us) {
+        const auto ticks = (deadline_us - now_us - 1) / MINIOS_MM_RECLAIM_IO_TICK_US + 1;
+        const auto delay = ticks < MINIOS_MM_RECLAIM_IO_RECHECK_TICKS ? ticks : MINIOS_MM_RECLAIM_IO_RECHECK_TICKS;
+        sched::WaitEntry entry{};
+        sched::prepare_to_wait(g_reclaim_wait, &entry);
+        if (!g_reclaim_requested.load()) {
+            sched::schedule_sleep_until(arch::timer::ticks() + delay);
+        }
+        sched::finish_wait(g_reclaim_wait, &entry);
+    }
+    // The deadline is only a hint; re-read the group limits on the next pass.
+    g_reclaim_requested.store(true);
+}
+
 static void reclaim_worker(void*) {
     for (;;) {
         // Consume the request atomically. Any notification after this point
@@ -862,8 +881,12 @@ static void reclaim_worker(void*) {
         }
         // 单次唤醒的总预算有上限，全部被引用或写回失败时立即休眠。
         for (usize pass = 0; pass < 8 && buddy::stats().free_pages < g_wmark_high; ++pass) {
-            const auto count = reclaim_files(MINIOS_MM_RECLAIM_BATCH_PAGES);
+            u64 retry_us = 0;
+            const auto count = reclaim_files(MINIOS_MM_RECLAIM_BATCH_PAGES, retry_us);
             if (!count) {
+                if (retry_us) {
+                    retry_writeback(retry_us);
+                }
                 break;
             }
             g_background_pages.fetch_add(count);

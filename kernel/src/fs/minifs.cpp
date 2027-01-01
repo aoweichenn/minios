@@ -2213,6 +2213,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .readdir = mini_readdir,
     .read_page = mini_read_page,
     .write_page = mini_write_page,
+    .block_writeback = true,
     .truncate = mini_truncate,
     .replace = mini_replace,
     .set_metadata = mini_set_metadata,

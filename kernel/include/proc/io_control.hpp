@@ -114,6 +114,9 @@ public:
     [[nodiscard]] u64 generation() const { return this->generation_; }
     void configure(const IoLimits& limits);
     [[nodiscard]] u64 reserve(const IoUsage& usage, u64 now_us);
+    // A MiniFS writeback can require both metadata reads and data writes.
+    // Earliest start after all four existing reservations, zero if unused.
+    [[nodiscard]] u64 writeback_ready_us() const;
 
 private:
     IoLimits limits_{};

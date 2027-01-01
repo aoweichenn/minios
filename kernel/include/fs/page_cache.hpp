@@ -2,12 +2,17 @@
 
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
+#include <lib/owner.hpp>
 #include <lib/types.hpp>
 #include <sync/spinlock.hpp>
 
-namespace proc::container {
+namespace proc {
+struct Cgroup;
+namespace container {
 class MemoryReclaim;
-}
+void destroy_cgroup(Cgroup* group);
+}  // namespace container
+}  // namespace proc
 namespace fs {
 
 struct Inode;
@@ -24,6 +29,9 @@ struct CachedPage {
     bool writing = false;
     bool invalidated = false;  // 摘链后等待正在同步或读取的调用者归还引用。
     u32 refcount = 0;
+    // First dirtier of the current interval, guarded by the page cache lock.
+    // A writeback attempt takes this reference and returns it on retry.
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> writeback_group{nullptr};
     lib::ListHead inode_link{};  // Linked into inode->page_cache_list
     lib::ListHead lru_link{};    // Linked into global LRU eviction list
 };
@@ -83,7 +91,9 @@ void discard_inode(Inode* inode);
 
 // Best-effort LRU eviction down to target_pages. A thread marked as an
 // I/O flusher may only detach clean, unpinned pages in either reclaim API.
-usize shrink_lru(usize target_pages);
+// If supplied, retry_us receives the earliest monotonic deadline among
+// rate-limited dirty candidates, or zero. Never sleep under the cache lock.
+usize shrink_lru(usize target_pages, u64* retry_us = nullptr);
 /// Run the current reclaim pass over at most one LRU of candidates. Borrow
 /// the scan; writeback may block. Return the number evicted, up to budget_pages.
 usize reclaim_pages(proc::container::MemoryReclaim& scan, usize budget_pages);

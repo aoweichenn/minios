@@ -225,6 +225,8 @@ struct Task {
     arch::CpuMask requested_cpus{};  // Empty until the first sched_setaffinity.
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
+    // Current thread only. Borrowed for a synchronous write_page callback.
+    proc::Cgroup* writeback_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     // 只影响设置计数的任务，迁核后继续计数，不消耗其他核的分配机会。
     struct AllocationFault {

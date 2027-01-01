@@ -1,4 +1,5 @@
 #include <arch/address.hpp>
+#include <arch/timer.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -80,8 +81,34 @@ void clear_page_index_locked(Inode& inode) {
 #endif
 }
 
+proc::Cgroup* pin_dirty_group() {
+    const auto* const task = sched::current();
+    if (!task) {
+        return proc::container::root_cgroup();
+    }
+    sync::IrqLockGuard membership(task->cgroup_membership_lock);
+    auto* const group = task->cgroup ? task->cgroup : proc::container::root_cgroup();
+    proc::container::get_cgroup(group);
+    return group;
+}
+
+class WritebackScope {
+public:
+    explicit WritebackScope(proc::Cgroup* owner) : task_(*sched::current()), previous_(this->task_.writeback_group) {
+        this->task_.writeback_group = owner;
+    }
+    ~WritebackScope() { this->task_.writeback_group = this->previous_; }
+    WritebackScope(const WritebackScope&) = delete;
+    WritebackScope& operator=(const WritebackScope&) = delete;
+
+private:
+    sched::Task& task_;
+    proc::Cgroup* previous_;
+};
+
 bool writeback_page_unlocked(CachedPage* cp) {
     auto* const inode = cp->inode;
+    decltype(cp->writeback_group) owner(nullptr);
     sync::IrqLockGuard writer(inode->writeback_lock);
     {
         sync::IrqLockGuard guard(g_pc_lock);
@@ -96,6 +123,7 @@ bool writeback_page_unlocked(CachedPage* cp) {
         }
         cp->writing = true;
         cp->dirty = false;
+        owner.reset(cp->writeback_group.release());
         --g_dirty_pages;
     }
     // 安装可写共享映射也经过写回锁。撤销所有已有写权限后，写回期间页内容稳定。
@@ -106,6 +134,7 @@ bool writeback_page_unlocked(CachedPage* cp) {
     const auto* const page = mm::buddy::pa_to_page(cp->data_pa);
     const auto charged = page->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK;
     proc::container::AllocationScope allocation(charged ? page->slab.owner : nullptr);
+    const WritebackScope writeback(owner.get());
     const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
@@ -113,6 +142,7 @@ bool writeback_page_unlocked(CachedPage* cp) {
         record_error_locked(*inode);
         if (!cp->invalidated && !cp->dirty) {
             cp->dirty = true;
+            cp->writeback_group.reset(owner.release());
             ++g_dirty_pages;
         }
         return false;
@@ -127,6 +157,8 @@ bool pin_cached_inode(Inode* inode) {
     while (refs && refs < UINT32_MAX) {
         const auto pinned = inode->refcount.compare_exchange_weak(refs, refs + 1);
         if (pinned) {
+            // Match inode_put_ref on both failed and successful eviction.
+            superblock_retain_user(inode->sb);
             return true;
         }
     }
@@ -147,7 +179,21 @@ void detach_clean_locked(CachedPage& page) {
     ++g_evictions;
 }
 
-CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages, bool clean_only) {
+bool writeback_delayed(const CachedPage& page, u64* retry_us) {
+    if (!page.dirty || !page.writeback_group) {
+        return false;
+    }
+    const auto ready_us = proc::container::writeback_ready_us(*page.writeback_group);
+    if (!ready_us || ready_us <= arch::timer::microseconds()) {
+        return false;
+    }
+    if (retry_us && (!*retry_us || ready_us < *retry_us)) {
+        *retry_us = ready_us;
+    }
+    return true;
+}
+
+CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages, bool clean_only, u64* retry_us) {
     sync::IrqLockGuard guard(g_pc_lock);
     if (g_cached_pages <= retain_pages) {
         return nullptr;
@@ -161,6 +207,9 @@ CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pag
             continue;
         }
         if (!scan.allows(cached_page_owner(*page))) {
+            continue;
+        }
+        if (writeback_delayed(*page, retry_us)) {
             continue;
         }
         if (clean_only) {
@@ -208,13 +257,14 @@ bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
     return evicted;
 }
 
-usize scan_cache(proc::container::MemoryReclaim& scan, usize budget_pages, usize retain_pages) {
+usize scan_cache(proc::container::MemoryReclaim& scan, usize budget_pages, usize retain_pages,
+                 u64* retry_us = nullptr) {
     usize evicted = 0;
     const auto* const task = sched::current();
     const auto clean_only = task && task->io_flusher;
     const auto attempts = stats().cached_pages;
     for (usize index = 0; index < attempts && evicted < budget_pages; ++index) {
-        auto* const page = pin_candidate(scan, retain_pages, clean_only);
+        auto* const page = pin_candidate(scan, retain_pages, clean_only, retry_us);
         if (!page) {
             break;
         }
@@ -347,6 +397,9 @@ void mark_dirty(CachedPage* cp) {
     }
     sync::IrqLockGuard g(g_pc_lock);
     if (!cp->dirty && !cp->invalidated) {
+        if (cp->inode->iops && cp->inode->iops->block_writeback) {
+            cp->writeback_group.reset(pin_dirty_group());
+        }
         cp->dirty = true;
         ++g_dirty_pages;
     }
@@ -517,16 +570,19 @@ void discard_inode(Inode* inode) {
     discard_locked(inode);
 }
 
-usize shrink_lru(usize target_pages) {
+usize shrink_lru(usize target_pages, u64* retry_us) {
+    if (retry_us) {
+        *retry_us = 0;
+    }
     const auto count = stats().cached_pages;
     if (count <= target_pages) {
         return 0;
     }
     const auto budget = count - target_pages;
     proc::container::MemoryReclaim scan;
-    auto evicted = scan_cache(scan, budget, target_pages);
+    auto evicted = scan_cache(scan, budget, target_pages, retry_us);
     if (evicted < budget && scan.retry_low()) {
-        evicted += scan_cache(scan, budget - evicted, target_pages);
+        evicted += scan_cache(scan, budget - evicted, target_pages, retry_us);
     }
     return evicted;
 }

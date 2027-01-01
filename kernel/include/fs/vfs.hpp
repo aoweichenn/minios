@@ -193,6 +193,7 @@ struct InodeOps {
     isize (*readdir)(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) = nullptr;
     bool (*read_page)(Inode* inode, u64 page_idx, void* buf) = nullptr;
     bool (*write_page)(Inode* inode, u64 page_idx, const void* buf) = nullptr;
+    bool block_writeback = false;  // Charge write_page device requests to the first dirtier.
     // 写路径在填充页缓存前预留后端存储页；返回 FileError。支持容量上限的后端实现。
     FileError (*reserve_page)(Inode* inode, u64 page_idx) = nullptr;
     // 撤销尚未写入数据的页预留；已分配后备页或不存在预留时忽略。

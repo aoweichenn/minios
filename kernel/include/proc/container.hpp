@@ -592,6 +592,9 @@ void throttle_memory_high(sched::Task& task);
 // Current task only, at the return-to-user boundary with no device or filesystem
 // locks held. Reserve once per ancestor; stop on exit, migration or limit change.
 void throttle_io(sched::Task& task);
+/// Borrow a pinned dirtier. Return the maximum outstanding I/O deadline on
+/// its immutable parent chain. O(depth), one group lock at a time, no allocation.
+[[nodiscard]] u64 writeback_ready_us(const Cgroup& owner);
 // All operations run under the hierarchy lock, O(depth) without allocation.
 // Each success returns a separate owned charge for the current domain
 // (fallback for unpublished spaces); failures return null. A task can

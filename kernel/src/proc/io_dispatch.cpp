@@ -14,30 +14,38 @@ constinit detail::IoDispatchQueue<MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT> g_di
 constinit sync::TicketSpinLock g_dispatch_lock;
 constinit IoShare g_root_io{};
 
-// Migration cannot remove the current owner while we assemble the path.
-// Its reference then pins every ancestor until the synchronous call ends.
+// The dirtier can exit or unlink its group before delayed writeback. Only
+// the immutable accounting chain is safe to follow without the registry.
+bool io_delegated(const Cgroup& group) {
+    if (!group.memory_parent || group.threaded.load()) {
+        return false;
+    }
+    sync::IrqLockGuard guard(group.memory_parent->lock);
+    return (group.memory_parent->subtree_controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT) != 0;
+}
+
 Cgroup* prepare_ticket(Ticket& request) {
     auto* const task = sched::current();
     if (!task) {
         return nullptr;
     }
     sync::IrqLockGuard guard(task->cgroup_membership_lock);
-    auto* owner = task->cgroup;
+    auto* owner = task->writeback_group ? task->writeback_group : task->cgroup;
     while (owner && owner != root_cgroup()) {
-        if (cgroup_available_controllers(owner) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT) {
+        if (io_delegated(*owner)) {
             break;
         }
-        owner = owner->parent;
+        owner = owner->memory_parent;
     }
     get_cgroup(owner);
-    for (auto* cursor = owner; cursor && cursor != root_cgroup(); cursor = cursor->parent) {
+    for (auto* cursor = owner; cursor && cursor != root_cgroup(); cursor = cursor->memory_parent) {
         KASSERT(request.levels < MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT, "I/O hierarchy too deep");
         ++request.levels;
     }
     auto* cursor = owner;
     for (auto i = request.levels; i; --i) {
         request.path[i - 1] = &cursor->io_share;
-        cursor = cursor->parent;
+        cursor = cursor->memory_parent;
     }
     return owner;
 }

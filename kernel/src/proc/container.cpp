@@ -224,6 +224,14 @@ void IoLimiter::configure(const IoLimits& limits) {
     this->writes_until_us_ = 0;
 }
 
+u64 IoLimiter::writeback_ready_us() const {
+    const auto read =
+        this->read_bytes_until_us_ > this->reads_until_us_ ? this->read_bytes_until_us_ : this->reads_until_us_;
+    const auto write =
+        this->write_bytes_until_us_ > this->writes_until_us_ ? this->write_bytes_until_us_ : this->writes_until_us_;
+    return read > write ? read : write;
+}
+
 u64 IoLimiter::reserve(const IoUsage& usage, u64 now_us) {
     u64 deadline = 0;
     const auto reserve_one = [&](u64 units, u64 per_second, u64& until_us) {
@@ -528,21 +536,47 @@ void init() {
 }
 
 namespace {
+void account_transfer(sched::Task& task, Cgroup* submitter, const drivers::virtio_blk::Completion& transfer,
+                      u64 waited_us) {
+    auto* const owner = task.writeback_group ? task.writeback_group : submitter;
+    const auto deferred = task.process && owner == submitter;
+    const auto now_us = arch::timer::microseconds();
+    IoUsage usage{};
+    usage.add(transfer.write, transfer.bytes, transfer.operations);
+    bool limited = false;
+    for (auto* group = owner; group; group = group->memory_parent) {
+        sync::IrqLockGuard guard(group->lock);
+        group->io_usage.add(transfer.write, transfer.bytes, transfer.operations);
+        group->io_share.latency.sample(now_us, waited_us / transfer.operations);
+        if (!group->io_limiter.limits().active()) {
+            continue;
+        }
+        if (deferred) {
+            limited = true;
+        } else if (task.writeback_group) {
+            // Charge the original queue, never the unrelated submitter.
+            (void)group->io_limiter.reserve(usage, now_us);
+        }
+    }
+    if (limited) {
+        task.pending_io.add(transfer.write, transfer.bytes, transfer.operations);
+    }
+}
+
 void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us,
                   const drivers::virtio_blk::Completion* transfer) {
     // Migration drops the old reference only after publishing the new pointer.
     // Take one group lock at a time and never take the registry or device lock here.
     sync::IrqLockGuard membership(task.cgroup_membership_lock);
     auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
-    bool limited = false;
+    if (transfer && transfer->operations) {
+        account_transfer(task, cursor, *transfer, some_us);
+    }
+    // Pressure belongs to the task that actually waited, even when
+    // servicing someone else's page.
     usize depth = 0;
     while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
         sync::IrqLockGuard guard(cursor->lock);
-        if (transfer && transfer->operations) {
-            cursor->io_usage.add(transfer->write, transfer->bytes, transfer->operations);
-            cursor->io_share.latency.sample(arch::timer::microseconds(), some_us / transfer->operations);
-            limited = limited || cursor->io_limiter.limits().active();
-        }
         if (cursor->pressure_enabled) {
             const auto some_only =
                 resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE && cursor->pids_current != 1;
@@ -553,9 +587,6 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
         }
         cursor = cursor->parent;
         ++depth;
-    }
-    if (limited && task.process) {
-        task.pending_io.add(transfer->write, transfer->bytes, transfer->operations);
     }
 }
 }  // namespace
@@ -2708,6 +2739,9 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
             if (child->nr_tasks != 0) {
                 return false;
             }
+            // No writer can reset a removed group's limit. Ancestor limits
+            // still apply to every outstanding dirty page.
+            child->io_limiter.configure({});
         }
         had_hierarchy_ref = child->hierarchy_ref;
         refresh = !child->cpuset_cpus.empty() || !child->cpuset.exclusive.empty();
@@ -3516,6 +3550,18 @@ u64 take_swap_high_delay_ticks(sched::Task& task) {
         cursor = cursor->memory_parent;
     }
     return max_ticks;
+}
+
+u64 writeback_ready_us(const Cgroup& owner) {
+    u64 deadline_us = 0;
+    for (auto* cursor = &owner; cursor && cursor != &g_root_cgroup; cursor = cursor->memory_parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        const auto ready_us = cursor->io_limiter.writeback_ready_us();
+        if (ready_us > deadline_us) {
+            deadline_us = ready_us;
+        }
+    }
+    return deadline_us;
 }
 
 void throttle_io(sched::Task& task) {

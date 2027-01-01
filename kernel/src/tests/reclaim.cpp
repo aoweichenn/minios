@@ -3,6 +3,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/trap.hpp>
+#include <drivers/virtio_blk.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -1076,10 +1077,16 @@ void check_pressure() {
                                                     fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
     // 连同终止字节落盘，读回逐字节核对完整缓冲区。
     constexpr char MINIOS_MM_RECLAIM_TEST_DATA[] = "dirty-page-readback";
+    constexpr char MINIOS_MM_RECLAIM_DIRTY_GROUP[] = "reclaim-dirty";
     KASSERT(file, "seed page");
+    auto* const owner = proc::container::create_cgroup(MINIOS_MM_RECLAIM_DIRTY_GROUP, 0, 0);
+    KASSERT(owner && !sched::current()->cgroup, "background writeback owner");
+    proc::container::assign_task_cgroup(*sched::current(), owner);
     KASSERT(fs::write(file, MINIOS_MM_RECLAIM_TEST_DATA, sizeof(MINIOS_MM_RECLAIM_TEST_DATA)) ==
                 sizeof(MINIOS_MM_RECLAIM_TEST_DATA),
             "seed page");
+    proc::container::assign_task_cgroup(*sched::current(), proc::container::root_cgroup());
+    const auto initial_writes = owner->io_usage.writes;
     const auto before = vmscan::stats().reclaimed.background;
     paddr_t head = 0;
     while (!vmscan::below_low_watermark()) {
@@ -1097,6 +1104,11 @@ void check_pressure() {
     }
     KASSERT(vmscan::stats().reclaimed.background > before && fs::page_cache::stats().dirty_pages == 0,
             "worker did not write back page");
+    if (drivers::virtio_blk::is_real_virtio()) {
+        sync::IrqLockGuard guard(owner->lock);
+        KASSERT(owner->io_usage.writes > initial_writes, "kswapd lost dirty group");
+    }
+    proc::container::destroy_cgroup(owner);
     while (head) {
         const auto page = head;
         head = *arch::direct_ptr<paddr_t>(page);

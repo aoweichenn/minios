@@ -1394,6 +1394,80 @@ void fail_minifs_eviction() {
     drivers::virtio_blk::clear_crash_injection();
 }
 
+void test_writeback_group() {
+    using namespace proc::container;
+    constexpr char MINIOS_FS_TEST_WRITEBACK_PATH[] = "/mnt/wb-group";
+    constexpr char MINIOS_FS_TEST_WRITEBACK_PARENT[] = "wb-parent";
+    constexpr char MINIOS_FS_TEST_WRITEBACK_LEAF[] = "wb-leaf";
+    constexpr char MINIOS_FS_TEST_WRITEBACK_TEXT[] = "x";
+    constexpr u64 MINIOS_FS_TEST_WRITEBACK_TARGET_US = 1000;
+    const auto before = group_count();
+    auto* const parent = create_cgroup(MINIOS_FS_TEST_WRITEBACK_PARENT, 0, 0);
+    auto* const leaf = cgroup_create_child(parent, MINIOS_FS_TEST_WRITEBACK_LEAF);
+    KASSERT(parent && leaf, "writeback groups");
+    parent->io_share.latency.configure(MINIOS_FS_TEST_WRITEBACK_TARGET_US);
+    auto& task = *sched::current();
+    KASSERT(!task.cgroup, "writeback fixture requires root");
+    TestFile file(open(MINIOS_FS_TEST_WRITEBACK_PATH, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(file, "writeback file");
+    KASSERT(write(file.get(), MINIOS_FS_TEST_WRITEBACK_TEXT, 1) == 1, "writeback seed");
+    KASSERT(fsync(file.get()), "writeback seed sync");
+    page_cache::shrink_lru(0);
+    auto* const inode = file->inode;
+    auto* const page = page_cache::get_page(inode, 0);
+    KASSERT(page, "writeback seed reload");
+    assign_task_cgroup(task, leaf);
+    page_cache::mark_dirty(page);
+    assign_task_cgroup(task, root_cgroup());
+    page_cache::mark_dirty(page);
+    page_cache::release_page(page);
+    constexpr u64 MINIOS_FS_TEST_WRITEBACK_RATE = 2;
+    constexpr proc::IoUsage MINIOS_FS_TEST_WRITEBACK_SAMPLE{.writes = 1};
+    parent->io_limiter.configure({.wiops = MINIOS_FS_TEST_WRITEBACK_RATE});
+    const auto blocked = parent->io_limiter.reserve(MINIOS_FS_TEST_WRITEBACK_SAMPLE, UINT64_MAX);
+    u64 retry_us = 0;
+    (void)page_cache::shrink_lru(0, &retry_us);
+    KASSERT(blocked == UINT64_MAX && retry_us == blocked, "reclaim ignored the owner's ancestor delay");
+    KASSERT(!inode->cached_pages.empty(), "rate-limited page disappeared");
+    parent->io_limiter.configure({});
+    KASSERT(cgroup_remove_child(parent, MINIOS_FS_TEST_WRITEBACK_LEAF), "unlink dirty owner");
+    destroy_cgroup(leaf);
+    KASSERT(cgroup_descendants(*parent).dying == 1, "dirty page lost its owner");
+    const auto users = inode->sb->active_users.load();
+    fail_minifs_eviction();
+    KASSERT(cgroup_descendants(*parent).dying == 1, "failed writeback dropped its owner");
+    KASSERT(inode->sb->active_users.load() == users, "failed eviction changed mount references");
+    KASSERT(!parent->io_usage.writes, "failed transfer counted as a write");
+    parent->io_limiter.configure({.wiops = MINIOS_FS_TEST_WRITEBACK_RATE});
+    KASSERT(page_cache::shrink_lru(0), "writeback retry");
+    KASSERT(!cgroup_descendants(*parent).dying, "successful writeback retained deleted group");
+    KASSERT(inode->sb->active_users.load() == users, "eviction changed mount references");
+    if (drivers::virtio_blk::is_real_virtio()) {
+        KASSERT(parent->io_usage.writes == 1, "writeback charged the reclaiming thread");
+        KASSERT(parent->io_usage.write_bytes == mm::MINIOS_MM_PAGE_SIZE_BYTES, "writeback byte count");
+        KASSERT(parent->io_share.latency.average_us(), "missing writeback latency");
+        KASSERT(parent->io_limiter.writeback_ready_us(), "missing writeback rate reservation");
+    }
+    parent->io_limiter.configure({});
+    const auto written = parent->io_usage.writes;
+    auto* const next = page_cache::get_page(inode, 0);
+    KASSERT(next, "second dirty interval");
+    page_cache::mark_dirty(next);
+    page_cache::release_page(next);
+    KASSERT(page_cache::sync_inode(inode), "second writeback");
+    KASSERT(parent->io_usage.writes == written, "next dirty interval inherited the old owner");
+    auto* const discarded = page_cache::get_page(inode, 0);
+    KASSERT(discarded, "discard fixture");
+    assign_task_cgroup(task, parent);
+    page_cache::mark_dirty(discarded);
+    assign_task_cgroup(task, root_cgroup());
+    page_cache::discard_inode(inode);
+    page_cache::release_page(discarded);
+    destroy_cgroup(parent);
+    KASSERT(group_count() == before, "discard retained writeback owner");
+    KASSERT(unlink(MINIOS_FS_TEST_WRITEBACK_PATH), "writeback cleanup");
+}
+
 void test_writeback_history(const char* path, void (*fail_eviction)()) {
     page_cache::shrink_lru(0);
     TestFile writer(open(path, MINIOS_FS_RESIZE_CREATE_FLAGS));
@@ -2166,6 +2240,7 @@ void check_filesystems() {
     test_writeback_history("/tmp/wb-history", fail_tmpfs_eviction);
     test_writeback_history("/overlay/wb-history", fail_tmpfs_eviction);
     test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
+    test_writeback_group();
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_overlay_volatile_writeback();
     test_overlay_xino_overflow();

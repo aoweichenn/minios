@@ -1347,6 +1347,13 @@ int32_t multicast() {
     group.sin6_port = htons(MINIOS_LAB_IPV6_MCAST_LOCAL_PORT);
     memcpy(&group.sin6_addr, MINIOS_LAB_IPV6_MCAST_GROUP, 16);
     constexpr char MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD[] = "local-mcast";
+    constexpr auto MINIOS_LAB_IPV6_MCAST_ZERO_HOPS_ERROR = 116;
+    hops = 0;
+    if (setsockopt(tx, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops)) != 0) {
+        close(tx);
+        close(rx);
+        return MINIOS_LAB_IPV6_MCAST_ZERO_HOPS_ERROR;
+    }
     if (sendto(tx, MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD, sizeof(MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD) - 1, 0,
                reinterpret_cast<sockaddr*>(&group),
                sizeof(group)) != static_cast<ssize_t>(sizeof(MINIOS_LAB_IPV6_MCAST_LOCAL_PAYLOAD) - 1)) {
@@ -1375,6 +1382,12 @@ int32_t multicast() {
         close(tx);
         close(rx);
         return 31;
+    }
+    hops = 1;
+    if (setsockopt(tx, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops)) != 0) {
+        close(tx);
+        close(rx);
+        return MINIOS_LAB_IPV6_MCAST_ZERO_HOPS_ERROR;
     }
     const auto echo_rx = socket(AF_INET6, SOCK_DGRAM, 0);
     if (echo_rx < 0) {

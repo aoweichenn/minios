@@ -49,6 +49,11 @@ enum class ForwardAction : u8 {
 // and the SA/policy limits. These helpers never transmit or wait for ARP.
 [[nodiscard]] ForwardAction forward_ipv4(SkBuff& packet, bool enabled, u16& mtu_bytes);
 [[nodiscard]] ForwardAction forward_ipv6(SkBuff& packet, bool enabled, u16& mtu_bytes);
+// Borrow a trimmed IPv6 datagram before local delivery. source_on_link
+// is the reverse route from the current prefix table. On success the
+// caller owns one complete packet; rejection or allocation failure
+// leaves local delivery untouched. No multicast ICMP errors are sent.
+[[nodiscard]] SkBuff* forward_ipv6_multicast(const SkBuff& original, bool source_on_link);
 [[nodiscard]] bool local_ipv4_destination(u32 address);
 }  // namespace detail
 }  // namespace net

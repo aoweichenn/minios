@@ -2793,6 +2793,10 @@ isize sock_sendto(fs::File* sock_file, const void* buf, usize len, SockAddr dst)
                     udp_deliver(local_copy, local_address, group_address);
                 }
             }
+            if (!hops) {
+                SkBuff::free(skb);
+                return static_cast<isize>(len);
+            }
             return ipv6_send(dst6, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb, hops) ? static_cast<isize>(len) : -1;
         }
         return ipv6_send(dst6, MINIOS_NET_SOCKET_UDP_PROTOCOL, skb) ? static_cast<isize>(len) : -1;

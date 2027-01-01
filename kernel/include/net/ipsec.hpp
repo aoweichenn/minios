@@ -294,6 +294,9 @@ struct IpsecTransit {
     bool too_big = false;
     bool tunneled = false;
     bool added_ah = false;
+    // IPv6 multicast may cross between Ethernet and an authenticated
+    // tunnel only. A return to the ingress link is never an egress route.
+    bool from_tunnel = false;
 };
 // Network-order address bytes, 4 or 16 according to family. Check only
 // FWD policies under the IPsec lock, without consuming the packet.

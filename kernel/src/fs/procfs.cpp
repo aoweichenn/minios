@@ -107,6 +107,7 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND = 76,
     MINIOS_FS_PROCFS_IPV4_FORWARD_KIND = 77,
     MINIOS_FS_PROCFS_IPV6_FORWARD_KIND = 78,
+    MINIOS_FS_PROCFS_IPV6_MC_FORWARD_KIND = 79,
 };
 
 constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
@@ -2029,6 +2030,9 @@ void forward_close(File* file) {
 
 lib::Atomic<bool>& forwarding_switch(File& file) {
     auto& ns = *static_cast<proc::NetworkNamespace*>(file.priv);
+    if (proc_key_kind(file.inode) == ProcEntryKind::MINIOS_FS_PROCFS_IPV6_MC_FORWARD_KIND) {
+        return ns.ipv6_multicast_forward;
+    }
     return proc_key_kind(file.inode) == ProcEntryKind::MINIOS_FS_PROCFS_IPV4_FORWARD_KIND ? ns.ipv4_forward
                                                                                           : ns.ipv6_forward;
 }
@@ -2103,6 +2107,8 @@ constexpr NetworkSetting MINIOS_FS_PROCFS_NETWORK_SETTINGS[] = {
      true},
     {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND, ProcEntryKind::MINIOS_FS_PROCFS_IPV6_FORWARD_KIND, "forwarding",
      false},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND, ProcEntryKind::MINIOS_FS_PROCFS_IPV6_MC_FORWARD_KIND,
+     "mc_forwarding", false},
 };
 
 LookupResult proc_sys_net_lookup(Inode* dir, const char* name, Inode* cached) {

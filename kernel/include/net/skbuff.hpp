@@ -105,6 +105,7 @@ struct SkBuff {
     // Identities of authenticated SAs. No borrowed table pointers or keys.
     u64 ipsec_layer_identity[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
     bool unicast_ingress = false;
+    bool multicast_ingress = false;
     u32 ipsec_esn_high = 0;
     u32 mark = 0;
 

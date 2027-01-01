@@ -2110,9 +2110,41 @@ bool lookup_policy_bundle_locked(const IpsecPolicyEntry& policy, u8 family, cons
     return true;
 }
 
+// A multicast route is an explicit pair of exact (source, group) policies.
+// Only the tunnel leg carries a template. Wildcard, BOTH and default
+// policies cannot implicitly turn a single-link group into a routed group.
+bool multicast_leg_matches(const IpsecPolicyEntry* policy, u8 direction, bool tunnel) {
+    if (!policy || policy->direction != direction) {
+        return false;
+    }
+    if (policy->source_prefix != MINIOS_NET_IPSEC_PREFIX_MAX_BITS ||
+        policy->destination_prefix != MINIOS_NET_IPSEC_PREFIX_MAX_BITS) {
+        return false;
+    }
+    if (policy->protocol != MINIOS_NET_IPSEC_POLICY_PROTOCOL_UDP) {
+        return false;
+    }
+    if (!tunnel) {
+        return policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW;
+    }
+    if (policy->action != MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC || policy->template_count != 1) {
+        return false;
+    }
+    const auto& tmpl = policy->templates[0];
+    if (tmpl.mode != MINIOS_NET_IPSEC_MODE_TUNNEL) {
+        return false;
+    }
+    if (tmpl.spi || tmpl.reqid) {
+        return true;
+    }
+    return !address_is_zero(tmpl.source) && !address_is_zero(tmpl.destination);
+}
+
 bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
-                            usize upper_length, u32 flow_mark, bool forwarding, IpsecOutboundBundle& bundle,
+                            usize upper_length, u32 flow_mark, const IpsecTransit* transit, IpsecOutboundBundle& bundle,
                             bool& found, bool& drop) {
+    const auto forwarding = transit != nullptr;
+    const auto multicast = forwarding && family == MINIOS_NET_IPSEC_FAMILY_IPV6 && ipv6_addr_is_multicast(dst);
     found = false;
     drop = false;
     bundle = {};
@@ -2126,7 +2158,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
         const auto now = arch::timer::ticks();
         evaluate_all_policies_locked(now);
         if (!any_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT)) {
-            if (g_ipsec_default_block_out) {
+            if (multicast || g_ipsec_default_block_out) {
                 record_policy_drop();
                 drop = true;
             } else {
@@ -2142,6 +2174,9 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
             auto* const matched = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, src, dst,
                                                               upper_protocol, source_port, destination_port, flow_mark);
             bool blocked = matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
+            if (multicast) {
+                blocked = !multicast_leg_matches(matched, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, !transit->from_tunnel);
+            }
             if (!matched && g_ipsec_default_block_out) {
                 blocked = true;
             }
@@ -2291,7 +2326,8 @@ bool finish_ah_common(SkBuff* skb, u8 family, const u8 destination[MINIOS_NET_IP
     bool found = false;
     {
         sync::IrqLockGuard guard(g_ipsec_lock);
-        found = lookup_outbound_ah_locked(family, destination, spi, skb->mark, skb->unicast_ingress, sa);
+        const auto forwarding = skb->unicast_ingress || skb->multicast_ingress;
+        found = lookup_outbound_ah_locked(family, destination, spi, skb->mark, forwarding, sa);
     }
     if (!found) {
         return false;
@@ -2860,14 +2896,18 @@ bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_prot
         const auto now = arch::timer::ticks();
         evaluate_all_policies_locked(now);
         const auto forwarding = direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
+        const auto multicast = forwarding && family == MINIOS_NET_IPSEC_FAMILY_IPV6 && ipv6_addr_is_multicast(dst);
         const auto mark = forwarding && skb ? skb->mark : 0U;
         auto* const policy = best_matching_policy_locked(family, direction, src, dst, upper_protocol, source_port,
                                                          destination_port, mark);
         if (!policy) {
-            allowed = !(forwarding ? g_ipsec_default_block_fwd : g_ipsec_default_block_in);
+            allowed = !multicast && !(forwarding ? g_ipsec_default_block_fwd : g_ipsec_default_block_in);
         } else {
             allowed = policy->action != MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
-            if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+            if (multicast) {
+                allowed = multicast_leg_matches(policy, direction, skb->ipsec_tunnel_depth != 0);
+            }
+            if (allowed && policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
                 allowed = inbound_ipsec_policy_matches(*policy, skb);
             }
             account_policy_locked(static_cast<usize>(policy - g_ipsec_policies), upper_length, now);
@@ -4107,7 +4147,7 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
     const auto flow_mark = skb->mark;
     bool found = false;
     if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, skb->data, skb->len(),
-                                flow_mark, transit != nullptr, bundle, found, drop)) {
+                                flow_mark, transit, bundle, found, drop)) {
         return false;
     }
     if (drop || !found) {
@@ -4143,7 +4183,7 @@ bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBu
     const auto flow_mark = skb->mark;
     bool found = false;
     if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV4, src, dst, upper_protocol, skb->data, skb->len(),
-                                flow_mark, transit != nullptr, bundle, found, drop)) {
+                                flow_mark, transit, bundle, found, drop)) {
         return false;
     }
     if (drop || !found) {

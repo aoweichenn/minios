@@ -23391,6 +23391,7 @@ int32_t expect_udp_bind(uint16_t port, bool should_succeed, int* kept_fd = nullp
 
 constexpr char MINIOS_LAB_FS_FORWARD_IPV4_PATH[] = "/proc/sys/net/ipv4/ip_forward";
 constexpr char MINIOS_LAB_FS_FORWARD_IPV6_PATH[] = "/proc/sys/net/ipv6/conf/all/forwarding";
+constexpr char MINIOS_LAB_FS_FORWARD_MULTICAST_PATH[] = "/proc/sys/net/ipv6/conf/all/mc_forwarding";
 constexpr char MINIOS_LAB_FS_FORWARD_DISABLED_TEXT[] = "0\n";
 constexpr char MINIOS_LAB_FS_FORWARD_ENABLED_TEXT[] = "1\n";
 constexpr char MINIOS_LAB_FS_FORWARD_INVALID_TEXT[] = "2\n";
@@ -23459,6 +23460,15 @@ bool configure_private_forwarding() {
     if (!write_text_to_path(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
         return false;
     }
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_MULTICAST_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_FORWARD_MULTICAST_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+        return false;
+    }
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_MULTICAST_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+        return false;
+    }
     if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
         return false;
     }
@@ -23466,6 +23476,9 @@ bool configure_private_forwarding() {
 }
 
 bool root_forwarding_disabled() {
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_MULTICAST_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
     if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
         return false;
     }

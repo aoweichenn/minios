@@ -27,6 +27,8 @@ constexpr u16 MINIOS_TEST_FORWARD_IPV4_MORE = 0x2000;
 constexpr u32 MINIOS_TEST_FORWARD_IPV6_FLOW = 0x6a501234;
 constexpr u8 MINIOS_TEST_FORWARD_IPV6_SOURCE[] = {0x20, 1, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 constexpr u8 MINIOS_TEST_FORWARD_IPV6_DESTINATION[] = {0x20, 1, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+constexpr u8 MINIOS_TEST_FORWARD_IPV6_GROUP[] = {0xff, 0x3e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 1};
+constexpr u8 MINIOS_TEST_FORWARD_IPV6_LINK_GROUP[] = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 constexpr u8 MINIOS_TEST_FORWARD_IPV6_FRAGMENT = 44;
 constexpr u8 MINIOS_TEST_FORWARD_IPV6_MULTICAST = 0xff;
 constexpr u8 MINIOS_TEST_FORWARD_IPV6_LINK_LOCAL[] = {0xfe, 0x80};
@@ -34,10 +36,11 @@ constexpr u16 MINIOS_TEST_FORWARD_DATA_BYTES = 27;
 constexpr u8 MINIOS_TEST_FORWARD_UDP_PROTOCOL = transport::MINIOS_NET_SOCKET_UDP_PROTOCOL;
 
 void make_datagram(SkBuff& packet, bool ipv6, u8 hops = MINIOS_TEST_FORWARD_INITIAL_HOPS,
-                   usize bytes = MINIOS_TEST_FORWARD_DATA_BYTES) {
+                   usize bytes = MINIOS_TEST_FORWARD_DATA_BYTES, const u8* group = nullptr) {
     packet.data = packet.storage + MINIOS_NET_FORWARD_ETH_HEADER_BYTES;
     packet.tail = packet.data;
-    packet.unicast_ingress = true;
+    packet.unicast_ingress = !group;
+    packet.multicast_ingress = group != nullptr;
     const auto header_bytes = ipv6 ? sizeof(Ipv6Hdr) : sizeof(Ipv4Hdr);
     auto* const header = packet.put(header_bytes);
     auto* const payload = packet.put(bytes);
@@ -53,7 +56,7 @@ void make_datagram(SkBuff& packet, bool ipv6, u8 hops = MINIOS_TEST_FORWARD_INIT
         ip.next_header = MINIOS_TEST_FORWARD_UDP_PROTOCOL;
         ip.hop_limit = hops;
         memcpy(ip.src, MINIOS_TEST_FORWARD_IPV6_SOURCE, sizeof(ip.src));
-        memcpy(ip.dst, MINIOS_TEST_FORWARD_IPV6_DESTINATION, sizeof(ip.dst));
+        memcpy(ip.dst, group ? group : MINIOS_TEST_FORWARD_IPV6_DESTINATION, sizeof(ip.dst));
         udp.checksum = htons(ipv6_transport_checksum(ip.next_header, ip.src, ip.dst, payload, bytes));
         memcpy(payload, &udp, sizeof(udp));
         memcpy(header, &ip, sizeof(ip));
@@ -263,6 +266,110 @@ void check_forward_tunnel() {
     ipsec_set_default_policy(false, false, false);
     KASSERT(ipsec_delete_state(state.family, state.protocol, state.destination, state.spi), "remove transit AH state");
 }
+void group_policy(const IpsecStateSnapshot& sa, u8 direction, bool tunnel, bool replace, usize& slot) {
+    constexpr u8 MINIOS_TEST_FORWARD_GROUP_HOST_BITS = 128;
+    IpsecPolicySnapshot policy{};
+    policy.used = true;
+    policy.family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    policy.direction = direction;
+    policy.protocol = MINIOS_TEST_FORWARD_UDP_PROTOCOL;
+    policy.action = MINIOS_NET_IPSEC_POLICY_ACTION_ALLOW;
+    policy.source_prefix = MINIOS_TEST_FORWARD_GROUP_HOST_BITS;
+    policy.destination_prefix = MINIOS_TEST_FORWARD_GROUP_HOST_BITS;
+    memcpy(policy.source, MINIOS_TEST_FORWARD_IPV6_SOURCE, sizeof(policy.source));
+    memcpy(policy.destination, MINIOS_TEST_FORWARD_IPV6_GROUP, sizeof(policy.destination));
+    if (tunnel) {
+        policy.action = MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC;
+        policy.template_count = 1;
+        auto& tmpl = policy.templates[0];
+        tmpl.protocol = sa.protocol;
+        tmpl.mode = sa.mode;
+        tmpl.spi = sa.spi;
+        memcpy(tmpl.source, sa.tunnel_source, sizeof(tmpl.source));
+        memcpy(tmpl.destination, sa.tunnel_destination, sizeof(tmpl.destination));
+    }
+    KASSERT(!ipsec_store_policy(policy, replace, slot), "configure IPv6 multicast route");
+}
+
+void check_group_ingress(SkBuff& packet) {
+    make_datagram(packet, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_TEST_FORWARD_DATA_BYTES,
+                  MINIOS_TEST_FORWARD_IPV6_LINK_GROUP);
+    KASSERT(!forward_ipv6_multicast(packet, true), "link-local group crossed router");
+    make_datagram(packet, true, 1, MINIOS_TEST_FORWARD_DATA_BYTES, MINIOS_TEST_FORWARD_IPV6_GROUP);
+    KASSERT(!forward_ipv6_multicast(packet, true), "multicast hop limit exhausted");
+    make_datagram(packet, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_TEST_FORWARD_DATA_BYTES,
+                  MINIOS_TEST_FORWARD_IPV6_GROUP);
+    KASSERT(!forward_ipv6_multicast(packet, false), "multicast wrong reverse route");
+    packet.tail[-1] ^= 1;
+    KASSERT(!forward_ipv6_multicast(packet, true), "multicast UDP checksum");
+    packet.tail[-1] ^= 1;
+}
+
+// Model the two routers in sequence. Each has one Ethernet port; the
+// source is on-link at the first and behind the tunnel at the second.
+void check_group_router() {
+    constexpr u32 MINIOS_TEST_FORWARD_GROUP_SPI = 0x6801;
+    constexpr u8 MINIOS_TEST_FORWARD_GROUP_ICV_BYTES = 12;
+    constexpr u8 MINIOS_TEST_FORWARD_GROUP_INNER_PROTOCOL = 41;
+    constexpr u8 MINIOS_TEST_FORWARD_GROUP_ROUTER_COUNT = 2;
+    IpsecStateSnapshot sa{};
+    sa.used = true;
+    sa.family = MINIOS_NET_IPSEC_FAMILY_IPV6;
+    sa.protocol = MINIOS_NET_IPSEC_PROTOCOL_AH;
+    sa.spi = MINIOS_TEST_FORWARD_GROUP_SPI;
+    sa.mode = MINIOS_NET_IPSEC_MODE_TUNNEL;
+    sa.auth_key_length = MINIOS_NET_IPSEC_AUTH_HMAC_SHA256_BYTES;
+    sa.auth_trunc_length = MINIOS_TEST_FORWARD_GROUP_ICV_BYTES;
+    ipv6_local_address(sa.source);
+    memcpy(sa.destination, MINIOS_TEST_FORWARD_IPV6_DESTINATION, sizeof(sa.destination));
+    memcpy(sa.tunnel_source, sa.source, sizeof(sa.source));
+    memcpy(sa.tunnel_destination, sa.destination, sizeof(sa.destination));
+    KASSERT(!ipsec_add_state(sa, false), "install multicast tunnel");
+    Packet original(SkBuff::alloc(0));
+    KASSERT(original, "allocate multicast packet");
+    make_datagram(*original, true, MINIOS_TEST_FORWARD_INITIAL_HOPS, MINIOS_TEST_FORWARD_DATA_BYTES,
+                  MINIOS_TEST_FORWARD_IPV6_GROUP);
+    KASSERT(!forward_ipv6_multicast(*original, true), "multicast default allow created a route");
+    usize fwd = 0;
+    usize out = 0;
+    group_policy(sa, MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD, false, false, fwd);
+    KASSERT(!forward_ipv6_multicast(*original, true), "missing multicast egress");
+    group_policy(sa, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, false, false, out);
+    KASSERT(!forward_ipv6_multicast(*original, true), "multicast reflected onto ingress link");
+    group_policy(sa, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, true, true, out);
+    check_group_ingress(*original);
+    Packet tunnel(forward_ipv6_multicast(*original, true));
+    KASSERT(tunnel, "IPv6 group did not enter tunnel");
+    const auto* const local = reinterpret_cast<const Ipv6Hdr*>(original->data);
+    KASSERT(local->hop_limit == MINIOS_TEST_FORWARD_INITIAL_HOPS, "multicast local delivery changed");
+    const auto* const outer = tunnel->pull(sizeof(Ipv6Hdr));
+    KASSERT(outer, "missing multicast tunnel header");
+    auto* borrowed = tunnel.get();
+    u8 next = 0;
+    tunnel->unicast_ingress = true;
+    tunnel->multicast_ingress = false;
+    KASSERT(ipsec_inbound_ah(borrowed, next, outer), "authenticate multicast tunnel");
+    KASSERT(next == MINIOS_TEST_FORWARD_GROUP_INNER_PROTOCOL, "multicast tunnel protocol");
+    ++tunnel->ipsec_tunnel_depth;
+    KASSERT(!forward_ipv6_multicast(*tunnel, false), "unprotected multicast FWD policy accepted tunnel traffic");
+    group_policy(sa, MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD, true, true, fwd);
+    KASSERT(!forward_ipv6_multicast(*tunnel, false), "multicast reflected into tunnel");
+    group_policy(sa, MINIOS_NET_IPSEC_POLICY_DIRECTION_OUT, false, true, out);
+    KASSERT(!forward_ipv6_multicast(*tunnel, true), "tunnel source also on local link");
+    Packet delivered(forward_ipv6_multicast(*tunnel, false));
+    KASSERT(delivered, "IPv6 group did not leave tunnel");
+    const auto* const ip = reinterpret_cast<const Ipv6Hdr*>(delivered->data);
+    KASSERT(ip->hop_limit == MINIOS_TEST_FORWARD_INITIAL_HOPS - MINIOS_TEST_FORWARD_GROUP_ROUTER_COUNT,
+            "multicast router hop count");
+    KASSERT(!memcmp(ip->dst, local->dst, sizeof(ip->dst)), "multicast group changed");
+    KASSERT(!memcmp(ip->src, local->src, sizeof(ip->src)), "multicast sender changed");
+    KASSERT(delivered->len() == original->len(), "multicast packet length changed");
+    KASSERT(!memcmp(delivered->data + sizeof(*ip), original->data + sizeof(*ip), MINIOS_TEST_FORWARD_DATA_BYTES),
+            "multicast UDP data changed");
+    KASSERT(ipsec_delete_policy_slot(fwd), "delete multicast FWD policy");
+    KASSERT(ipsec_delete_policy_slot(out), "delete multicast OUT policy");
+    KASSERT(ipsec_delete_state(sa.family, sa.protocol, sa.destination, sa.spi), "remove multicast tunnel");
+}
 }  // namespace
 
 void check_forwarding() {
@@ -271,5 +378,7 @@ void check_forwarding() {
     check_forward_policy();
     check_forward_tunnel();
     lib::kprintf("[phase7] IPv4 and IPv6 forwarding with IPsec: PASS\n");
+    check_group_router();
+    lib::kprintf("[phase7] IPv6 multicast across an authenticated tunnel: PASS\n");
 }
 }  // namespace tests

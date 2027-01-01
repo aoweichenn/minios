@@ -1,3 +1,4 @@
+#include <lib/owner.hpp>
 #include <lib/string.hpp>
 #include <net/detail/forward.hpp>
 #include <net/detail/transport.hpp>
@@ -219,34 +220,38 @@ ForwardAction forward_ipv4(SkBuff& packet, bool enabled, u16& mtu_bytes) {
     return MINIOS_NET_FORWARD_ACTION_SEND;
 }
 
-ForwardAction forward_ipv6(SkBuff& packet, bool enabled, u16& mtu_bytes) {
-    mtu_bytes = MINIOS_NET_FORWARD_MTU_BYTES;
-    if (!eligible(packet, enabled) || packet.len() < sizeof(Ipv6Hdr)) {
-        return MINIOS_NET_FORWARD_ACTION_DROP;
-    }
-    Ipv6Hdr header{};
-    memcpy(&header, packet.data, sizeof(header));
+namespace {
+bool valid_ipv6_transit(const SkBuff& packet, const Ipv6Hdr& header) {
     if ((ntohl(header.version_flow) & MINIOS_NET_FORWARD_IPV6_VERSION_MASK) != MINIOS_NET_FORWARD_IPV6_VERSION_VALUE) {
-        return MINIOS_NET_FORWARD_ACTION_DROP;
+        return false;
     }
-    if (!routable6(header.src) || !routable6(header.dst)) {
-        return MINIOS_NET_FORWARD_ACTION_DROP;
+    if (!routable6(header.src)) {
+        return false;
     }
     const auto* const payload = packet.data + sizeof(header);
     const auto bytes = packet.len() - sizeof(header);
-    if (ntohs(header.payload_len) != bytes || !valid_payload(header.next_header, payload, bytes, true)) {
-        return MINIOS_NET_FORWARD_ACTION_DROP;
+    return ntohs(header.payload_len) == bytes && valid_payload(header.next_header, payload, bytes, true);
+}
+
+bool ipv6_egress_allowed(const Ipv6Hdr& original, const IpsecTransit& transit, const u8* src, const u8* dst) {
+    if (!ipv6_addr_is_multicast(original.dst)) {
+        return routable6(dst);
     }
-    if (!ipsec_forward_policy_allows(MINIOS_NET_IPSEC_FAMILY_IPV6, header.src, header.dst, header.next_header, payload,
-                                     bytes, packet)) {
-        return MINIOS_NET_FORWARD_ACTION_DROP;
+    if (transit.from_tunnel) {
+        return !transit.tunneled && !memcmp(dst, original.dst, sizeof(original.dst));
     }
-    if (header.hop_limit <= 1 || packet.len() > MINIOS_NET_FORWARD_MTU_BYTES) {
-        return exception(header.next_header, payload, header.hop_limit <= 1);
+    if (!transit.tunneled || !ipv6_local_address_matches(src)) {
+        return false;
     }
+    return routable6(dst);
+}
+
+ForwardAction build_ipv6_egress(SkBuff& packet, Ipv6Hdr header, bool from_tunnel, u16& mtu_bytes) {
     --header.hop_limit;
+    const auto* const payload = packet.data + sizeof(header);
     packet.pull(sizeof(header));
     IpsecTransit transit{reinterpret_cast<const u8*>(&header), MINIOS_NET_FORWARD_ETH_HEADER_BYTES, mtu_bytes};
+    transit.from_tunnel = from_tunnel;
     u8 outer_src[MINIOS_NET_FORWARD_IPV6_ADDRESS_BYTES]{};
     u8 outer_dst[MINIOS_NET_FORWARD_IPV6_ADDRESS_BYTES]{};
     u8 wire = 0;
@@ -260,7 +265,7 @@ ForwardAction forward_ipv6(SkBuff& packet, bool enabled, u16& mtu_bytes) {
         }
         return MINIOS_NET_FORWARD_ACTION_DROP;
     }
-    if (drop || !routable6(outer_dst)) {
+    if (drop || !ipv6_egress_allowed(header, transit, outer_src, outer_dst)) {
         return MINIOS_NET_FORWARD_ACTION_DROP;
     }
     header.payload_len = htons(static_cast<u16>(packet.len()));
@@ -280,5 +285,97 @@ ForwardAction forward_ipv6(SkBuff& packet, bool enabled, u16& mtu_bytes) {
         return MINIOS_NET_FORWARD_ACTION_DROP;
     }
     return MINIOS_NET_FORWARD_ACTION_SEND;
+}
+
+bool global_udp_group(const Ipv6Hdr& header) {
+    constexpr u8 MINIOS_NET_FORWARD_IPV6_GLOBAL_SCOPE = 0x0e;
+    constexpr u8 MINIOS_NET_FORWARD_IPV6_TRANSIENT_SCOPE = 0x1e;
+    constexpr u8 MINIOS_NET_FORWARD_IPV6_PREFIX_SCOPE = 0x3e;
+    if (header.next_header != transport::MINIOS_NET_SOCKET_UDP_PROTOCOL || !ipv6_addr_is_multicast(header.dst)) {
+        return false;
+    }
+    const auto scope = header.dst[1];
+    if (scope == MINIOS_NET_FORWARD_IPV6_GLOBAL_SCOPE || scope == MINIOS_NET_FORWARD_IPV6_TRANSIENT_SCOPE) {
+        return true;
+    }
+    return scope == MINIOS_NET_FORWARD_IPV6_PREFIX_SCOPE;
+}
+
+bool multicast_ingress_allowed(const SkBuff& original, bool source_on_link) {
+    if (original.network.get() || original.len() < sizeof(Ipv6Hdr)) {
+        return false;
+    }
+    if (original.len() > MINIOS_NET_FORWARD_MTU_BYTES) {
+        return false;
+    }
+    if (source_on_link) {
+        return original.multicast_ingress && !original.ipsec_layer_count;
+    }
+    return original.unicast_ingress && original.ipsec_tunnel_depth == 1;
+}
+}  // namespace
+
+ForwardAction forward_ipv6(SkBuff& packet, bool enabled, u16& mtu_bytes) {
+    mtu_bytes = MINIOS_NET_FORWARD_MTU_BYTES;
+    if (!eligible(packet, enabled) || packet.len() < sizeof(Ipv6Hdr)) {
+        return MINIOS_NET_FORWARD_ACTION_DROP;
+    }
+    Ipv6Hdr header{};
+    memcpy(&header, packet.data, sizeof(header));
+    if (!valid_ipv6_transit(packet, header) || !routable6(header.dst)) {
+        return MINIOS_NET_FORWARD_ACTION_DROP;
+    }
+    const auto* const payload = packet.data + sizeof(header);
+    const auto bytes = packet.len() - sizeof(header);
+    if (!ipsec_forward_policy_allows(MINIOS_NET_IPSEC_FAMILY_IPV6, header.src, header.dst, header.next_header, payload,
+                                     bytes, packet)) {
+        return MINIOS_NET_FORWARD_ACTION_DROP;
+    }
+    if (header.hop_limit <= 1 || packet.len() > MINIOS_NET_FORWARD_MTU_BYTES) {
+        return exception(header.next_header, payload, header.hop_limit <= 1);
+    }
+    return build_ipv6_egress(packet, header, false, mtu_bytes);
+}
+
+SkBuff* forward_ipv6_multicast(const SkBuff& original, bool source_on_link) {
+    if (!multicast_ingress_allowed(original, source_on_link)) {
+        return nullptr;
+    }
+    Ipv6Hdr header{};
+    memcpy(&header, original.data, sizeof(header));
+    if (header.hop_limit <= 1 || !global_udp_group(header)) {
+        return nullptr;
+    }
+    if (!valid_ipv6_transit(original, header)) {
+        return nullptr;
+    }
+    const auto* const payload = original.data + sizeof(header);
+    const auto bytes = original.len() - sizeof(header);
+    transport::UdpHdr udp{};
+    memcpy(&udp, payload, sizeof(udp));
+    if (!udp.checksum || ipv6_transport_checksum(header.next_header, header.src, header.dst, payload, bytes)) {
+        return nullptr;
+    }
+    if (!ipsec_forward_policy_allows(MINIOS_NET_IPSEC_FAMILY_IPV6, header.src, header.dst, header.next_header, payload,
+                                     bytes, original)) {
+        return nullptr;
+    }
+    // Local sockets still need the original datagram and its IN decision.
+    // Clone only after reverse-path, scope, checksum and FWD admission.
+    lib::ScopedOwner<SkBuff, SkBuff::free> copy(SkBuff::alloc(MINIOS_NET_FORWARD_ETH_HEADER_BYTES));
+    if (!copy) {
+        return nullptr;
+    }
+    if (!copy->put_bytes(original.data, original.len())) {
+        return nullptr;
+    }
+    copy->mark = original.mark;
+    copy->multicast_ingress = original.multicast_ingress;
+    u16 mtu_bytes = MINIOS_NET_FORWARD_MTU_BYTES;
+    const auto result = build_ipv6_egress(*copy, header, !source_on_link, mtu_bytes);
+    if (result != MINIOS_NET_FORWARD_ACTION_SEND) {
+        return nullptr;
+    }
+    return copy.release();
 }
 }  // namespace net::detail

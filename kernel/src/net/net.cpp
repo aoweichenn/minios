@@ -1386,6 +1386,18 @@ bool ipv6_parse_extension_headers(SkBuff*& skb, u8& next_header, const u8 src[MI
     }
 }
 
+void route_ipv6_group(const SkBuff& original, const u8* source) {
+    const auto& root = *proc::container::root_net_namespace();
+    if (!root.ipv6_multicast_forward.load() || !root.ipv6_forward.load()) {
+        return;
+    }
+    auto* const copy = detail::forward_ipv6_multicast(original, ipv6_prefix_on_link(source));
+    if (copy) {
+        const auto* const outer = reinterpret_cast<const Ipv6Hdr*>(copy->data);
+        (void)ipv6_transmit_built(copy, outer->dst);
+    }
+}
+
 void ipv6_input(SkBuff* skb) {
     if (skb->len() < sizeof(Ipv6Hdr)) {
         SkBuff::free(skb);
@@ -1415,7 +1427,11 @@ void ipv6_input(SkBuff* skb) {
         route_transit(skb, true);
         return;
     }
-    if (ipv6_addr_is_multicast(destination) || ipv6_addr_is_loopback(destination)) {
+    if (ipv6_addr_is_multicast(destination)) {
+        route_ipv6_group(*skb, source);
+        skb->multicast_ingress = false;
+        skb->unicast_ingress = false;
+    } else if (ipv6_addr_is_loopback(destination)) {
         skb->unicast_ingress = false;
     }
     skb->pull(sizeof(Ipv6Hdr));
@@ -1486,6 +1502,21 @@ void ipv6_input(SkBuff* skb) {
     }
 }
 
+bool ipv6_group_mac_matches(const EthHdr& eth, const SkBuff& packet) {
+    constexpr u8 MINIOS_NET_ETH_IPV6_MULTICAST_PREFIX = 0x33;
+    constexpr usize MINIOS_NET_ETH_IPV6_MULTICAST_SUFFIX_BYTES = 4;
+    if (packet.len() < sizeof(EthHdr) + sizeof(Ipv6Hdr)) {
+        return false;
+    }
+    if (eth.dst[0] != MINIOS_NET_ETH_IPV6_MULTICAST_PREFIX || eth.dst[1] != MINIOS_NET_ETH_IPV6_MULTICAST_PREFIX) {
+        return false;
+    }
+    const auto* const ip = reinterpret_cast<const Ipv6Hdr*>(packet.data + sizeof(EthHdr));
+    const auto* const suffix = ip->dst + sizeof(ip->dst) - MINIOS_NET_ETH_IPV6_MULTICAST_SUFFIX_BYTES;
+    const auto* const mac = eth.dst + sizeof(eth.dst) - MINIOS_NET_ETH_IPV6_MULTICAST_SUFFIX_BYTES;
+    return ipv6_addr_is_multicast(ip->dst) && !memcmp(mac, suffix, MINIOS_NET_ETH_IPV6_MULTICAST_SUFFIX_BYTES);
+}
+
 void eth_input(SkBuff* skb) {
     if (skb->len() < sizeof(EthHdr)) {
         SkBuff::free(skb);
@@ -1496,6 +1527,9 @@ void eth_input(SkBuff* skb) {
     constexpr u8 MINIOS_NET_ETH_EMPTY_SOURCE[sizeof(eth->src)]{};
     const auto valid_sender = !(eth->src[0] & 1U) && memcmp(eth->src, MINIOS_NET_ETH_EMPTY_SOURCE, sizeof(eth->src));
     skb->unicast_ingress = valid_sender && !memcmp(eth->dst, g_local_mac, sizeof(eth->dst));
+    if (valid_sender && etype == MINIOS_NET_ETH_IPV6_TYPE) {
+        skb->multicast_ingress = ipv6_group_mac_matches(*eth, *skb);
+    }
     memcpy(skb->src_mac, eth->src, 6);
     skb->pull(sizeof(EthHdr));
 

@@ -30,6 +30,7 @@ struct CachedPage {
     bool writing = false;
     bool invalidated = false;                                       // 摘链后等待正在同步或读取的调用者归还引用。
     mm::CacheLru lru = mm::CacheLru::MINIOS_MM_CACHE_LRU_INACTIVE;  // Under the page cache lock.
+    bool workingset = false;                                        // A previous activation survives LRU aging.
     u32 refcount = 0;
     // First dirtier of the current interval, guarded by the page cache lock.
     // A writeback attempt takes this reference and returns it on retry.

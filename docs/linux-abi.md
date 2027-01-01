@@ -135,6 +135,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。
 
+### 工作集事件（待验证）
+
+`memory.stat` 和 `memory.numa_stat` 按重新装入页的计费组向祖先累计 `workingset_refault_anon`、`workingset_refault_file`、`workingset_activate_anon`、`workingset_activate_file`、`workingset_restore_anon`、`workingset_restore_file`。跨组重新装入只计 `refault`。多个换入共享一次淘汰记录，`pswpin` 仍按实际换入次数累计。`workingset_nodereclaim` 统计为当前淘汰记录腾出空间时复用的非空历史节点数。见[工作集历史](limits.md#工作集历史待验证)。
+
 ### 文件缓存的回收分类（待验证）
 
 `memory.stat` 和 `memory.numa_stat` 的 `active_file`、`inactive_file` 和 `unevictable` 按字节分类已计费的缓存页。`unevictable` 当前只包括受 `SHM_LOCK` 保护的实际缓存页，不含段内空洞和独立的 tmpfs 后备块。`RLIMIT_MEMLOCK` 仍按整个段向上取整到页计费。

@@ -258,12 +258,27 @@ struct ReclaimEvents {
     u64 stolen = 0;
 };
 
+struct WorkingSetEvents {
+    u64 refaults = 0;
+    u64 activations = 0;
+    u64 restores = 0;
+};
+
+enum class RefaultKind : u8 {
+    MINIOS_PROC_MEMORY_REFAULT_ANON,
+    MINIOS_PROC_MEMORY_REFAULT_FILE,
+    MINIOS_PROC_MEMORY_REFAULT_LOCKED_FILE,
+};
+
 // Cumulative subtree events, guarded by Cgroup::lock. Reclaim counts
 // eligible frames, while faults count completed resolutions.
 struct VirtualMemoryEvents {
     ReclaimEvents direct{};
     ReclaimEvents background{};
     ReclaimEvents proactive{};
+    WorkingSetEvents anon{};
+    WorkingSetEvents file{};
+    u64 shadow_reclaims = 0;
     u64 faults = 0;
     u64 major_faults = 0;
     u64 thp_faults = 0;
@@ -310,6 +325,7 @@ struct Cgroup {
     KernelMemoryClasses memory_classes{};
     mm::MappedPages mapped{};
     u64 inactive_anon_pages = 0;
+    u64 nonresident_age = 0;
     VirtualMemoryEvents vm_events{};
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
@@ -408,6 +424,12 @@ struct Cgroup {
     // Reclassify charged anonymous mappings under the rmap lock. The space
     // pins this group. O(depth), no allocation, independent of limits.
     void change_inactive_anon(u64 pages, bool added);
+    // Caller pins this group and serializes eviction or publication with
+    // the swap/cache lock. Both take the charge path, O(depth), no allocation.
+    // The age is local to this group. A refault under a different owner
+    // still counts, but cannot use the original owner's activation window.
+    [[nodiscard]] u64 record_eviction(bool reclaimed_shadow_node);
+    [[nodiscard]] bool record_refault(RefaultKind kind, u64 owner_id, u64 age, bool was_active);
     bool try_charge_memory(u64 pages, bool hugetlb = false);
     // Optional anonymous THP charge. Same locking and release as ordinary
     // memory. On refusal the caller retries one base page; no OOM event.

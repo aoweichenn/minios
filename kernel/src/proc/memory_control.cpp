@@ -319,6 +319,45 @@ void Cgroup::change_inactive_anon(u64 pages, bool added) {
     }
 }
 
+u64 Cgroup::record_eviction(bool reclaimed_shadow_node) {
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        ++cursor->nonresident_age;
+        if (reclaimed_shadow_node) {
+            ++cursor->vm_events.shadow_reclaims;
+        }
+    }
+    return this->nonresident_age;
+}
+
+bool Cgroup::record_refault(RefaultKind kind, u64 owner_id, u64 age, bool was_active) {
+    const MemoryPath path(*this);
+    const auto file = kind != RefaultKind::MINIOS_PROC_MEMORY_REFAULT_ANON;
+    const auto& classes = this->memory_classes;
+    const auto rss = this->memory_current_pages - this->memory_kernel_pages - this->memory_hugetlb_pages;
+    const auto anonymous = rss - this->mapped.cached();
+    const auto cache = classes.active_file_bytes + classes.inactive_file_bytes();
+    // Count intervening evictions and reactivations, not wall time. The
+    // faulting page is charged before publication. Uncharged root pages
+    // still have an immediate refault window of one page.
+    const auto window = anonymous + cache / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto distance = this->nonresident_age - age;
+    const auto eligible = owner_id == this->id && kind != RefaultKind::MINIOS_PROC_MEMORY_REFAULT_LOCKED_FILE;
+    const auto recent = eligible && (!distance || distance < window);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        auto& events = file ? cursor->vm_events.file : cursor->vm_events.anon;
+        ++events.refaults;
+        if (recent) {
+            ++cursor->nonresident_age;
+            ++events.activations;
+            if (was_active) {
+                ++events.restores;
+            }
+        }
+    }
+    return recent;
+}
+
 bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
     return charge_resident(*this, pages,
                            hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB

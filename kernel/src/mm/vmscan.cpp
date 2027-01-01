@@ -39,6 +39,7 @@ struct RmapEntry {
 struct TrackedPage {
     paddr_t pa = 0;
     bool active = true;
+    bool workingset = false;
     u32 rmap_count = 0;
     lib::ListHead lru_link{};
     lib::ListHead hash_link{};
@@ -54,11 +55,14 @@ enum class SlotState : u8 {
 using enum SlotState;
 struct SwapSlot {
     SlotState state = MINIOS_MM_SWAP_FREE_STATE;
+    bool has_shadow = false;
+    bool was_active = false;
     u32 refcount = 0;
     u16 comp_len = 0;
     u16 raw_frame_idx = 0;
     u8* comp_buf = nullptr;
     proc::Cgroup* owner_group = nullptr;
+    u64 eviction_age = 0;
 };
 static_assert(MINIOS_MM_SWAP_RESERVED_FRAMES <= UINT16_MAX);
 static_assert(MINIOS_MM_ZSWAP_LIMIT_BYTES <= UINT16_MAX);
@@ -144,6 +148,9 @@ void change_inactive_locked(MmStruct& space, bool added) {
 void set_active_locked(TrackedPage& page, bool active) {
     KASSERT(page.active != active, "duplicate anonymous LRU transition");
     page.active = active;
+    if (active) {
+        page.workingset = true;
+    }
     for (auto* link = page.rmap_list.next; link != &page.rmap_list; link = link->next) {
         auto* const entry = lib::container_of(link, &RmapEntry::page_link);
         change_inactive_locked(*entry->mm, !active);
@@ -172,6 +179,32 @@ void unlink_tracked_locked(TrackedPage* tp) {
             --g_inactive_pages;
         }
     }
+}
+
+// Hold a separate reference for each published swap PTE. The reservation
+// survives until the scan has visited every alias, even if an earlier
+// alias is concurrently unmapped.
+void publish_swap_alias(u64 index, bool first, bool was_active) {
+    sync::IrqLockGuard guard(g_swap_lock);
+    auto& slot = g_swap_slots[index];
+    if (first) {
+        slot.eviction_age = slot.owner_group->record_eviction(false);
+        slot.was_active = was_active;
+        slot.has_shadow = true;
+    }
+    ++slot.refcount;
+}
+
+void consume_swap_shadow(TrackedPage& page, const MmStruct& space, u64 index) {
+    sync::IrqLockGuard guard(g_swap_lock);
+    auto& slot = g_swap_slots[index];
+    if (!slot.has_shadow) {
+        return;
+    }
+    slot.has_shadow = false;
+    auto* const group = space.group ? space.group : proc::container::root_cgroup();
+    page.workingset = group->record_refault(proc::RefaultKind::MINIOS_PROC_MEMORY_REFAULT_ANON, slot.owner_group->id,
+                                            slot.eviction_age, slot.was_active);
 }
 
 void free_slot_storage_locked(SwapSlot& slot) {
@@ -264,11 +297,14 @@ void fail_next_rmap_allocation() {
 }
 #endif
 
-bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
+bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va, u64 slot) {
     if (!g_initialized) {
         return false;
     }
     if (pa == 0 || !mm) {
+        return false;
+    }
+    if (slot != MINIOS_MM_RMAP_NO_SWAP_SLOT && slot >= MINIOS_MM_SWAP_SLOT_LIMIT) {
         return false;
     }
 
@@ -321,6 +357,9 @@ bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
     }
     ++tp->rmap_count;
     ++g_rmap_entries;
+    if (slot != MINIOS_MM_RMAP_NO_SWAP_SLOT) {
+        consume_swap_shadow(*tp, *mm, slot);
+    }
     return true;
 }
 
@@ -799,9 +838,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
             i32 level = 0;
             u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
             if (maps_frame(pte, level, pa)) {
-                if (unmapped > 0) {
-                    swap_dup_slot(static_cast<u64>(slot));
-                }
+                publish_swap_alias(static_cast<u64>(slot), !unmapped, tp->workingset);
                 *pte = swap_pte;
                 if (ent->mm->rss_pages > 0) {
                     --ent->mm->rss_pages;
@@ -818,9 +855,8 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
             delete ent;
         }
 
-        if (unmapped == 0) {
-            swap_free_slot(static_cast<u64>(slot));
-        } else {
+        swap_free_slot(static_cast<u64>(slot));
+        if (unmapped) {
             ++g_swap_outs;
             proc::container::note_swap_out(swap_owner);
         }

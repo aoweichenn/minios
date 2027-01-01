@@ -1453,7 +1453,7 @@ struct MemoryStatOutput {
     }
 };
 
-void render_node_events(const MemoryStatOutput& stat) {
+void render_node_events(const MemoryStatOutput& stat, const proc::VirtualMemoryEvents& events) {
     constexpr char MINIOS_FS_CGROUPFS_STAT_REFAULT_ANON[] = "workingset_refault_anon";
     constexpr char MINIOS_FS_CGROUPFS_STAT_REFAULT_FILE[] = "workingset_refault_file";
     constexpr char MINIOS_FS_CGROUPFS_STAT_ACTIVATE_ANON[] = "workingset_activate_anon";
@@ -1464,13 +1464,13 @@ void render_node_events(const MemoryStatOutput& stat) {
     constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_WORKER[] = "pgdemote_kswapd";
     constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_DIRECT[] = "pgdemote_direct";
     constexpr char MINIOS_FS_CGROUPFS_STAT_DEMOTE_HUGE[] = "pgdemote_khugepaged";
-    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_ANON, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_FILE, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_ANON, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_FILE, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_ANON, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_FILE, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_NODE_RECLAIM, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_ANON, events.anon.refaults);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_REFAULT_FILE, events.file.refaults);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_ANON, events.anon.activations);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_ACTIVATE_FILE, events.file.activations);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_ANON, events.anon.restores);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_RESTORE_FILE, events.file.restores);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_NODE_RECLAIM, events.shadow_reclaims);
     // Linux pgdemote counts migration to another memory tier, not LRU aging.
     stat.field(MINIOS_FS_CGROUPFS_STAT_DEMOTE_WORKER, 0);
     stat.field(MINIOS_FS_CGROUPFS_STAT_DEMOTE_DIRECT, 0);
@@ -1565,7 +1565,7 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out, bool numa) {
     if (!numa) {
         stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_KEY, slab);
     }
-    render_node_events(stat);
+    render_node_events(stat, events);
     if (!numa) {
         render_vm_events(out, events, zswap);
     }

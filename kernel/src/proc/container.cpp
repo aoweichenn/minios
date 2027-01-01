@@ -421,6 +421,8 @@ void init() {
     g_root_cgroup.memory_slab_bytes = 0;
     g_root_cgroup.memory_classes = {};
     g_root_cgroup.mapped = {};
+    g_root_cgroup.inactive_anon_pages = 0;
+    g_root_cgroup.nonresident_age = 0;
     g_root_cgroup.vm_events = {};
     g_root_cgroup.kernel_bytes = 0;
     g_root_cgroup.memory_peak_pages = 0;

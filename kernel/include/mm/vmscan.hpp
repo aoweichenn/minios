@@ -67,7 +67,10 @@ void fail_next_rmap_allocation();
 
 // Register a (mm, va) -> pa anonymous user page mapping into rmap & Active LRU
 // 已登记或新增成功返回 true。元数据分配失败返回 false，调用方仍拥有物理页。
-[[nodiscard]] bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va);
+// On swap-in, pass the pinned source slot. Consume its eviction history
+// only after successful registration, before publishing the resident PTE.
+constexpr u64 MINIOS_MM_RMAP_NO_SWAP_SLOT = UINT64_MAX;
+[[nodiscard]] bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va, u64 slot = MINIOS_MM_RMAP_NO_SWAP_SLOT);
 
 // Remove a single (mm, va) mapping from rmap (drops TrackedPage when last
 // mapping disappears)

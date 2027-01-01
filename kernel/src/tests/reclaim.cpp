@@ -519,6 +519,108 @@ void check_cgroup_swap_limit() {
     lib::kprintf("[reclaim] cgroup memory.swap limit: PASS\n");
 }
 
+__attribute__((noinline)) void check_swap_refaults(proc::Cgroup& group) {
+    constexpr u64 MINIOS_TESTS_RECLAIM_SWAP_RELOADS = 2;
+    const auto& events = group.vm_events.anon;
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(space && bind_memory_group(space.get(), &group), "refault address space");
+    const auto base = mm_mmap_anon(space.get(), 0, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK);
+    const auto fault = [base](MmStruct* target) {
+        return do_page_fault(target, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
+    };
+    KASSERT(base && fault(space.get()), "refault fixture page");
+    KASSERT(vmscan::reclaim_cgroup_pages(&group, 1) == 1, "refault fixture eviction");
+    lib::ScopedOwner<MmStruct, mm_destroy> child(mm_clone_cow(space.get()));
+    KASSERT(child && child->swap_pages == 1, "clone refault slot");
+#ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+    vmscan::fail_next_rmap_allocation();
+    KASSERT(!fault(child.get()) && !events.refaults, "failed swap-in consumed shadow");
+#endif
+    KASSERT(fault(child.get()), "first refault");
+    KASSERT(events.refaults == 1 && events.activations == 1, "missing swap activation");
+    KASSERT(!events.restores && group.memory_swap_current_pages == 1, "shared swap history");
+    KASSERT(fault(space.get()), "second swap alias");
+    KASSERT(events.refaults == 1 && !group.memory_swap_current_pages, "shared shadow counted twice");
+    space.reset();
+    KASSERT(vmscan::reclaim_cgroup_pages(&group, 1) == 1, "second refault eviction");
+    KASSERT(fault(child.get()), "second refault");
+    KASSERT(events.refaults == MINIOS_TESTS_RECLAIM_SWAP_RELOADS && events.restores == 1, "lost swap working set");
+}
+
+__attribute__((noinline)) void check_file_refaults(proc::Cgroup& group) {
+    constexpr u64 MINIOS_TESTS_RECLAIM_SHADOW_COLLISION_INDEX = 2048;
+    constexpr u64 MINIOS_TESTS_RECLAIM_RECENT_RELOADS = 2;
+    constexpr u64 MINIOS_TESTS_RECLAIM_TOTAL_RELOADS = 3;
+    fs::Inode inode{};
+    inode.init_lists();
+    fs::InodeOps ops{};
+    ops.read_page = [](fs::Inode* file, u64, void*) { return file->size != 0; };
+    inode.iops = &ops;
+    inode.size = 1;
+    const auto load = [&](u64 index) {
+        proc::container::AllocationScope scope(&group);
+        lib::ScopedOwner<fs::CachedPage, fs::page_cache::release_page> page(fs::page_cache::get_page(&inode, index));
+        return static_cast<bool>(page);
+    };
+    const auto evict = [&] { return vmscan::reclaim_cgroup_pages(&group, 1, 0) == 1; };
+    const auto& events = group.vm_events.file;
+    KASSERT(load(0), "file refault fixture");
+    KASSERT(evict(), "first file eviction");
+    inode.size = 0;
+    KASSERT(!load(0) && !events.refaults, "failed read consumed shadow");
+    inode.size = 1;
+    KASSERT(load(0), "file refault");
+    KASSERT(load(0), "file cache hit");
+    KASSERT(events.refaults == 1 && events.activations == 1, "file activation counted twice");
+    KASSERT(!events.restores && group.memory_classes.active_file_bytes, "first file refault");
+    KASSERT(evict(), "evict active file page");
+    KASSERT(load(0), "restore active file page");
+    KASSERT(events.restores == 1 && events.activations == MINIOS_TESTS_RECLAIM_RECENT_RELOADS, "file restore");
+    KASSERT(evict(), "seed old file shadow");
+    KASSERT(load(1), "load competing page");
+    KASSERT(evict(), "age file shadow");
+    KASSERT(load(0), "refault expired page");
+    KASSERT(events.refaults == MINIOS_TESTS_RECLAIM_TOTAL_RELOADS && !group.memory_classes.active_file_bytes,
+            "expired file shadow activated");
+    fs::page_cache::discard_inode(&inode);
+    KASSERT(load(1) && events.refaults == MINIOS_TESTS_RECLAIM_TOTAL_RELOADS, "discard retained shadow");
+    KASSERT(evict(), "seed replacement node");
+    KASSERT(load(MINIOS_TESTS_RECLAIM_SHADOW_COLLISION_INDEX + 1), "shadow collision fixture");
+    const auto before = group.vm_events.shadow_reclaims;
+    KASSERT(evict() && group.vm_events.shadow_reclaims == before + 1, "shadow node replacement");
+    KASSERT(load(1) && events.refaults == MINIOS_TESTS_RECLAIM_TOTAL_RELOADS, "unrelated shadow matched");
+    KASSERT(evict(), "seed cross-group refault");
+    auto& parent = *group.memory_parent;
+    const auto before_parent = parent.vm_events.file;
+    {
+        proc::container::AllocationScope scope(&parent);
+        lib::ScopedOwner<fs::CachedPage, fs::page_cache::release_page> page(fs::page_cache::get_page(&inode, 1));
+        KASSERT(page, "cross-group refault");
+    }
+    KASSERT(parent.vm_events.file.refaults == before_parent.refaults + 1, "wrong refault owner");
+    KASSERT(parent.vm_events.file.activations == before_parent.activations, "cross-group age comparison");
+    KASSERT(events.refaults == MINIOS_TESTS_RECLAIM_TOTAL_RELOADS, "refault charged to eviction owner");
+    fs::page_cache::discard_inode(&inode);
+}
+
+__attribute__((noinline)) void check_working_set() {
+    constexpr char MINIOS_TESTS_RECLAIM_WORKING_PARENT[] = "refault";
+    constexpr char MINIOS_TESTS_RECLAIM_WORKING_CHILD[] = "leaf";
+    using Group = lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup>;
+    Group parent(proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_WORKING_PARENT, 0, 0));
+    KASSERT(parent, "working set parent");
+    Group leaf(proc::container::cgroup_create_child(parent.get(), MINIOS_TESTS_RECLAIM_WORKING_CHILD));
+    KASSERT(leaf, "working set leaf");
+    check_swap_refaults(*leaf);
+    check_file_refaults(*leaf);
+    KASSERT(parent->vm_events.anon.restores == 1 && parent->vm_events.file.restores == 1, "ancestor restore events");
+    KASSERT(parent->vm_events.shadow_reclaims == leaf->vm_events.shadow_reclaims, "ancestor shadow reclaims");
+    KASSERT(proc::container::cgroup_remove_child(parent.get(), MINIOS_TESTS_RECLAIM_WORKING_CHILD),
+            "remove refault group");
+    leaf.reset();
+    KASSERT(!proc::container::cgroup_descendants(*parent).dying, "file history pinned a removed cgroup");
+}
+
 __attribute__((noinline)) void check_cache_writeback_hit(proc::Cgroup& group) {
     fs::Inode inode{};
     inode.init_lists();
@@ -576,6 +678,7 @@ __attribute__((noinline)) void check_cache_lru_accounting() {
     touch(0);
     touch(1);
     KASSERT(classes.unevictable_bytes == MINIOS_TESTS_RECLAIM_FILE_PAIR_BYTES, "sparse lock charge");
+    KASSERT(group->vm_events.file.refaults == 1 && !group->vm_events.file.activations, "locked refault activated");
     KASSERT(!classes.active_file_bytes && !classes.inactive_file_bytes(), "locked page also on reclaim LRU");
     KASSERT(!vmscan::reclaim_cgroup_pages(group.get(), 1, 0), "locked page reclaimed");
     fs::page_cache::set_shm_locked(inode, false);
@@ -1359,6 +1462,7 @@ void check_reclaim() {
     check_anon_lru_accounting();
     check_cgroup_swap_limit();
     check_cache_lru_accounting();
+    check_working_set();
     check_reclaim_swappiness();
     check_cgroup_reclaim_protection();
     check_flusher_reclaim();

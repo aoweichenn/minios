@@ -32,6 +32,40 @@ u64 g_writebacks = 0;
 u64 g_writeback_sequence = 0;
 u64 g_readahead_pages = 0;
 
+// Bounded shadow-only nodes indexed by inode lifetime and logical page
+// range. No shadow owns an inode, a cache page, or a cgroup reference.
+constexpr usize MINIOS_FS_CACHE_SHADOW_NODE_COUNT = 256;
+constexpr usize MINIOS_FS_CACHE_SHADOW_NODE_PAGES = 8;
+static_assert(MINIOS_FS_CACHE_SHADOW_NODE_PAGES <= sizeof(u8) * __CHAR_BIT__);
+struct ShadowNode {
+    u64 inode_id = 0;
+    u64 range = 0;
+    u64 ages[MINIOS_FS_CACHE_SHADOW_NODE_PAGES]{};
+    u64 groups[MINIOS_FS_CACHE_SHADOW_NODE_PAGES]{};
+    u8 present = 0;
+    u8 active = 0;
+};
+
+ShadowNode g_shadow_nodes[MINIOS_FS_CACHE_SHADOW_NODE_COUNT]{};
+u64 g_last_shadow_id = 0;
+
+struct ShadowIndex {
+    u64 range;
+    usize offset;
+    u8 bit;
+    ShadowNode& node;
+
+    ShadowIndex(u64 inode_id, u64 index)
+            : range(index / MINIOS_FS_CACHE_SHADOW_NODE_PAGES),
+              offset(index % MINIOS_FS_CACHE_SHADOW_NODE_PAGES),
+              bit(static_cast<u8>(1U << offset)),
+              node(g_shadow_nodes[(inode_id + range) % MINIOS_FS_CACHE_SHADOW_NODE_COUNT]) {}
+
+    [[nodiscard]] bool matches(u64 inode_id) const {
+        return this->node.inode_id == inode_id && this->node.range == this->range;
+    }
+};
+
 void record_error_locked(Inode& inode) {
     ++g_writeback_sequence;
     inode.writeback_error = g_writeback_sequence;
@@ -121,6 +155,63 @@ void set_lru_locked(CachedPage& page, mm::CacheLru next) {
         group->change_cache_lru(page.lru, next);
     }
     page.lru = next;
+    if (next == MINIOS_MM_CACHE_LRU_ACTIVE) {
+        page.workingset = true;
+    }
+}
+
+proc::Cgroup& history_owner(const CachedPage& page) {
+    auto* const owner = cached_page_owner(page);
+    return owner ? *owner : *proc::container::root_cgroup();
+}
+
+void remember_eviction_locked(const CachedPage& page) {
+    auto& id = page.inode->cache_shadow_id;
+    if (!id) {
+        if (g_last_shadow_id == UINT64_MAX) {
+            return;
+        }
+        id = ++g_last_shadow_id;
+    }
+    const ShadowIndex index(id, page.page_index);
+    auto& node = index.node;
+    const auto replace = !index.matches(id);
+    auto& owner = history_owner(page);
+    const auto age = owner.record_eviction(replace && node.present);
+    if (replace) {
+        node.inode_id = id;
+        node.range = index.range;
+        node.present = 0;
+        node.active = 0;
+    }
+    node.groups[index.offset] = owner.id;
+    node.ages[index.offset] = age;
+    node.present |= index.bit;
+    if (page.workingset) {
+        node.active |= index.bit;
+    } else {
+        node.active &= static_cast<u8>(~index.bit);
+    }
+}
+
+void consume_shadow_locked(CachedPage& page) {
+    const auto id = page.inode->cache_shadow_id;
+    if (!id) {
+        return;
+    }
+    const ShadowIndex index(id, page.page_index);
+    auto& node = index.node;
+    if (!index.matches(id) || !(node.present & index.bit)) {
+        return;
+    }
+    node.present &= static_cast<u8>(~index.bit);
+    const auto kind = page.inode->shm_locked ? proc::RefaultKind::MINIOS_PROC_MEMORY_REFAULT_LOCKED_FILE
+                                             : proc::RefaultKind::MINIOS_PROC_MEMORY_REFAULT_FILE;
+    const auto recent = history_owner(page).record_refault(kind, node.groups[index.offset], node.ages[index.offset],
+                                                           (node.active & index.bit) != 0);
+    if (recent) {
+        set_lru_locked(page, MINIOS_MM_CACHE_LRU_ACTIVE);
+    }
 }
 
 void cache_hit_locked(CachedPage& page) {
@@ -201,6 +292,7 @@ bool pin_cached_inode(Inode* inode) {
 }
 
 void detach_clean_locked(CachedPage& page) {
+    remember_eviction_locked(page);
     erase_page_locked(*page.inode, page);
     page.lru_link.unlink();
     page.inode_link.unlink();
@@ -446,6 +538,9 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* blo
         return nullptr;
     }
     mm::buddy::pa_to_page(pa)->flags |= mm::MINIOS_MM_PAGE_CACHE_MASK;
+    // Only the winning insertion consumes history. I/O failure, allocation
+    // failure, invalidation and a racing fill leave it untouched.
+    consume_shadow_locked(*cp);
     if (inode->shm_locked) {
         set_lru_locked(*cp, MINIOS_MM_CACHE_LRU_UNEVICTABLE);
     }
@@ -648,6 +743,7 @@ namespace {
 void discard_locked(Inode* inode) {
     using enum proc::CacheState;
     ++inode->cache_generation;
+    inode->cache_shadow_id = 0;
     clear_page_index_locked(*inode);
     while (!inode->cached_pages.empty()) {
         lib::ListHead* node = inode->cached_pages.pop_front();

@@ -391,6 +391,9 @@ struct Inode {
     sync::IrqSpinLock writeback_lock;
     u64 writeback_error = 0;   // 页缓存锁保护，保留最近一次失败的序号，成功重试不清除。
     u64 cache_generation = 0;  // 由页缓存锁保护。失效时递增，禁止发布旧读结果。
+    // Lazy identity for eviction history, cleared on cache invalidation.
+    // Protected by the page cache lock; never derived from an inode address.
+    u64 cache_shadow_id = 0;
 
     // Embedded Page Cache list head for this inode (AddressSpace)
     lib::ListHead cached_pages{};

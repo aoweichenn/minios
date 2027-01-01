@@ -261,7 +261,7 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
         return false;
     }
     // Keep the original PTE and its swap reference until all allocations succeed.
-    const auto tracked = vmscan::rmap_add(pa, mm, page_va);
+    const auto tracked = vmscan::rmap_add(pa, mm, page_va, slot);
     if (!tracked) {
         buddy::free_page(pa);
         return false;

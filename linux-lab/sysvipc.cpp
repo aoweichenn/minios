@@ -747,6 +747,72 @@ int32_t namespace_isolation() {
     return 0;
 }
 
+bool message_capacity(decltype(STDIN_FILENO) queue) {
+    constexpr auto MINIOS_LAB_SYSVIPC_QUEUE_TEXT_BYTES = 3;
+    constexpr auto MINIOS_LAB_SYSVIPC_QUEUE_TWO_MESSAGES = 2;
+    struct Message {
+        decltype(INT64_C(0)) type = 1;
+        char text[MINIOS_LAB_SYSVIPC_QUEUE_TEXT_BYTES]{};
+    };
+    Message message{};
+    msginfo baseline{};
+    if (msgctl(0, MSG_INFO, reinterpret_cast<msqid_ds*>(&baseline)) < 0) {
+        return false;
+    }
+    msqid_ds status{};
+    if (msgctl(queue, IPC_STAT, &status)) {
+        return false;
+    }
+    const auto configure = [&](auto bytes) {
+        status.msg_qbytes = bytes;
+        return msgctl(queue, IPC_SET, &status) == 0;
+    };
+    if (!configure(0) || !is_error(msgsnd(queue, &message, 0, IPC_NOWAIT), EAGAIN)) {
+        return false;
+    }
+    if (!configure(1) || !is_error(msgsnd(queue, &message, sizeof(message.text), IPC_NOWAIT), EAGAIN)) {
+        return false;
+    }
+    if (msgsnd(queue, &message, 0, IPC_NOWAIT) || !is_error(msgsnd(queue, &message, 0, IPC_NOWAIT), EAGAIN)) {
+        return false;
+    }
+    if (!configure(sizeof(message.text)) || msgsnd(queue, &message, sizeof(message.text), IPC_NOWAIT)) {
+        return false;
+    }
+    if (!configure(0) || msgctl(queue, IPC_STAT, &status)) {
+        return false;
+    }
+    if (status.msg_qbytes || status.msg_qnum != MINIOS_LAB_SYSVIPC_QUEUE_TWO_MESSAGES) {
+        return false;
+    }
+    msginfo active{};
+    if (msgctl(0, MSG_INFO, reinterpret_cast<msqid_ds*>(&active)) < 0 || active.msgpool != baseline.msgpool) {
+        return false;
+    }
+    if (active.msgmap != baseline.msgmap + MINIOS_LAB_SYSVIPC_QUEUE_TWO_MESSAGES ||
+        active.msgtql != baseline.msgtql + MINIOS_LAB_SYSVIPC_QUEUE_TEXT_BYTES) {
+        return false;
+    }
+    if (msgrcv(queue, &message, 0, 0, IPC_NOWAIT) != 0 ||
+        msgrcv(queue, &message, sizeof(message.text), 0, IPC_NOWAIT) != MINIOS_LAB_SYSVIPC_QUEUE_TEXT_BYTES) {
+        return false;
+    }
+    if (msgctl(0, MSG_INFO, reinterpret_cast<msqid_ds*>(&active)) < 0) {
+        return false;
+    }
+    return active.msgmap == baseline.msgmap && active.msgtql == baseline.msgtql;
+}
+
+bool message_limits() {
+    constexpr auto MINIOS_LAB_SYSVIPC_QUEUE_MODE = 0600;
+    const auto queue = msgget(IPC_PRIVATE, IPC_CREAT | MINIOS_LAB_SYSVIPC_QUEUE_MODE);
+    if (queue < 0) {
+        return false;
+    }
+    const auto valid = message_capacity(queue);
+    return !msgctl(queue, IPC_RMID, nullptr) && valid;
+}
+
 int32_t status_commands() {
     const auto msgid = msgget(MINIOS_LAB_SYSVIPC_STATUS_MSG_KEY, IPC_CREAT | IPC_EXCL | 0600);
     if (msgid < 0) {
@@ -901,6 +967,10 @@ int32_t run_tests() {
     const auto namespace_result = namespace_isolation();
     if (namespace_result) {
         return 400 + namespace_result;
+    }
+    if (!message_limits()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_QUEUE_LIMIT_ERROR = 650;
+        return MINIOS_LAB_SYSVIPC_QUEUE_LIMIT_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

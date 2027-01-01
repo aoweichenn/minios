@@ -98,7 +98,7 @@ IpcMessageQueue* queue_at_locked(IpcNamespace& ns, usize index) {
 }
 
 i64 highest_queue_index_locked(const IpcNamespace& ns) {
-    i64 highest = -1;
+    i64 highest = 0;
     for (usize i = 0; i < MINIOS_PROC_IPC_MSG_QUEUE_LIMIT; ++i) {
         if (ns.queues[i].used) {
             highest = static_cast<i64>(i);
@@ -108,22 +108,29 @@ i64 highest_queue_index_locked(const IpcNamespace& ns) {
 }
 
 void fill_queue_info(const IpcNamespace& ns, LinuxMsgInfo& info, bool active_counts) {
+    constexpr usize MINIOS_PROC_LINUX_IPC_POOL_KIB_BYTES = 1024;
+    constexpr auto MINIOS_PROC_LINUX_IPC_POOL_CAPACITY_KIB =
+        MINIOS_PROC_IPC_MSG_QUEUE_LIMIT * MINIOS_PROC_IPC_MSG_QUEUE_BYTES / MINIOS_PROC_LINUX_IPC_POOL_KIB_BYTES;
+    constexpr auto MINIOS_PROC_LINUX_IPC_HEADER_CAPACITY =
+        MINIOS_PROC_IPC_MSG_QUEUE_LIMIT * MINIOS_PROC_IPC_MSG_COUNT_LIMIT;
     i32 active = 0;
     i32 messages = 0;
+    i32 bytes = 0;
     for (const auto& queue : ns.queues) {
         if (!queue.used) {
             continue;
         }
         ++active;
         messages += static_cast<i32>(queue.count);
+        bytes += static_cast<i32>(queue.cbytes);
     }
-    info.msgpool = active_counts ? active : static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT);
-    info.msgmap = messages;
+    info.msgpool = active_counts ? active : static_cast<i32>(MINIOS_PROC_LINUX_IPC_POOL_CAPACITY_KIB);
+    info.msgmap = active_counts ? messages : static_cast<i32>(MINIOS_PROC_LINUX_IPC_HEADER_CAPACITY);
     info.msgmax = static_cast<i32>(MINIOS_PROC_IPC_MSG_TEXT_BYTES);
     info.msgmnb = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_BYTES);
     info.msgmni = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT);
     info.msgssz = static_cast<i32>(MINIOS_PROC_LINUX_IPC_MSG_SSIZE);
-    info.msgtql = static_cast<i32>(MINIOS_PROC_IPC_MSG_QUEUE_LIMIT * MINIOS_PROC_IPC_MSG_COUNT_LIMIT);
+    info.msgtql = active_counts ? bytes : static_cast<i32>(MINIOS_PROC_LINUX_IPC_HEADER_CAPACITY);
     info.msgseg = MINIOS_PROC_LINUX_IPC_MSG_SEG;
 }
 
@@ -166,7 +173,9 @@ bool ipc_allowed(const IpcNamespace& ns, const IpcMessageQueue& queue, const sch
 }
 
 bool queue_has_space(const IpcMessageQueue& queue, usize length) {
-    if (queue.count >= MINIOS_PROC_IPC_MSG_COUNT_LIMIT) {
+    // qbytes also limits the number of queued zero-length messages. A
+    // lowered bound may be below existing use; those messages stay readable.
+    if (queue.count >= MINIOS_PROC_IPC_MSG_COUNT_LIMIT || queue.count >= queue.qbytes) {
         return false;
     }
     if (length > queue.qbytes) {
@@ -392,9 +401,6 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
             if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
-            if (size > queue->qbytes) {
-                return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
-            }
             if (queue_has_space(*queue, size)) {
                 queue->messages[queue->count++] = pending;
                 queue->cbytes += size;
@@ -583,7 +589,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         if (!syscall::copy_from_user(&requested, buffer, sizeof(requested))) {
             return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
         }
-        if (requested.msg_qbytes == 0 || requested.msg_qbytes > MINIOS_PROC_IPC_MSG_QUEUE_BYTES) {
+        if (requested.msg_qbytes > MINIOS_PROC_IPC_MSG_QUEUE_BYTES) {
             return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
         }
         sync::IrqLockGuard guard(ns->lock);

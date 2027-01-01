@@ -40,6 +40,8 @@
 
 [System V 消息队列按序号复制](next-progress.md#消息队列按序号复制)已支持 `MSG_COPY`，并补齐普通接收的负类型选择，待统一验证。
 
+[消息队列容量和使用统计](next-progress.md#消息队列容量和使用统计)已接入零容量、空消息和 `MSG_INFO` 字段，待统一验证。
+
 `capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。

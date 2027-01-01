@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `msgctl` 容量与计数（待验证）
+
+`IPC_SET` 可将 `msg_qbytes` 置零，阻止后续发送，已排队的消息不丢失。空消息仍受条数限制。单条消息在系统上限内但当前队列无法容纳时，非阻塞发送返回 `EAGAIN`。`MSG_INFO` 的 `msgpool`、`msgmap`、`msgtql` 分别为当前队列数、消息条数和正文总字节。空命名空间的 `IPC_INFO`、`MSG_INFO` 返回 0。
+
 ### `msgrcv` 按序号复制（待验证）
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。

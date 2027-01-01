@@ -112,8 +112,11 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYSVIPC_MSG_KIND = 81,
     MINIOS_FS_PROCFS_SYSVIPC_SEM_KIND = 82,
     MINIOS_FS_PROCFS_SYSVIPC_SHM_KIND = 83,
+    MINIOS_FS_PROCFS_IO_KIND = 84,
+    MINIOS_FS_PROCFS_TID_DIR_KIND = 85,
 };
 
+constexpr char MINIOS_FS_PROCFS_PID_IO_NAME[] = "io";
 constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
 constexpr u64 MINIOS_FS_PROCFS_NR_HUGEPAGES_INO = 127;
 constexpr u64 MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_INO = 128;
@@ -1662,6 +1665,156 @@ isize proc_write(File* file, const void* buf, usize len) {
     return static_cast<isize>(len);
 }
 
+// Assigned only inside the task registry. Neither an inherited descriptor
+// nor reuse of a numeric PID can redirect a previously opened view.
+u64 g_last_io_identity = 0;
+constexpr i64 MINIOS_FS_PROCFS_IO_ESRCH_CODE = -3;
+struct IoView {
+    u64 identity = 0;
+    bool thread = false;
+    Snapshot snapshot{};
+};
+
+struct IoQuery {
+    sched::Task& viewer;
+    u32 pid;
+    IoView* view;
+    Inode* metadata = nullptr;
+    sched::IoCounters* counters = nullptr;
+    i64 result = MINIOS_FS_PROCFS_IO_ESRCH_CODE;
+};
+
+bool matches_io_target(const IoQuery& query, sched::Task& task) {
+    if (!task.process) {
+        return false;
+    }
+    if (query.view && query.view->identity) {
+        if (query.view->thread) {
+            return query.view->identity == task.proc_io_id;
+        }
+        return !task.leader && query.view->identity == task.process->proc_io_id;
+    }
+    if (!query.pid) {
+        return &task == &query.viewer.group_leader();
+    }
+    return proc::container::pid_in_namespace(task, query.viewer.pid_ns) == query.pid;
+}
+
+bool may_read_io(const sched::Task& viewer, const sched::Task& target) {
+    if (!proc::ptrace::ptrace_may_access(viewer, target, false, true)) {
+        return false;
+    }
+    if (viewer.process == target.process) {
+        return true;
+    }
+    const auto& caller = *viewer.process;
+    const auto& process = *target.process;
+    u64 effective = 0;
+    {
+        sync::IrqLockGuard guard(caller.capability_lock);
+        if (proc::userns::capable(caller, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE)) {
+            return true;
+        }
+        effective = caller.cap_effective;
+    }
+    sync::IrqLockGuard guard(process.capability_lock);
+    return caller.user_ns == process.user_ns && !(process.cap_permitted & ~effective);
+}
+
+void collect_io(sched::Task* task, void* raw) {
+    auto& query = *static_cast<IoQuery*>(raw);
+    if (query.result != MINIOS_FS_PROCFS_IO_ESRCH_CODE || !matches_io_target(query, *task)) {
+        return;
+    }
+    auto& process = *task->process;
+    query.result = 0;
+    if (query.metadata) {
+        query.metadata->uid = process.euid;
+        query.metadata->gid = process.egid;
+        return;
+    }
+    if (!may_read_io(query.viewer, *task)) {
+        query.result = static_cast<i64>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
+        return;
+    }
+    auto& view = *query.view;
+    if (!view.identity) {
+        view.thread = view.thread || task->leader;
+        auto& identity = view.thread ? task->proc_io_id : process.proc_io_id;
+        if (!identity) {
+            if (g_last_io_identity == UINT64_MAX) {
+                query.result = static_cast<i64>(FileError::MINIOS_FS_ERROR_OVERFLOW_CODE);
+                return;
+            }
+            identity = ++g_last_io_identity;
+        }
+        view.identity = identity;
+        return;
+    }
+    auto& totals = *query.counters;
+    totals = task->io_snapshot();
+    if (view.thread) {
+        return;
+    }
+    totals.add(process.collected_io);
+    for (auto* link = process.members.next; link != &process.members; link = link->next) {
+        const auto* const member = lib::container_of(link, &sched::Task::member_link);
+        totals.add(member->io_snapshot());
+    }
+}
+
+i64 proc_io_open(File* file) {
+    auto* const viewer = sched::current();
+    if (!viewer) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
+    }
+    lib::ScopedOwner<IoView> view(new IoView());
+    if (!view) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    view->thread = proc_key_aux(file->inode) != 0;
+    IoQuery query{*viewer, proc_key_pid(file->inode), view.get()};
+    sched::for_each_task(collect_io, &query);
+    if (query.result) {
+        return query.result;
+    }
+    file->priv = view.release();
+    return 0;
+}
+
+isize proc_io_read(File* file, void* buffer, usize length) {
+    constexpr char MINIOS_FS_PROCFS_IO_COUNTER_FORMAT[] =
+        "rchar: %lu\nwchar: %lu\nsyscr: %lu\nsyscw: %lu\nread_bytes: %lu\nwrite_bytes: %lu\ncancelled_write_bytes: "
+        "%lu\n";
+    auto* const viewer = sched::current();
+    if (!viewer || !file->priv) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
+    }
+    sync::IrqLockGuard io(file->inode->io_lock);
+    auto& view = *static_cast<IoView*>(file->priv);
+    auto& snapshot = view.snapshot;
+    if (!file->offset || !snapshot.size) {
+        sched::IoCounters counters{};
+        IoQuery query{*viewer, 0, &view, nullptr, &counters};
+        sched::for_each_task(collect_io, &query);
+        if (query.result) {
+            snapshot.size = 0;
+            return query.result;
+        }
+        snapshot.size =
+            lib::ksnprintf(snapshot.bytes, sizeof(snapshot.bytes), MINIOS_FS_PROCFS_IO_COUNTER_FORMAT,
+                           counters.read_chars, counters.written_chars, counters.read_calls, counters.write_calls,
+                           counters.read_bytes, counters.write_bytes, counters.cancelled_bytes);
+    }
+    return read_snapshot_locked(*file, snapshot, buffer, length);
+}
+
+const FileOps MINIOS_FS_PROCFS_IO_FILE_OPS = {
+    .read = proc_io_read,
+    .close = [](File* file) { delete static_cast<IoView*>(file->priv); },
+    .open = proc_io_open,
+};
+
 const FileOps MINIOS_FS_PROCFS_FILE_OPS = {
     .read = proc_read,
     .write = nullptr,
@@ -2786,7 +2939,25 @@ bool pid_subdirectory(const char* name) {
 
 LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
     ProcEntryKind kind = ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND;
-    if (strcmp(name, "status") == 0) {
+    if (strcmp(name, MINIOS_FS_PROCFS_PID_IO_NAME) == 0) {
+        constexpr u32 MINIOS_FS_PROCFS_IO_OWNER_MODE = 0400;
+        const auto pid = proc_key_pid(dir);
+        const auto thread = proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
+        lib::ScopedOwner<Inode> file(make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1),
+                                                    ProcEntryKind::MINIOS_FS_PROCFS_IO_KIND, pid, thread));
+        auto* const viewer = sched::current();
+        if (!file || !viewer) {
+            return {};
+        }
+        IoQuery query{*viewer, pid, nullptr, file.get()};
+        sched::for_each_task(collect_io, &query);
+        if (query.result) {
+            return {};
+        }
+        file->mode = MINIOS_FS_PROCFS_IO_OWNER_MODE;
+        file->fops = &MINIOS_FS_PROCFS_IO_FILE_OPS;
+        return {file.release()};
+    } else if (strcmp(name, "status") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND;
     } else if (strcmp(name, "maps") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND;
@@ -2884,6 +3055,7 @@ isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
     const char* const names[] = {"status",
                                  "stat",
                                  "schedstat",
+                                 MINIOS_FS_PROCFS_PID_IO_NAME,
                                  "cmdline",
                                  "environ",
                                  "comm",
@@ -3147,7 +3319,8 @@ LookupResult proc_task_lookup(Inode* dir, const char* name, Inode*) {
     if (!query.present) {
         return {};
     }
-    return {make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), tid)};
+    return {make_proc_dir(dir->sb, g_proc_next_ino.fetch_add(1), ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND,
+                          &MINIOS_FS_PROCFS_PID_DIR_INODE_OPS, tid)};
 }
 
 struct VisibleIds {

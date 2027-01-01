@@ -125,6 +125,28 @@ struct ScheduleStats {
     }
 };
 
+// Byte and syscall counters for /proc/<pid>/io. Aggregation follows Linux
+// unsigned counter arithmetic. Callers hold the source and destination locks.
+struct IoCounters {
+    u64 read_chars = 0;
+    u64 written_chars = 0;
+    u64 read_calls = 0;
+    u64 write_calls = 0;
+    u64 read_bytes = 0;
+    u64 write_bytes = 0;
+    u64 cancelled_bytes = 0;
+
+    void add(const IoCounters& source) {
+        this->read_chars += source.read_chars;
+        this->written_chars += source.written_chars;
+        this->read_calls += source.read_calls;
+        this->write_calls += source.write_calls;
+        this->read_bytes += source.read_bytes;
+        this->write_bytes += source.write_bytes;
+        this->cancelled_bytes += source.cancelled_bytes;
+    }
+};
+
 // Process / Kernel-Thread Control Block (analogous to Linux `struct task_struct`)
 struct Task {
     u32 pid = 0;
@@ -211,6 +233,19 @@ struct Task {
     u64 memory_high_over_pages = 0;
     u64 swap_high_over_pages = 0;
     proc::IoUsage pending_io{};  // Current task only; consumed before returning to user space.
+    u64 proc_io_id = 0;          // Lazy, unique file identity under the task registry.
+    // Terminal lock: no allocation, blocking or second lock while held.
+    // The current task updates; procfs and the reaper take snapshots.
+    mutable sync::IrqSpinLock io_counter_lock{};
+    IoCounters io_counters{};
+    void account_io(const IoCounters& delta) {
+        sync::IrqLockGuard guard(this->io_counter_lock);
+        this->io_counters.add(delta);
+    }
+    [[nodiscard]] IoCounters io_snapshot() const {
+        sync::IrqLockGuard guard(this->io_counter_lock);
+        return this->io_counters;
+    }
     u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }
     u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }
     proc::MountNamespace* mnt_ns = nullptr;

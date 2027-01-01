@@ -5227,6 +5227,24 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
     return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
 }
 
+namespace {
+// Account after seccomp and descriptor checks, once per VFS call regardless
+// of vector count, staging-buffer size or partial transfer.
+i64 account_read(sched::Task& task, i64 result) {
+    if (result != MINIOS_PROC_LINUX_EBADF_CODE) {
+        task.account_io({.read_chars = result > 0 ? static_cast<u64>(result) : 0, .read_calls = 1});
+    }
+    return result;
+}
+
+i64 account_write(sched::Task& task, i64 result) {
+    if (result != MINIOS_PROC_LINUX_EBADF_CODE) {
+        task.account_io({.written_chars = result > 0 ? static_cast<u64>(result) : 0, .write_calls = 1});
+    }
+    return result;
+}
+}  // namespace
+
 i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck);
 
 i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
@@ -5522,11 +5540,11 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_PREAD64_NUMBER: {
             const auto file = detail::lookup(a);
-            return detail::file_read_at(file.get(), b, c, d);
+            return account_read(*task, detail::file_read_at(file.get(), b, c, d));
         }
         case MINIOS_PROC_LINUX_PWRITE64_NUMBER: {
             const auto file = detail::lookup(a);
-            return detail::file_write_at(file.get(), b, c, d);
+            return account_write(*task, detail::file_write_at(file.get(), b, c, d));
         }
         case MINIOS_PROC_LINUX_TIMERFD_CREATE_NUMBER: {
             return detail::timerfd_create_call(*task, a, b);
@@ -5585,13 +5603,13 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return read_directory(detail::lookup(a).get(), b, c);
         }
         case MINIOS_PROC_LINUX_READ_NUMBER: {
-            return detail::file_read(detail::lookup(a).get(), b, c, nullptr);
+            return account_read(*task, detail::file_read(detail::lookup(a).get(), b, c, nullptr));
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
-            return detail::output(fd, b, c, false);
+            return account_write(*task, detail::output(fd, b, c, false));
         }
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
-            return detail::output(fd, b, c, true);
+            return account_write(*task, detail::output(fd, b, c, true));
         }
         case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
             const auto sink = detail::lookup(a);
@@ -5602,7 +5620,12 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             if (c || sink->inode->type != fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE) {
                 return MINIOS_PROC_LINUX_EINVAL_CODE;
             }
-            return detail::file_read(detail::lookup(b).get(), 0, d, sink.get());
+            const auto result = detail::file_read(detail::lookup(b).get(), 0, d, sink.get());
+            if (result >= 0) {
+                const auto bytes = static_cast<u64>(result);
+                task->account_io({.read_chars = bytes, .written_chars = bytes, .read_calls = 1, .write_calls = 1});
+            }
+            return result;
         }
         case MINIOS_PROC_LINUX_READLINKAT_NUMBER: {
             return readlink_at(*task, static_cast<i32>(a), b, c, d);

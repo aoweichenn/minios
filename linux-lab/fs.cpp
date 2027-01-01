@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -10537,6 +10538,238 @@ int32_t procinfo_auxv() {
     return 0;
 }
 
+constexpr char MINIOS_LAB_FS_PROC_IO_SELF[] = "/proc/self/io";
+constexpr char MINIOS_LAB_FS_PROC_IO_SUFFIX[] = "/io";
+constexpr auto MINIOS_LAB_FS_PROC_IO_TEXT_BYTES = 512;
+constexpr auto MINIOS_LAB_FS_PROC_IO_PATH_BYTES = 96;
+constexpr auto MINIOS_LAB_FS_PROC_IO_PIPE_ENDS = 2;
+
+struct ProcIoCounters {
+    uint_least64_t read_chars = 0;
+    uint_least64_t written_chars = 0;
+    uint_least64_t read_calls = 0;
+    uint_least64_t write_calls = 0;
+    uint_least64_t read_bytes = 0;
+    uint_least64_t write_bytes = 0;
+    uint_least64_t cancelled = 0;
+};
+
+bool parse_proc_io(const char* text, ProcIoCounters& counters) {
+    constexpr auto MINIOS_LAB_FS_PROC_IO_DIGITS = 32;
+    constexpr char MINIOS_LAB_FS_PROC_IO_READ_CHARS[] = "rchar:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_WRITE_CHARS[] = "wchar:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_READ_CALLS[] = "syscr:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_WRITE_CALLS[] = "syscw:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_READ_BYTES[] = "read_bytes:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_WRITE_BYTES[] = "write_bytes:";
+    constexpr char MINIOS_LAB_FS_PROC_IO_CANCELLED[] = "cancelled_write_bytes:";
+    const auto field = [&](const char* key, auto& value) {
+        char number[MINIOS_LAB_FS_PROC_IO_DIGITS]{};
+        return status_line(text, key, number, sizeof(number)) && parse_decimal_fields(number, &value, 1);
+    };
+    if (!field(MINIOS_LAB_FS_PROC_IO_READ_CHARS, counters.read_chars) ||
+        !field(MINIOS_LAB_FS_PROC_IO_WRITE_CHARS, counters.written_chars)) {
+        return false;
+    }
+    if (!field(MINIOS_LAB_FS_PROC_IO_READ_CALLS, counters.read_calls) ||
+        !field(MINIOS_LAB_FS_PROC_IO_WRITE_CALLS, counters.write_calls)) {
+        return false;
+    }
+    if (!field(MINIOS_LAB_FS_PROC_IO_READ_BYTES, counters.read_bytes) ||
+        !field(MINIOS_LAB_FS_PROC_IO_WRITE_BYTES, counters.write_bytes)) {
+        return false;
+    }
+    return field(MINIOS_LAB_FS_PROC_IO_CANCELLED, counters.cancelled);
+}
+
+bool read_proc_io(const char* path, ProcIoCounters& counters) {
+    char text[MINIOS_LAB_FS_PROC_IO_TEXT_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    return read_status_text(path, text, sizeof(text), length) && parse_proc_io(text, counters);
+}
+
+bool proc_io_short_read(decltype(STDIN_FILENO) fd, decltype(STDIN_FILENO)* channel) {
+    constexpr auto MINIOS_LAB_FS_PROC_IO_VECTORS = 2;
+    char text[MINIOS_LAB_FS_PROC_IO_TEXT_BYTES]{};
+    if (read(fd, text, 1) != 1) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_FS_PROC_IO_FIRST_BYTES = 3;
+    constexpr auto MINIOS_LAB_FS_PROC_IO_LAST_BYTES = 4;
+    char first[MINIOS_LAB_FS_PROC_IO_FIRST_BYTES]{};
+    char last[MINIOS_LAB_FS_PROC_IO_LAST_BYTES]{};
+    const iovec vectors[MINIOS_LAB_FS_PROC_IO_VECTORS] = {{first, sizeof(first)}, {last, sizeof(last)}};
+    char data[sizeof(first) + sizeof(last)]{};
+    if (writev(channel[1], vectors, MINIOS_LAB_FS_PROC_IO_VECTORS) != static_cast<ssize_t>(sizeof(data))) {
+        return false;
+    }
+    if (!read_exact_fd(channel[0], data, sizeof(data))) {
+        return false;
+    }
+    const auto tail = read(fd, text + 1, sizeof(text) - 1);
+    if (tail <= 0 || static_cast<decltype(sizeof(text))>(tail) >= sizeof(text) - 1) {
+        return false;
+    }
+    ProcIoCounters before{};
+    ProcIoCounters after{};
+    if (!parse_proc_io(text, before) || lseek(fd, 0, SEEK_SET) != 0) {
+        return false;
+    }
+    const auto count = read(fd, text, sizeof(text) - 1);
+    if (count <= 0) {
+        return false;
+    }
+    text[count] = 0;
+    if (!parse_proc_io(text, after) || after.write_calls != before.write_calls + 1) {
+        return false;
+    }
+    if (after.written_chars != before.written_chars + sizeof(data) || after.read_calls <= before.read_calls) {
+        return false;
+    }
+    return after.read_chars >= before.read_chars + sizeof(data) + static_cast<uint_least64_t>(tail) + 1;
+}
+
+struct IoWorker {
+    decltype(STDIN_FILENO) output;
+    bool ok = false;
+};
+
+void* proc_io_worker(void* raw) {
+    auto& worker = *static_cast<IoWorker*>(raw);
+    char path[MINIOS_LAB_FS_PROC_IO_PATH_BYTES]{};
+    const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (!format_pid_subpath(path, sizeof(path), tid, MINIOS_LAB_FS_PROC_IO_SUFFIX)) {
+        return nullptr;
+    }
+    ProcIoCounters before{};
+    ProcIoCounters after{};
+    const char value = 1;
+    if (!read_proc_io(path, before) || write(worker.output, &value, 1) != 1) {
+        return nullptr;
+    }
+    if (!format_pid_task_subpath(path, sizeof(path), getpid(), tid, MINIOS_LAB_FS_PROC_IO_SUFFIX)) {
+        return nullptr;
+    }
+    worker.ok = read_proc_io(path, after) && after.written_chars == before.written_chars + 1;
+    return nullptr;
+}
+
+bool proc_io_retired_target(decltype(STDIN_FILENO) fd, pid_t original, const char* path) {
+    char byte = 0;
+    if (read(fd, &byte, 1) != -1 || errno != ESRCH) {
+        return false;
+    }
+    if (!running_minios()) {
+        return true;
+    }
+    LabCloneArgs args{};
+    args.exit_signal = SIGCHLD;
+    args.set_tid = reinterpret_cast<decltype(args.set_tid)>(&original);
+    args.set_tid_size = 1;
+    const auto replacement = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!replacement) {
+        _exit(0);
+    }
+    if (replacement < 0) {
+        return false;
+    }
+    ProcIoCounters fresh{};
+    const auto visible = replacement == original && read_proc_io(path, fresh);
+    const auto gone = read(fd, &byte, 1) == -1 && errno == ESRCH;
+    const auto reaped = waited_child_ok(replacement);
+    return visible && gone && reaped;
+}
+
+bool proc_io_waited_child(decltype(STDIN_FILENO) output, uint_least64_t previous) {
+    decltype(STDIN_FILENO) permit[MINIOS_LAB_FS_PROC_IO_PIPE_ENDS]{};
+    if (pipe(permit)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        close(permit[1]);
+        char value = 0;
+        if (read(permit[0], &value, 1) != 1) {
+            _exit(1);
+        }
+        _exit(write(output, &value, 1) == 1 ? 0 : 1);
+    }
+    close(permit[0]);
+    if (child < 0) {
+        close(permit[1]);
+        return false;
+    }
+    char path[MINIOS_LAB_FS_PROC_IO_PATH_BYTES]{};
+    const auto named = format_pid_subpath(path, sizeof(path), child, MINIOS_LAB_FS_PROC_IO_SUFFIX);
+    const auto target = named ? open(path, O_RDONLY) : -1;
+    const char value = 1;
+    const auto released = write(permit[1], &value, 1) == 1;
+    close(permit[1]);
+    const auto waited = waited_child_ok(child);
+    if (target < 0) {
+        return false;
+    }
+    const auto gone = waited && proc_io_retired_target(target, child, path);
+    close(target);
+    if (!released || !gone) {
+        return false;
+    }
+    ProcIoCounters group{};
+    constexpr auto MINIOS_LAB_FS_PROC_IO_PARENT_CHILD_BYTES = 2;
+    return read_proc_io(MINIOS_LAB_FS_PROC_IO_SELF, group) &&
+           group.written_chars == previous + MINIOS_LAB_FS_PROC_IO_PARENT_CHILD_BYTES;
+}
+
+bool proc_io_aggregation(decltype(STDIN_FILENO) output) {
+    char path[MINIOS_LAB_FS_PROC_IO_PATH_BYTES]{};
+    const auto pid = getpid();
+    if (!format_pid_task_subpath(path, sizeof(path), pid, pid, MINIOS_LAB_FS_PROC_IO_SUFFIX)) {
+        return false;
+    }
+    ProcIoCounters leader{};
+    ProcIoCounters group{};
+    if (!read_proc_io(path, leader) || !read_proc_io(MINIOS_LAB_FS_PROC_IO_SELF, group)) {
+        return false;
+    }
+    const auto collected = group.written_chars - leader.written_chars;
+    IoWorker context{output};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, proc_io_worker, &context)) {
+        return false;
+    }
+    if (pthread_join(worker, nullptr) || !context.ok) {
+        return false;
+    }
+    if (!read_proc_io(path, leader) || !read_proc_io(MINIOS_LAB_FS_PROC_IO_SELF, group)) {
+        return false;
+    }
+    if (group.written_chars < leader.written_chars + collected + 1) {
+        return false;
+    }
+    return proc_io_waited_child(output, group.written_chars);
+}
+
+bool procinfo_io_views() {
+    constexpr char MINIOS_LAB_FS_PROC_IO_DIRECTORY[] = "/proc/self";
+    constexpr char MINIOS_LAB_FS_PROC_IO_NAME[] = "io";
+    if (!directory_has_entry(MINIOS_LAB_FS_PROC_IO_DIRECTORY, MINIOS_LAB_FS_PROC_IO_NAME, DT_REG)) {
+        return !running_minios();
+    }
+    decltype(STDIN_FILENO) channel[MINIOS_LAB_FS_PROC_IO_PIPE_ENDS]{};
+    if (pipe(channel)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_PROC_IO_SELF, O_RDONLY);
+    const auto snapshot = fd >= 0 && proc_io_short_read(fd, channel);
+    if (fd >= 0) {
+        close(fd);
+    }
+    const auto aggregate = snapshot && proc_io_aggregation(channel[1]);
+    close(channel[0]);
+    close(channel[1]);
+    return aggregate;
+}
+
 bool procinfo_schedule_views(uint32_t pid) {
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT = 3;
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_BUFFER_BYTES = 4096;
@@ -17906,6 +18139,11 @@ int32_t procinfo() {
         constexpr int32_t MINIOS_LAB_FS_PROCINFO_SCHEDSTAT_FAILURE = 147;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_SCHEDSTAT_FAILURE;
+    }
+    if (!procinfo_io_views()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_IO_FAILURE = 148;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_IO_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);

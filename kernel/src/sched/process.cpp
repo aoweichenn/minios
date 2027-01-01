@@ -1336,6 +1336,12 @@ i64 wait_process(WaitOptions options, i32& status) {
         {
             detail::Registry registry;
             result = collect_locked(process, registry.tasks(), registry.ptrace_zombies(), options, status, retired);
+            // Only a final wait by the actual parent transfers I/O. Ptrace
+            // stops, continuations and worker zombies do not own a process.
+            if (retired && retired->process && retired->process->parent == &process) {
+                process.collected_io.add(retired->process->collected_io);
+                process.collected_io.add(retired->io_snapshot());
+            }
         }
         if (retired) {
             detail::reap_child(retired);

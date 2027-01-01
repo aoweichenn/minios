@@ -1567,10 +1567,13 @@ void test_writeback_group() {
     auto* const inode = file->inode;
     auto* const page = page_cache::get_page(inode, 0);
     KASSERT(page, "writeback seed reload");
+    const auto initial_io = task.io_snapshot();
     assign_task_cgroup(task, leaf);
     page_cache::mark_dirty(page);
     assign_task_cgroup(task, root_cgroup());
     page_cache::mark_dirty(page);
+    const auto first_charge = initial_io.write_bytes + mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(task.io_snapshot().write_bytes == first_charge, "duplicate write charge for a dirty page");
     page_cache::release_page(page);
     constexpr u64 MINIOS_FS_TEST_WRITEBACK_RATE = 2;
     constexpr proc::IoUsage MINIOS_FS_TEST_WRITEBACK_SAMPLE{.writes = 1};
@@ -1591,6 +1594,7 @@ void test_writeback_group() {
     KASSERT(!parent->io_usage.writes, "failed transfer counted as a write");
     parent->io_limiter.configure({.wiops = MINIOS_FS_TEST_WRITEBACK_RATE});
     KASSERT(page_cache::shrink_lru(0), "writeback retry");
+    KASSERT(task.io_snapshot().write_bytes == first_charge, "writeback retry charged the writer again");
     KASSERT(!cgroup_descendants(*parent).dying, "successful writeback retained deleted group");
     KASSERT(inode->sb->active_users.load() == users, "eviction changed mount references");
     if (drivers::virtio_blk::is_real_virtio()) {
@@ -1612,7 +1616,10 @@ void test_writeback_group() {
     assign_task_cgroup(task, parent);
     page_cache::mark_dirty(discarded);
     assign_task_cgroup(task, root_cgroup());
+    const auto before_discard = task.io_snapshot().cancelled_bytes;
     page_cache::discard_inode(inode);
+    KASSERT(task.io_snapshot().cancelled_bytes == before_discard + mm::MINIOS_MM_PAGE_SIZE_BYTES,
+            "discarded dirty page missing from task I/O");
     page_cache::release_page(discarded);
     destroy_cgroup(parent);
     KASSERT(group_count() == before, "discard retained writeback owner");

@@ -388,6 +388,9 @@ void finish_exit(Task* prev, Task* leader) {
             sync::IrqLockGuard registry(g_all_tasks_lock);
             auto* const tracer = prev->ptrace_tracer;
             traced_zombie = tracer != nullptr;
+            if (prev->process) {
+                prev->process->collected_io.add(prev->io_snapshot());
+            }
             prev->member_link.unlink();
             prev->all_link.unlink();
             if (traced_zombie) {
@@ -1639,6 +1642,7 @@ bool begin_exec() {
             const auto detached = !caller_is_worker || p.leader_done;
             if (detached && owner->workers.load() == static_cast<u32>(caller_is_worker)) {
                 if (caller_is_worker) {
+                    p.collected_io.add(owner->io_snapshot());
                     owner->all_link.unlink();
                     self->pid = owner->pid;
                     self->ns_pid = owner->ns_pid;

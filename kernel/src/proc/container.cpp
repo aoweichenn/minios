@@ -400,6 +400,9 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
 
 void note_block_completion(const drivers::virtio_blk::Completion& sample) {
     if (auto* const task = sched::current()) {
+        if (sample.operations && !sample.write) {
+            task->account_io({.read_bytes = sample.bytes});
+        }
         const auto waited_us = pressure_add_saturating(sample.queued_us, sample.elapsed_us);
         account_task(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, waited_us, waited_us, &sample);
     }

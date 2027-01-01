@@ -561,6 +561,9 @@ void mark_dirty(CachedPage* cp) {
     if (!cp->dirty && !cp->invalidated) {
         if (cp->inode->iops && cp->inode->iops->block_writeback) {
             cp->writeback_group.reset(pin_dirty_group());
+            if (auto* const task = sched::current()) {
+                task->account_io({.write_bytes = mm::MINIOS_MM_PAGE_SIZE_BYTES});
+            }
         }
         cp->dirty = true;
         change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_CLEAN, MINIOS_PROC_MEMORY_CACHE_DIRTY);
@@ -751,6 +754,11 @@ void discard_locked(Inode* inode) {
         cp->lru_link.unlink();
         set_lru_locked(*cp, MINIOS_MM_CACHE_LRU_INACTIVE);
         if (cp->dirty && g_dirty_pages > 0) {
+            if (cp->writeback_group) {
+                if (auto* const task = sched::current()) {
+                    task->account_io({.cancelled_bytes = mm::MINIOS_MM_PAGE_SIZE_BYTES});
+                }
+            }
             change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_DIRTY, MINIOS_PROC_MEMORY_CACHE_CLEAN);
             --g_dirty_pages;
         }

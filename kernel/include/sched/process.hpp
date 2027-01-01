@@ -202,6 +202,10 @@ struct Process {
     FsContext* fs = nullptr;
     SignalHandlers* handlers = nullptr;
     IoContext* io = nullptr;
+    // Task registry lock. Includes retired workers and waited-for children.
+    // The leader contributes separately for as long as it remains registered.
+    IoCounters collected_io{};
+    u64 proc_io_id = 0;
     SemUndoContext* sem_undo = nullptr;
     lib::ListHead sibling;
     // 无哨兵双向环。只含存活进程，每组可从任一成员出发。组长提前退出不会使环失效。

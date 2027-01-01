@@ -6,6 +6,7 @@
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <sched/sched.hpp>
 
 namespace fs {
 namespace {
@@ -48,6 +49,11 @@ bool direct_store(Inode& inode, u64 position, const u8* src, usize count, u8* sc
     if (!stored) {
         inode.size = old_size;
         return false;
+    }
+    if (inode.iops->block_writeback) {
+        if (auto* const task = sched::current()) {
+            task->account_io({.write_bytes = count});
+        }
     }
     if (pinned) {
         memcpy(arch::direct_ptr<u8>(pinned->data_pa), scratch, MINIOS_FS_DIRECT_PAGE_BYTES);

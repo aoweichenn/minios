@@ -287,6 +287,12 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
+### 进程和线程的 `io` 文件（待验证）
+
+`/proc/self/io` 和 `/proc/<tgid>/io` 报告进程汇总，`/proc/<tgid>/task/<tid>/io` 和非组长的 `/proc/<tid>/io` 报告单个线程。打开和生成新快照时按文件系统凭证、可转储状态和目标用户命名空间中的 `CAP_SYS_PTRACE` 检查权限。目标消失后尝试刷新返回 `ESRCH`。
+
+`rchar`、`wchar` 按实际返回的正字节数累计；`syscr`、`syscw` 按调用次数累计，包括有效描述符上的 EOF。`writev` 的多个片段只计一次，成功的 `sendfile` 同时计读和写。`read_bytes`、`write_bytes` 和 `cancelled_write_bytes` 的具体口径见[任务 I/O 计数](limits.md#任务-io-计数待验证)。
+
 ### 线程调度统计（待验证）
 
 `/proc/self/schedstat`、`/proc/<pid>/schedstat` 和 `/proc/<pid>/task/<tid>/schedstat` 使用三个空格分隔的十进制字段：运行纳秒、运行队列等待纳秒、调入次数。`status` 中的 `voluntary_ctxt_switches` 统计阻塞等离开可运行状态的切换，`nonvoluntary_ctxt_switches` 统计仍可运行时被换出的次数。参考内核若未编译 `schedstat`，仍检查 `status` 字段。

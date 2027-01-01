@@ -305,6 +305,12 @@ MiniFS 在页面第一次从干净变脏时固定写入者所在组。页回收�
 新增 `scripts/test_crypto.py` 固定输入用例，通过独立 HMAC 实现生成多次请求的预期值，并覆盖未播种、越界请求、清除与重新初始化。`procinfo` 加入 `AT_RANDOM`、随机设备读取、系统调用标志与缓冲区边界用例。上述代码和 VirtIO 队列路径尚未运行，不能据此作安全认证或随机性保证。
 
 
+### 进程和线程的 I/O 计数
+
+`/proc/<pid>/io` 汇总线程组、已退出线程和已收割子进程。`/proc/<pid>/task/<tid>/io` 只报告指定线程。`read`、`write`、`writev`、定位读写和 `sendfile` 按调用结果计数。块读取取自成功的 VirtIO 完成事件，MiniFS 写脏、直接写和取消写回单独统计。
+
+`procinfo` 增加短读与回卷、向量写、线程退出及子进程收割的计数检查。MiniOS 分支另用 `clone3.set_tid` 复用进程号，确认旧描述符不会指向新进程。`test_writeback_group` 增加重复写脏、写回重试和脏页丢弃计费检查。参考内核未提供 `io` 时跳过该视图，ABI 对照仍为 43 项。待统一验证。
+
 ### 每线程调度统计
 
 `sched.cpp` 在实际切换的边界累计运行时间、排队时间、调入次数和两类切出次数。`/proc/<pid>/schedstat` 以及对应的 `task/<tid>/schedstat` 输出运行纳秒、等待纳秒和调入次数。`status` 增加 `voluntary_ctxt_switches` 与 `nonvoluntary_ctxt_switches`。`procinfo` 新增目录、字段格式和计数单调性用例；`scripts/test_fair.py` 使用给定时间戳区分阻塞、排队和运行。尚未运行。

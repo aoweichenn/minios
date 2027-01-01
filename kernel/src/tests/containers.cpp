@@ -6,6 +6,7 @@
 #include <lib/panic.hpp>
 #include <mm/buddy.hpp>
 #include <mm/slub.hpp>
+#include <mm/sv39.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
@@ -470,6 +471,41 @@ __attribute__((noinline)) void check_cgroup_memory_hierarchy() {
     KASSERT(group_count() == before, "memory: retained ancestors");
 }
 
+void check_kernel_memory_classes() {
+    constexpr char MINIOS_TESTS_MEMORY_CLASSES_PARENT[] = "kernel-classes";
+    constexpr char MINIOS_TESTS_MEMORY_CLASSES_LEAF[] = "allocations";
+    const auto before = group_count();
+    auto* const parent = create_cgroup(MINIOS_TESTS_MEMORY_CLASSES_PARENT, 0, 0);
+    auto* const leaf = cgroup_create_child(parent, MINIOS_TESTS_MEMORY_CLASSES_LEAF);
+    KASSERT(parent && leaf, "kernel accounting groups");
+    mm::sv39::PageTable* table = nullptr;
+    paddr_t stack = 0;
+    {
+        AllocationScope scope(leaf);
+        table = mm::sv39::create_user_page_table();
+        KASSERT(table && leaf->memory_classes.table_bytes == mm::MINIOS_MM_PAGE_SIZE_BYTES, "root page table charge");
+        parent->memory_max_pages = 1;
+        stack = mm::buddy::alloc_kernel_pages(sched::MINIOS_SCHED_STACK_PAGE_ORDER, true,
+                                              mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
+        KASSERT(!stack && !parent->memory_classes.stack_bytes, "rejected stack charge leaked");
+        parent->memory_max_pages = UINT64_MAX;
+        stack = mm::buddy::alloc_kernel_pages(sched::MINIOS_SCHED_STACK_PAGE_ORDER, true,
+                                              mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
+        KASSERT(stack && leaf->memory_classes.stack_bytes == sched::MINIOS_SCHED_STACK_SIZE_BYTES, "stack charge");
+    }
+    KASSERT(parent->memory_classes.stack_bytes == leaf->memory_classes.stack_bytes, "ancestor stack charge");
+    KASSERT(parent->memory_classes.table_bytes == leaf->memory_classes.table_bytes, "ancestor table charge");
+    KASSERT(!parent->memory_slab_bytes, "stack and page table counted as slab");
+    KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_MEMORY_CLASSES_LEAF), "remove kernel allocation owner");
+    destroy_cgroup(leaf);
+    mm::sv39::destroy_user_page_table(table);
+    KASSERT(!parent->memory_classes.table_bytes && parent->memory_classes.stack_bytes, "table uncharge");
+    mm::buddy::free_pages(stack, sched::MINIOS_SCHED_STACK_PAGE_ORDER);
+    KASSERT(!parent->memory_classes.stack_bytes && !parent->memory_current_pages, "stack uncharge");
+    destroy_cgroup(parent);
+    KASSERT(group_count() == before, "kernel accounting group leak");
+}
+
 __attribute__((noinline)) void check_cgroup_memory_protection() {
     constexpr char MINIOS_TESTS_CONTAINERS_BUDGET_PARENT_NAME[] = "budget";
     constexpr char MINIOS_TESTS_CONTAINERS_BUDGET_CHILD_NAME[] = "small";
@@ -782,6 +818,7 @@ void check_containers() {
     check_pressure_switch();
     check_cgroup_pressure_and_oom();
     check_cgroup_memory_hierarchy();
+    check_kernel_memory_classes();
     check_cgroup_memory_protection();
     auto* const family = sched::kthread_create("family", check_family);
     KASSERT(family, "namespace init");

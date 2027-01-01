@@ -921,7 +921,8 @@ static paddr_t allocate_kthread_stack() {
         return 0;
     }
 #endif
-    return mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
+    return mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER, true,
+                                         mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
 }
 
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) {
@@ -988,7 +989,8 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
     task->mm = mm;
 
-    task->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
+    task->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER, true,
+                                                      mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
     if (!task->kstack_base) {
         delete task;
         return nullptr;
@@ -1186,7 +1188,8 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
             fs::keyring_process_forked(*parent->process, *child->process);
         }
     }
-    child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER);
+    child->kstack_base = mm::buddy::alloc_kernel_pages(MINIOS_SCHED_STACK_PAGE_ORDER, true,
+                                                       mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
     if (child->kstack_base == 0) {
         if (!thread) {
             delete child->process;

@@ -213,6 +213,30 @@ struct CpusetAllocation {
     bool remote_allowed = false;
 };
 
+// All values are subtree bytes under the group's lock. Dirty and writeback
+// are subsets of the cache, not additional charges.
+struct KernelMemoryClasses {
+    u64 stack_bytes = 0;
+    u64 table_bytes = 0;
+    u64 cache_bytes = 0;
+    u64 shmem_cache_bytes = 0;
+    u64 shmem_backing_bytes = 0;
+    u64 shmem_huge_bytes = 0;
+    u64 dirty_bytes = 0;
+    u64 writeback_bytes = 0;
+
+    [[nodiscard]] u64 shmem_bytes() const {
+        return this->shmem_cache_bytes + this->shmem_backing_bytes + this->shmem_huge_bytes;
+    }
+    [[nodiscard]] u64 file_bytes() const { return this->cache_bytes + this->shmem_bytes(); }
+};
+
+enum class CacheState : u8 {
+    MINIOS_PROC_MEMORY_CACHE_CLEAN,
+    MINIOS_PROC_MEMORY_CACHE_DIRTY,
+    MINIOS_PROC_MEMORY_CACHE_WRITEBACK,
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -249,6 +273,7 @@ struct Cgroup {
     u64 memory_hugetlb_pages = 0;
     u64 memory_kernel_pages = 0;
     u64 memory_slab_bytes = 0;
+    KernelMemoryClasses memory_classes{};
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
     u64 memory_peak_local_pages = 0;
@@ -330,8 +355,12 @@ struct Cgroup {
     // ancestors before publishing current/peak. A rejected charge records
     // events only. Match successful charges with releases on the same owner;
     // kernel objects additionally pin their group until release_kernel.
-    [[nodiscard]] bool charge_kernel(u64 bytes);
-    void release_kernel(u64 bytes);
+    [[nodiscard]] bool charge_kernel(u64 bytes,
+                                     mm::KernelPageKind kind = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB);
+    void release_kernel(u64 bytes, mm::KernelPageKind kind = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB);
+    // One already charged page, serialized by the cache lock. No allocation;
+    // takes hierarchy locks root-to-leaf, O(depth). Does not affect limits.
+    void change_cache_state(CacheState from, CacheState to);
     bool try_charge_memory(u64 pages, bool hugetlb = false);
     // Optional anonymous THP charge. Same locking and release as ordinary
     // memory. On refusal the caller retries one base page; no OOM event.

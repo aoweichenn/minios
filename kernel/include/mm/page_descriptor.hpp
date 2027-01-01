@@ -2,6 +2,7 @@
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
+#include <mm/page.hpp>
 namespace proc {
 struct Cgroup;
 }
@@ -21,6 +22,7 @@ constexpr u8 MINIOS_MM_PAGE_CHARGED_MASK = 1U << 7;  // 整块内核页持有费
 struct SlabMetadata {
     u16 inuse = 0;
     u16 capacity = 0;
+    KernelPageKind charge_kind = KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB;
     void* freelist = nullptr;
     union {
         void* cache = nullptr;

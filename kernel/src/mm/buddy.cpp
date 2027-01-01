@@ -172,7 +172,7 @@ paddr_t alloc_pages(usize order, bool zeroed, u64 floor_pages) {
     return result;
 }
 
-paddr_t alloc_kernel_pages(usize order, bool zeroed) {
+paddr_t alloc_kernel_pages(usize order, bool zeroed, KernelPageKind kind) {
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED
     if (auto* const task = sched::current()) {
         const auto reject = task->page_fault.reject();
@@ -189,18 +189,19 @@ paddr_t alloc_kernel_pages(usize order, bool zeroed) {
         return alloc_pages(order, zeroed);
     }
     const auto bytes = MINIOS_MM_PAGE_SIZE_BYTES << order;
-    const auto charged = group->charge_kernel(bytes);
+    const auto charged = group->charge_kernel(bytes, kind);
     if (!charged) {
         return 0;
     }
     const auto pa = alloc_pages(order, zeroed);
     if (!pa) {
-        group->release_kernel(bytes);
+        group->release_kernel(bytes, kind);
         return 0;
     }
     auto* const page = pa_to_page(pa);
     page->flags |= MINIOS_MM_PAGE_CHARGED_MASK;
     page->slab.owner = group;
+    page->slab.charge_kind = kind;
     return pa;
 }
 
@@ -214,7 +215,7 @@ void free_pages(paddr_t pa, usize order) {
     KASSERT(page != nullptr, "free outside RAM");
     // 当前调用者独占此块，在进入伙伴锁之前归还配额，避免最后一次引用释放重入。
     if (page->flags & MINIOS_MM_PAGE_CHARGED_MASK) {
-        page->slab.owner->release_kernel(size);
+        page->slab.owner->release_kernel(size, page->slab.charge_kind);
     }
     sync::IrqLockGuard guard(g_lock);
     KASSERT(!page->is_reserved(), "free of reserved page");

@@ -29621,6 +29621,54 @@ int32_t check_cgroup_io_pressure() {
     return 0;
 }
 
+bool cgroup_kernel_classes() {
+    constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_SELF[] = "0\n";
+    constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_STACK[] = "kernel_stack";
+    constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_TABLES[] = "pagetables";
+    constexpr auto MINIOS_LAB_FS_KERNEL_MEMORY_PAGE_BYTES = UINT64_C(4096);
+    constexpr auto MINIOS_LAB_FS_KERNEL_MEMORY_STACK_BYTES = UINT64_C(16384);
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, MINIOS_LAB_FS_KERNEL_MEMORY_SELF)) {
+        return false;
+    }
+    const auto* const path = MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT;
+    auto initial = UINT64_C(0);
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_KERNEL_MEMORY_STACK, initial)) {
+        return false;
+    }
+    const auto worker = fork();
+    if (worker < 0) {
+        return false;
+    }
+    if (!worker) {
+        auto stack = UINT64_C(0);
+        auto tables = UINT64_C(0);
+        if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_KERNEL_MEMORY_STACK, stack) ||
+            !cgroup_read_stat_field(path, MINIOS_LAB_FS_KERNEL_MEMORY_TABLES, tables)) {
+            _exit(1);
+        }
+        const auto aligned = tables && !(tables % MINIOS_LAB_FS_KERNEL_MEMORY_PAGE_BYTES);
+        _exit(aligned && stack == initial + MINIOS_LAB_FS_KERNEL_MEMORY_STACK_BYTES ? 0 : 1);
+    }
+    auto final_bytes = UINT64_C(0);
+    if (!waited_child_ok(worker)) {
+        return false;
+    }
+    return cgroup_read_stat_field(path, MINIOS_LAB_FS_KERNEL_MEMORY_STACK, final_bytes) && final_bytes == initial;
+}
+
+auto check_kernel_memory_stats() {
+    constexpr auto MINIOS_LAB_FS_KERNEL_MEMORY_ERROR = 25;
+    constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_DELEGATE[] = "+memory\n";
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, MINIOS_LAB_FS_KERNEL_MEMORY_DELEGATE)) {
+        return MINIOS_LAB_FS_KERNEL_MEMORY_ERROR;
+    }
+    const auto observer = fork();
+    if (!observer) {
+        _exit(cgroup_kernel_classes() ? 0 : 1);
+    }
+    return observer > 0 && waited_child_ok(observer) ? 0 : MINIOS_LAB_FS_KERNEL_MEMORY_ERROR;
+}
+
 int32_t check_hugetlb_accounting() {
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+hugetlb +memory\n")) {
         return 22;
@@ -31762,6 +31810,11 @@ int32_t cgroup_mount_child() {
         run_cgroup_resource_checks([]() -> int32_t { return cgroup_io_limit_checks() ? 0 : 21; });
     if (io_limit_result != 0) {
         return 300 + io_limit_result;
+    }
+    const auto classes_result = run_cgroup_resource_checks(check_kernel_memory_stats);
+    if (classes_result) {
+        constexpr auto MINIOS_LAB_FS_KERNEL_MEMORY_ERROR_BASE = 300;
+        return MINIOS_LAB_FS_KERNEL_MEMORY_ERROR_BASE + classes_result;
     }
     const auto hugetlb_result = run_cgroup_resource_checks(check_hugetlb_accounting);
     if (hugetlb_result != 0) {

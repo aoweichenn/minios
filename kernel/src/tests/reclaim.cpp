@@ -488,12 +488,19 @@ __attribute__((noinline)) void check_flusher_reclaim() {
     fs::Inode inode{};
     inode.init_lists();
     fs::InodeOps ops{};
-    auto writes = 0U;
-    inode.fs_priv = &writes;
+    struct WriteProbe {
+        proc::Cgroup* group;
+        u32 writes = 0;
+    };
+    WriteProbe probe{group};
+    inode.fs_priv = &probe;
     inode.iops = &ops;
     ops.write_page = [](fs::Inode* target, u64, const void*) {
-        ++*static_cast<u32*>(target->fs_priv);
-        return true;
+        auto& current = *static_cast<WriteProbe*>(target->fs_priv);
+        const auto& state = current.group->memory_classes;
+        KASSERT(state.writeback_bytes == MINIOS_MM_PAGE_SIZE_BYTES && !state.dirty_bytes, "writeback state transition");
+        ++current.writes;
+        return current.writes > 1;
     };
     {
         proc::container::AllocationScope scope(group);
@@ -501,19 +508,28 @@ __attribute__((noinline)) void check_flusher_reclaim() {
         auto* const clean = fs::page_cache::get_page(&inode, 1);
         KASSERT(dirty && clean, "flusher cache pages");
         fs::page_cache::mark_dirty(dirty);
+        fs::page_cache::mark_dirty(dirty);
         fs::page_cache::release_page(dirty);
         fs::page_cache::release_page(clean);
     }
+    const auto& state = group->memory_classes;
+    KASSERT(state.cache_bytes == MINIOS_TESTS_RECLAIM_FLUSHER_CACHE_PAGES * MINIOS_MM_PAGE_SIZE_BYTES, "cache charge");
+    KASSERT(state.dirty_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "duplicate dirty charge");
     auto& flusher = sched::current()->io_flusher;
     const auto previous = flusher;
     flusher = true;
     const auto reclaimed = vmscan::reclaim_cgroup_pages(group, MINIOS_TESTS_RECLAIM_FLUSHER_CACHE_PAGES);
-    KASSERT(reclaimed == 1 && !writes, "flusher must skip the dirty LRU tail and reclaim the clean page");
-    KASSERT(!vmscan::reclaim_cgroup_pages(group, 1) && !writes, "flusher started recursive writeback");
-    KASSERT(fs::page_cache::sync_inode(&inode) && writes == 1, "explicit flusher writeback");
+    KASSERT(reclaimed == 1 && !probe.writes, "flusher must skip the dirty LRU tail and reclaim the clean page");
+    KASSERT(state.cache_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "clean eviction charge");
+    KASSERT(!vmscan::reclaim_cgroup_pages(group, 1) && !probe.writes, "flusher started recursive writeback");
+    KASSERT(!fs::page_cache::sync_inode(&inode), "injected cache writeback succeeded");
+    KASSERT(!state.writeback_bytes && state.dirty_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "failed writeback charge");
+    KASSERT(fs::page_cache::sync_inode(&inode), "explicit flusher writeback");
+    KASSERT(!state.writeback_bytes && !state.dirty_bytes, "clean cache retained dirty charge");
     KASSERT(vmscan::reclaim_cgroup_pages(group, 1) == 1, "flusher did not evict a clean page");
     flusher = previous;
     KASSERT(inode.cached_pages.empty(), "flusher left a cache entry");
+    KASSERT(!state.cache_bytes, "flusher retained cache charge");
     proc::container::destroy_cgroup(group);
     KASSERT(proc::container::group_count() == before, "flusher leaked a charge");
 }

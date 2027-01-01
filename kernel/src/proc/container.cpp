@@ -419,6 +419,7 @@ void init() {
     g_root_cgroup.memory_hugetlb_pages = 0;
     g_root_cgroup.memory_kernel_pages = 0;
     g_root_cgroup.memory_slab_bytes = 0;
+    g_root_cgroup.memory_classes = {};
     g_root_cgroup.kernel_bytes = 0;
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_peak_local_pages = 0;

@@ -97,7 +97,37 @@ enum class ResidentKind : u8 {
     MINIOS_PROC_MEMORY_CHARGE_THP,
 };
 
-bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
+u64& category_bytes(Cgroup& group, mm::KernelPageKind kind) {
+    using enum mm::KernelPageKind;
+    auto& classes = group.memory_classes;
+    switch (kind) {
+        case MINIOS_MM_KERNEL_PAGE_SLAB: {
+            return group.memory_slab_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_STACK: {
+            return classes.stack_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_TABLE: {
+            return classes.table_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_CACHE: {
+            return classes.cache_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_SHMEM_CACHE: {
+            return classes.shmem_cache_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_SHMEM_BACKING: {
+            return classes.shmem_backing_bytes;
+        }
+        case MINIOS_MM_KERNEL_PAGE_SHMEM_HUGE: {
+            return classes.shmem_huge_bytes;
+        }
+    }
+    KPANIC("unknown kernel charge category");
+}
+
+bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
+                     mm::KernelPageKind category = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB) {
     const MemoryPath path(owner);
     auto pages = amount;
     const auto kernel = kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL;
@@ -117,9 +147,14 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
             }
             return false;
         }
-        if (kernel && amount > UINT64_MAX - cursor->memory_slab_bytes) {
-            reject_memory(*cursor);
-            return false;
+        if (kernel) {
+            const auto& classes = cursor->memory_classes;
+            const auto total =
+                cursor->memory_slab_bytes + classes.stack_bytes + classes.table_bytes + classes.file_bytes();
+            if (amount > UINT64_MAX - total) {
+                reject_memory(*cursor);
+                return false;
+            }
         }
     }
     if (kernel) {
@@ -132,7 +167,7 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
     for (auto* cursor = &owner; cursor; cursor = cursor->memory_parent) {
         cursor->memory_current_pages += pages;
         if (kernel) {
-            cursor->memory_slab_bytes += amount;
+            category_bytes(*cursor, category) += amount;
             cursor->memory_kernel_pages += pages;
         } else if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB) {
             cursor->memory_hugetlb_pages += pages;
@@ -154,7 +189,8 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
     return true;
 }
 
-void release_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
+void release_resident(Cgroup& owner, u64 amount, ResidentKind kind,
+                      mm::KernelPageKind category = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB) {
     const MemoryPath path(owner);
     auto pages = amount;
     if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL) {
@@ -166,9 +202,10 @@ void release_resident(Cgroup& owner, u64 amount, ResidentKind kind) {
         KASSERT(pages <= cursor->memory_current_pages, "unbalanced resident charge");
         cursor->memory_current_pages -= pages;
         if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL) {
-            KASSERT(amount <= cursor->memory_slab_bytes, "unbalanced slab charge");
+            auto& bytes = category_bytes(*cursor, category);
+            KASSERT(amount <= bytes, "unbalanced kernel charge category");
             KASSERT(pages <= cursor->memory_kernel_pages, "unbalanced kernel pages");
-            cursor->memory_slab_bytes -= amount;
+            bytes -= amount;
             cursor->memory_kernel_pages -= pages;
         } else if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB) {
             KASSERT(pages <= cursor->memory_hugetlb_pages, "unbalanced hugetlb memory charge");
@@ -192,13 +229,30 @@ void swap_failure(Cgroup& owner, const Cgroup* limiting) {
 }
 }  // namespace
 
-bool Cgroup::charge_kernel(u64 bytes) {
-    return charge_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL);
+bool Cgroup::charge_kernel(u64 bytes, mm::KernelPageKind kind) {
+    return charge_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL, kind);
 }
 
-void Cgroup::release_kernel(u64 bytes) {
-    release_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL);
+void Cgroup::release_kernel(u64 bytes, mm::KernelPageKind kind) {
+    release_resident(*this, bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL, kind);
     container::destroy_cgroup(this);
+}
+
+void Cgroup::change_cache_state(CacheState from, CacheState to) {
+    using enum CacheState;
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        auto& classes = cursor->memory_classes;
+        if (from != MINIOS_PROC_MEMORY_CACHE_CLEAN) {
+            auto& bytes = from == MINIOS_PROC_MEMORY_CACHE_DIRTY ? classes.dirty_bytes : classes.writeback_bytes;
+            KASSERT(bytes >= mm::MINIOS_MM_PAGE_SIZE_BYTES, "unbalanced cache state");
+            bytes -= mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+        if (to != MINIOS_PROC_MEMORY_CACHE_CLEAN) {
+            auto& bytes = to == MINIOS_PROC_MEMORY_CACHE_DIRTY ? classes.dirty_bytes : classes.writeback_bytes;
+            bytes += mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+    }
 }
 
 bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {

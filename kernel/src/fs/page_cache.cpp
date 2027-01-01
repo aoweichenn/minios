@@ -106,7 +106,19 @@ private:
     proc::Cgroup* previous_;
 };
 
+proc::Cgroup* cached_page_owner(const CachedPage& page) {
+    const auto* const descriptor = mm::buddy::pa_to_page(page.data_pa);
+    return descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK ? descriptor->slab.owner : nullptr;
+}
+
+void change_cache_state_locked(const CachedPage& page, proc::CacheState from, proc::CacheState to) {
+    if (auto* const group = cached_page_owner(page)) {
+        group->change_cache_state(from, to);
+    }
+}
+
 bool writeback_page_unlocked(CachedPage* cp) {
+    using enum proc::CacheState;
     auto* const inode = cp->inode;
     decltype(cp->writeback_group) owner(nullptr);
     sync::IrqLockGuard writer(inode->writeback_lock);
@@ -123,6 +135,7 @@ bool writeback_page_unlocked(CachedPage* cp) {
         }
         cp->writing = true;
         cp->dirty = false;
+        change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_DIRTY, MINIOS_PROC_MEMORY_CACHE_WRITEBACK);
         owner.reset(cp->writeback_group.release());
         --g_dirty_pages;
     }
@@ -131,16 +144,17 @@ bool writeback_page_unlocked(CachedPage* cp) {
         mm::protect_cached_page(inode, cp->page_index, cp->data_pa);
     }
     // 回收线程可能运行于另一资源组，写回产生的后备页仍由原缓存页的所有者承担。
-    const auto* const page = mm::buddy::pa_to_page(cp->data_pa);
-    const auto charged = page->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK;
-    proc::container::AllocationScope allocation(charged ? page->slab.owner : nullptr);
+    proc::container::AllocationScope allocation(cached_page_owner(*cp));
     const WritebackScope writeback(owner.get());
     const auto ok = inode->iops->write_page(inode, cp->page_index, arch::direct_ptr<const void>(cp->data_pa));
     sync::IrqLockGuard guard(g_pc_lock);
     cp->writing = false;
+    const auto retry = !ok && !cp->invalidated && !cp->dirty;
+    change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_WRITEBACK,
+                              retry ? MINIOS_PROC_MEMORY_CACHE_DIRTY : MINIOS_PROC_MEMORY_CACHE_CLEAN);
     if (!ok) {
         record_error_locked(*inode);
-        if (!cp->invalidated && !cp->dirty) {
+        if (retry) {
             cp->dirty = true;
             cp->writeback_group.reset(owner.release());
             ++g_dirty_pages;
@@ -163,11 +177,6 @@ bool pin_cached_inode(Inode* inode) {
         }
     }
     return false;
-}
-
-proc::Cgroup* cached_page_owner(const CachedPage& page) {
-    const auto* const descriptor = mm::buddy::pa_to_page(page.data_pa);
-    return descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK ? descriptor->slab.owner : nullptr;
 }
 
 void detach_clean_locked(CachedPage& page) {
@@ -322,7 +331,11 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
     auto* const owner = proc::container::allocation_group();
     const auto shared = inode->sb && !inode->sb->private_mount;
     proc::container::AllocationScope allocation(shared ? nullptr : owner);
-    const auto pa = mm::buddy::alloc_kernel_pages();
+    constexpr char MINIOS_FS_CACHE_SHMEM_TYPE[] = "tmpfs";
+    const auto shmem = inode->sb && !strcmp(inode->sb->fs_type, MINIOS_FS_CACHE_SHMEM_TYPE);
+    const auto kind =
+        shmem ? mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SHMEM_CACHE : mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_CACHE;
+    const auto pa = mm::buddy::alloc_kernel_pages(0, true, kind);
     if (pa == 0) {
         if (failure) {
             *failure = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
@@ -392,6 +405,7 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure) {
 }
 
 void mark_dirty(CachedPage* cp) {
+    using enum proc::CacheState;
     if (!cp) {
         return;
     }
@@ -401,6 +415,7 @@ void mark_dirty(CachedPage* cp) {
             cp->writeback_group.reset(pin_dirty_group());
         }
         cp->dirty = true;
+        change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_CLEAN, MINIOS_PROC_MEMORY_CACHE_DIRTY);
         ++g_dirty_pages;
     }
 }
@@ -578,6 +593,7 @@ bool sync_inode(Inode* inode) {
 
 namespace {
 void discard_locked(Inode* inode) {
+    using enum proc::CacheState;
     ++inode->cache_generation;
     clear_page_index_locked(*inode);
     while (!inode->cached_pages.empty()) {
@@ -585,6 +601,7 @@ void discard_locked(Inode* inode) {
         CachedPage* cp = lib::container_of(node, &CachedPage::inode_link);
         cp->lru_link.unlink();
         if (cp->dirty && g_dirty_pages > 0) {
+            change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_DIRTY, MINIOS_PROC_MEMORY_CACHE_CLEAN);
             --g_dirty_pages;
         }
         if (g_cached_pages > 0) {

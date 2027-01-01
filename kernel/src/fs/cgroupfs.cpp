@@ -1368,31 +1368,59 @@ void render_hugetlb(const proc::Cgroup& group, CgroupFileKind kind, CgroupOutput
 
 void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 pages = 0;
-    u64 kernel = 0;
+    u64 slab = 0;
     u64 hugetlb = 0;
+    proc::KernelMemoryClasses classes{};
     {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_current_pages;
-        kernel = group->memory_slab_bytes;
+        slab = group->memory_slab_bytes;
+        classes = group->memory_classes;
         hugetlb = group->memory_hugetlb_pages;
         pages -= hugetlb + group->memory_kernel_pages;
     }
+    const auto kernel = slab + classes.table_bytes + classes.stack_bytes;
     const auto anon = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
     out.append_text("anon ");
     out.append_u64(anon);
-    out.append_text("\nfile 0\nkernel ");
+    constexpr char MINIOS_FS_CGROUPFS_STAT_FILE_KEY[] = "\nfile ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY[] = "\nkernel ";
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_FILE_KEY);
+    out.append_u64(classes.file_bytes());
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_KERNEL_KEY);
     out.append_u64(kernel);
     out.append_text("\nhugetlb ");
     out.append_u64(hugetlb * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    out.append_text(
-        "\nkernel_stack 0\npagetables 0\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem 0\n"
-        "zswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\nswapcached 0\n"
-        "anon_thp 0\nfile_thp 0\nshmem_thp 0\ninactive_anon 0\nactive_anon ");
+    constexpr char MINIOS_FS_CGROUPFS_STAT_STACK_KEY[] = "\nkernel_stack ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_TABLES_KEY[] = "\npagetables ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS[] = "\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS[] = "\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY[] = "\nfile_writeback ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS[] = "\nswapcached 0\nanon_thp 0\nfile_thp 0\nshmem_thp ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_FIELDS[] = "\ninactive_anon 0\nactive_anon ";
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_STACK_KEY);
+    out.append_u64(classes.stack_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_TABLES_KEY);
+    out.append_u64(classes.table_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS);
+    out.append_u64(classes.shmem_bytes());
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS);
+    out.append_u64(classes.dirty_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY);
+    out.append_u64(classes.writeback_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS);
+    out.append_u64(classes.shmem_huge_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_FIELDS);
     out.append_u64(anon);
-    out.append_text("\ninactive_file 0\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable ");
-    out.append_u64(kernel);
+    constexpr char MINIOS_FS_CGROUPFS_STAT_INACTIVE_KEY[] = "\ninactive_file ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_FIELDS[] =
+        "\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable ";
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_INACTIVE_KEY);
+    out.append_u64(classes.cache_bytes + classes.shmem_cache_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_SLAB_FIELDS);
+    out.append_u64(slab);
     out.append_text("\nslab ");
-    out.append_u64(kernel);
+    out.append_u64(slab);
     out.append_text(
         "\nworkingset_refault_anon 0\nworkingset_refault_file 0\nworkingset_activate_anon 0\n"
         "workingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\n"

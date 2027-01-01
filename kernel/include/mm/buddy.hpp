@@ -37,7 +37,9 @@ paddr_t alloc_pages(usize order = 0, bool zeroed = false, u64 floor_pages = 0);
 
 // 按当前任务的内核组配额保留整块，成功后 free_pages 自动归还配额。
 // 仅用于独占固定阶的内核分配。匿名用户页独立按 RSS 计费。
-[[nodiscard]] paddr_t alloc_kernel_pages(usize order = 0, bool zeroed = true);
+// Category changes only memory.stat classification, never quota or ownership.
+[[nodiscard]] paddr_t alloc_kernel_pages(usize order = 0, bool zeroed = true,
+                                         KernelPageKind kind = KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB);
 /// 只接受已分配块的起点和原始阶。不得释放保留页，递归合并不会跨物理段。
 void free_pages(paddr_t pa, usize order = 0);
 

@@ -721,7 +721,8 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
     }
     if (new_table && tmpfs_huge_policy_allows(ino, page_idx)) {
         const auto reserved_in_table = count_table_reservations_locked(d, table_index);
-        const auto huge_base = mm::buddy::alloc_kernel_pages(MINIOS_FS_TMPFS_HUGE_ORDER, false);
+        const auto huge_base = mm::buddy::alloc_kernel_pages(MINIOS_FS_TMPFS_HUGE_ORDER, false,
+                                                             mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SHMEM_HUGE);
         if (huge_base == 0) {
             record_tmpfs_huge_fallback();
         } else {
@@ -758,7 +759,7 @@ bool tmp_write_page(Inode* ino, u64 page_idx, const void* buf) {
         }
         charged = true;
     }
-    const auto page = mm::buddy::alloc_kernel_pages(0, false);
+    const auto page = mm::buddy::alloc_kernel_pages(0, false, mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SHMEM_BACKING);
     if (!page) {
         if (charged) {
             tmpfs_uncharge_pages(ino->sb, 1);

@@ -33,8 +33,8 @@ constexpr i64 MINIOS_FS_KEYRING_REQKEY_DEFL_REQUESTOR = 7;
 constexpr u32 MINIOS_FS_KEYRING_FS_VERITY_SERIAL = 0x40000000U;
 constexpr usize MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES = 2048;
 constexpr usize MINIOS_FS_KEYRING_DESC_MAX_BYTES = 64;
-// CAPABILITIES | PERSISTENT_KEYRINGS | INVALIDATE | RESTRICT_KEYRING | MOVE
-constexpr u32 MINIOS_FS_KEYRING_CAPABILITY_FLAGS0_VALUE = 0x01U | 0x02U | 0x20U | 0x40U | 0x80U;
+// CAPABILITIES | PERSISTENT_KEYRINGS | PUBLIC_KEY | INVALIDATE | RESTRICT_KEYRING | MOVE
+constexpr u32 MINIOS_FS_KEYRING_CAPABILITY_FLAGS0_VALUE = 0x01U | 0x02U | 0x08U | 0x20U | 0x40U | 0x80U;
 constexpr u32 MINIOS_FS_KEYRING_CAPABILITY_FLAGS1_VALUE = 0x04U;  // KEYCTL_CAPS1_NOTIFICATIONS
 constexpr usize MINIOS_FS_KEYRING_CAPS_BYTES = 2;
 
@@ -43,6 +43,10 @@ struct WatchQueue;
 // removes it. Requires VIEW. Bounded scan, no allocation, negative errno
 // on failure. Last pipe close detaches all registrations before freeing it.
 [[nodiscard]] i64 keyring_watch(sched::Task& task, i64 key_id, WatchQueue& queue, i32 tag);
+// Snapshot one searchable asymmetric certificate into caller-owned storage.
+// The key lock covers lookup and copy only, never the public-key operation.
+// No allocation. Returns the byte count or a negative errno.
+[[nodiscard]] i64 keyring_certificate(sched::Task& task, i32 key_id, u8 (&out)[MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES]);
 
 // 添加 keyring/asymmetric/user 类型的键到目标密钥环。任务凭据用于权限检查。
 i64 keyring_add_key(sched::Task& task, const char* type, const char* description, const u8* payload, usize payload_size,

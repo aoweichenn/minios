@@ -1391,6 +1391,32 @@ i64 keyring_describe(sched::Task& task, i64 key_id, char* out, usize capacity) {
     return static_cast<i64>(line_length);
 }
 
+i64 keyring_certificate(sched::Task& task, i32 key_id, u8 (&out)[MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES]) {
+    sync::IrqLockGuard guard(g_keyring_lock);
+    ensure_initialized_locked();
+    const auto serial = resolve_serial_locked(&task, key_id, false, false);
+    if (serial < 0) {
+        return serial;
+    }
+    usize index = 0;
+    if (!find_slot_locked(static_cast<u32>(serial), index)) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    const auto& object = g_keyring_objects[index];
+    const auto state = state_error_locked(object);
+    if (state < 0) {
+        return state;
+    }
+    if (!has_permission_locked(object, &task, MINIOS_FS_KEYRING_PERMISSION_SEARCH)) {
+        return MINIOS_FS_KEYRING_ERR_EACCES;
+    }
+    if (object.kind != KeyKind::MINIOS_FS_KEYRING_KIND_ASYMMETRIC) {
+        return MINIOS_FS_KEYRING_ERR_EOPNOTSUPP;
+    }
+    memcpy(out, object.payload, object.size);
+    return object.size;
+}
+
 i64 keyring_read(sched::Task& task, i64 key_id, u8* out, usize capacity, usize& required) {
     sync::IrqLockGuard guard(g_keyring_lock);
     ensure_initialized_locked();

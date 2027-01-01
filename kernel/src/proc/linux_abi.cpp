@@ -16,6 +16,7 @@
 #include <proc/container.hpp>
 #include <proc/coredump.hpp>
 #include <proc/detail/calls.hpp>
+#include <proc/detail/keyctl_pkey.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_ipc.hpp>
 #include <proc/detail/linux_lock.hpp>
@@ -4825,6 +4826,9 @@ i64 instantiate_iov_call(sched::Task& task, i64 key_id, u64 iovec_address, u64 c
 }
 
 i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
+    if (option >= detail::MINIOS_PROC_KEYCTL_PKEY_QUERY && option <= detail::MINIOS_PROC_KEYCTL_PKEY_VERIFY) {
+        return detail::pkey_call(task, option, arg2, arg3, arg4, arg5);
+    }
     if (option == MINIOS_PROC_LINUX_KEYCTL_GET_KEYRING_ID) {
         return fs::keyring_get_keyring_id(task, static_cast<i64>(arg2), arg3 != 0);
     }

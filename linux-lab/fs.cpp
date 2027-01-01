@@ -2229,7 +2229,7 @@ constexpr uint32_t MINIOS_LAB_FS_WATCH_TAG_MASK = 0xff00;
 constexpr size_t MINIOS_LAB_FS_WATCH_HEADER_BYTES = 8;
 constexpr size_t MINIOS_LAB_FS_WATCH_SUBTYPE_WORDS = 8;
 constexpr uint8_t MINIOS_LAB_FS_KEY_CAPABILITY_NOTIFY_BIT = 0x04;
-constexpr uint32_t MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED = 0xe3;
+constexpr uint32_t MINIOS_LAB_FS_KEY_CAPABILITY_FLAGS0_EXPECTED = 0xeb;
 constexpr size_t MINIOS_LAB_FS_KEY_CAPABILITY_BYTES = 2;
 constexpr uint32_t MINIOS_LAB_FS_KEY_MOVE_EXCL_FLAG = 1;
 constexpr uint32_t MINIOS_LAB_FS_KEY_PERMISSION_RING_OTHER_SEARCH_ONLY = 0x3f3f0008;
@@ -33978,6 +33978,160 @@ bool overlay_fsverity_signed_rejected(const char* file, const uint8_t* signature
     return !enabled && observed == expected_errno;
 }
 
+constexpr uint32_t MINIOS_LAB_FS_PKEY_QUERY_COMMAND = 24;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_VERIFY_COMMAND = 28;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_VERIFY_MASK = 0x08;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_QUERY_SPARES = 10;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_PARAMS_SPARES = 7;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_RSA_BITS = 2048;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_RSA_BYTES = 256;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_CURVE_BITS = 256;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_P256_SIGNATURE_LIMIT = 72;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_ED_SIGNATURE_BYTES = 64;
+constexpr uint32_t MINIOS_LAB_FS_PKEY_MESSAGE_LIMIT = 4096;
+constexpr char MINIOS_LAB_FS_PKEY_RSA_INFO[] = "enc=pkcs1 hash=sha256";
+constexpr char MINIOS_LAB_FS_PKEY_PSS_INFO[] = "hash=sha256 enc=pss";
+constexpr char MINIOS_LAB_FS_PKEY_EC_INFO[] = "enc=x962 hash=sha256";
+constexpr char MINIOS_LAB_FS_PKEY_ED_INFO[] = "enc=raw";
+
+struct LabPkeyQuery {
+    uint32_t operations;
+    uint32_t bits;
+    uint16_t data_bytes;
+    uint16_t signature_bytes;
+    uint16_t encrypted_bytes;
+    uint16_t decrypted_bytes;
+    uint32_t reserved[MINIOS_LAB_FS_PKEY_QUERY_SPARES];
+};
+struct LabPkeyParams {
+    int32_t serial;
+    uint32_t data_bytes;
+    uint32_t second_bytes;
+    uint32_t reserved[MINIOS_LAB_FS_PKEY_PARAMS_SPARES];
+};
+
+bool pkey_verify_vector(const LabPkeyParams& parameters, const char* info, const uint8_t* data,
+                        const uint8_t* signature, const LabPkeyQuery& expected) {
+    LabPkeyQuery query{};
+    memset(&query, UINT8_MAX, sizeof(query));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, parameters.serial, 0, info, &query) ||
+        memcmp(&query, &expected, sizeof(query))) {
+        return false;
+    }
+    auto params = parameters;
+    const auto verify = [&](const uint8_t* input) {
+        return syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_VERIFY_COMMAND, &params, info, input, signature);
+    };
+    if (verify(data)) {
+        return false;
+    }
+    uint8_t changed[MINIOS_LAB_FS_PKEY_MESSAGE_LIMIT]{};
+    memcpy(changed, data, params.data_bytes);
+    changed[0] ^= 1;
+    if (verify(changed) != -1 || errno != EKEYREJECTED) {
+        return false;
+    }
+    if (verify(nullptr) != -1 || errno != EFAULT) {
+        return false;
+    }
+    params.second_bytes = query.signature_bytes + 1;
+    if (verify(data) != -1 || errno != EINVAL) {
+        return false;
+    }
+    params.second_bytes = parameters.second_bytes;
+    params.data_bytes = query.data_bytes + 1;
+    return verify(data) == -1 && errno == EINVAL;
+}
+
+bool pkey_bad_options(int32_t serial) {
+    constexpr char MINIOS_LAB_FS_PKEY_DUPLICATE_INFO[] = "enc=pkcs1 hash=sha256 hash=sha512";
+    constexpr char MINIOS_LAB_FS_PKEY_EMPTY_INFO[] = "enc=pkcs1 hash=";
+    LabPkeyQuery query{};
+    const auto rejected = [&](const char* info, int32_t expected) {
+        return syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, serial, 0, info, &query) == -1 &&
+               errno == expected;
+    };
+    if (!rejected(MINIOS_LAB_FS_PKEY_DUPLICATE_INFO, EINVAL) || !rejected(MINIOS_LAB_FS_PKEY_EMPTY_INFO, EINVAL)) {
+        return false;
+    }
+    if (!rejected(MINIOS_LAB_FS_PKEY_EC_INFO, EOPNOTSUPP) || !rejected(nullptr, EFAULT)) {
+        return false;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, serial, 1, MINIOS_LAB_FS_PKEY_RSA_INFO, &query) != -1 ||
+        errno != EINVAL) {
+        return false;
+    }
+    return syscall(SYS_keyctl, MINIOS_LAB_FS_PKEY_QUERY_COMMAND, serial, 0, MINIOS_LAB_FS_PKEY_RSA_INFO, nullptr) ==
+               -1 &&
+           errno == EFAULT;
+}
+
+bool pkey_abi_checks(int32_t rsa, int32_t ec, int32_t ed) {
+    // The RSA and EC digests cover the full TBSCertificate DER. The PSS
+    // digest covers the signed attributes encoded as a SET in the CMS fixture.
+    constexpr uint8_t MINIOS_LAB_FS_PKEY_RSA_DIGEST[] = {0x56, 0x71, 0x00, 0xa1, 0x6e, 0x3d, 0x7c, 0x3c,
+                                                         0xd3, 0x0f, 0x30, 0x6f, 0xa1, 0x56, 0xb1, 0xc9,
+                                                         0x59, 0xf6, 0x7e, 0x4a, 0xa1, 0x57, 0x8d, 0x41,
+                                                         0x64, 0x6a, 0xc2, 0xde, 0x4f, 0x24, 0x39, 0x7d};
+    constexpr uint8_t MINIOS_LAB_FS_PKEY_PSS_DIGEST[] = {0x6e, 0xcd, 0x61, 0xf4, 0x65, 0xef, 0x95, 0xcb,
+                                                         0x53, 0x53, 0xda, 0x51, 0x09, 0x21, 0x15, 0xd4,
+                                                         0x80, 0x22, 0x08, 0x5f, 0x07, 0xe1, 0x42, 0xcf,
+                                                         0xc6, 0xc1, 0xe5, 0x5b, 0x3c, 0xfd, 0xfe, 0x07};
+    constexpr uint8_t MINIOS_LAB_FS_PKEY_EC_DIGEST[] = {0xfb, 0x9c, 0xd6, 0xcd, 0x29, 0xc9, 0xde, 0x79,
+                                                        0xcb, 0xef, 0xaa, 0xd1, 0x70, 0x0a, 0x3d, 0xf3,
+                                                        0x0a, 0x3a, 0xea, 0x02, 0x1b, 0x2a, 0x5f, 0x80,
+                                                        0x1e, 0x2c, 0xe3, 0x4e, 0x7e, 0x46, 0x1b, 0xee};
+    constexpr uint32_t MINIOS_LAB_FS_PKEY_EC_SIGNATURE_BYTES = 70;
+    constexpr uint32_t MINIOS_LAB_FS_PKEY_ED_TBS_OFFSET = 4;
+    constexpr uint32_t MINIOS_LAB_FS_PKEY_ED_TBS_BYTES = 281;
+    const LabPkeyParams rsa_params{rsa, sizeof(MINIOS_LAB_FS_PKEY_RSA_DIGEST), MINIOS_LAB_FS_PKEY_RSA_BYTES, {}};
+    const LabPkeyQuery rsa_query{MINIOS_LAB_FS_PKEY_VERIFY_MASK,
+                                 MINIOS_LAB_FS_PKEY_RSA_BITS,
+                                 MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES,
+                                 MINIOS_LAB_FS_PKEY_RSA_BYTES,
+                                 0,
+                                 0,
+                                 {}};
+    const auto* const rsa_end = MINIOS_LAB_FS_OVL_ADV_FSVERITY_CERT + MINIOS_LAB_FS_OVL_ADV_FSVERITY_CERT_SIZE;
+    const auto* const pss_end = MINIOS_LAB_FS_OVL_ADV_FSVERITY_PSS_SIG + MINIOS_LAB_FS_OVL_ADV_FSVERITY_PSS_SIG_SIZE;
+    if (!pkey_bad_options(rsa) ||
+        !pkey_verify_vector(rsa_params, MINIOS_LAB_FS_PKEY_RSA_INFO, MINIOS_LAB_FS_PKEY_RSA_DIGEST,
+                            rsa_end - rsa_params.second_bytes, rsa_query)) {
+        return false;
+    }
+    if (!pkey_verify_vector(rsa_params, MINIOS_LAB_FS_PKEY_PSS_INFO, MINIOS_LAB_FS_PKEY_PSS_DIGEST,
+                            pss_end - rsa_params.second_bytes, rsa_query)) {
+        return false;
+    }
+    const LabPkeyParams ec_params{ec, sizeof(MINIOS_LAB_FS_PKEY_EC_DIGEST), MINIOS_LAB_FS_PKEY_EC_SIGNATURE_BYTES, {}};
+    const LabPkeyQuery ec_query{MINIOS_LAB_FS_PKEY_VERIFY_MASK,
+                                MINIOS_LAB_FS_PKEY_CURVE_BITS,
+                                MINIOS_LAB_FS_OVL_ADV_FSVERITY_SHA256_BYTES,
+                                MINIOS_LAB_FS_PKEY_P256_SIGNATURE_LIMIT,
+                                0,
+                                0,
+                                {}};
+    const auto* const ec_end =
+        MINIOS_LAB_FS_OVL_ADV_FSVERITY_EC_P256_CERT + MINIOS_LAB_FS_OVL_ADV_FSVERITY_EC_P256_CERT_SIZE;
+    if (!pkey_verify_vector(ec_params, MINIOS_LAB_FS_PKEY_EC_INFO, MINIOS_LAB_FS_PKEY_EC_DIGEST,
+                            ec_end - ec_params.second_bytes, ec_query)) {
+        return false;
+    }
+    const LabPkeyParams ed_params{ed, MINIOS_LAB_FS_PKEY_ED_TBS_BYTES, MINIOS_LAB_FS_PKEY_ED_SIGNATURE_BYTES, {}};
+    const LabPkeyQuery ed_query{MINIOS_LAB_FS_PKEY_VERIFY_MASK,
+                                MINIOS_LAB_FS_PKEY_CURVE_BITS,
+                                MINIOS_LAB_FS_PKEY_MESSAGE_LIMIT,
+                                MINIOS_LAB_FS_PKEY_ED_SIGNATURE_BYTES,
+                                0,
+                                0,
+                                {}};
+    const auto* const ed_end =
+        MINIOS_LAB_FS_OVL_ADV_FSVERITY_ED25519_CERT + MINIOS_LAB_FS_OVL_ADV_FSVERITY_ED25519_CERT_SIZE;
+    return pkey_verify_vector(ed_params, MINIOS_LAB_FS_PKEY_ED_INFO,
+                              MINIOS_LAB_FS_OVL_ADV_FSVERITY_ED25519_CERT + MINIOS_LAB_FS_PKEY_ED_TBS_OFFSET,
+                              ed_end - ed_params.second_bytes, ed_query);
+}
+
 struct LabKeyNotification {
     uint32_t kind;
     uint32_t info;
@@ -36241,6 +36395,12 @@ int32_t run_overlay_fsverity_checks() {
     if (!ed_serial_distinct) {
         close(signed_fd);
         return 43;
+    }
+    if (!pkey_abi_checks(static_cast<int32_t>(cert_serial), static_cast<int32_t>(ec_p256_serial),
+                         static_cast<int32_t>(ed25519_serial))) {
+        constexpr int32_t MINIOS_LAB_FS_PKEY_ABI_ERROR = 160;
+        close(signed_fd);
+        return MINIOS_LAB_FS_PKEY_ABI_ERROR;
     }
     const auto ec_p256_compressed_serial = syscall(SYS_add_key, "asymmetric", "minios-fsverity-ecdsa-p256-compressed",
                                                    MINIOS_LAB_FS_OVL_ADV_FSVERITY_EC_P256_COMPRESSED_CERT,

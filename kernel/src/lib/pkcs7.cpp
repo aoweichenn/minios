@@ -4339,6 +4339,124 @@ __attribute__((noinline)) Pkcs7Result verify_certificate_chain(const Pkcs7Certif
 
 }  // namespace
 
+namespace {
+bool rsa_signature_limits(const X509Info& key, SignatureProfile profile, SignatureLimits& out) {
+    using enum SignatureEncoding;
+    if (profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PKCS1 && profile.encoding != MINIOS_LIB_PKCS7_ENCODING_PSS) {
+        return false;
+    }
+    if (profile.digest_bytes != MINIOS_LIB_HASH_SHA256_BYTES && profile.digest_bytes != MINIOS_LIB_HASH_SHA512_BYTES) {
+        return false;
+    }
+    u32 modulus[MINIOS_LIB_PKCS7_RSA_MAX_LIMBS]{};
+    usize limbs = 0;
+    usize bytes = 0;
+    if (!load_limbs(key.modulus, key.modulus_length, modulus, MINIOS_LIB_PKCS7_RSA_MAX_LIMBS, limbs, bytes)) {
+        return false;
+    }
+    u64 exponent = 0;
+    if (!load_exponent(key.exponent, key.exponent_length, exponent) || !(exponent & 1)) {
+        return false;
+    }
+    const auto bits = limbs * MINIOS_LIB_PKCS7_RSA_LIMB_BITS - static_cast<usize>(__builtin_clz(modulus[limbs - 1]));
+    if (bits < MINIOS_LIB_PKCS7_RSA_MIN_BITS || !(modulus[0] & 1)) {
+        return false;
+    }
+    if (profile.encoding == MINIOS_LIB_PKCS7_ENCODING_PSS) {
+        constexpr usize MINIOS_LIB_PKCS7_PSS_FIXED_BYTES = 2;
+        const auto encoded = (bits - 1 + __CHAR_BIT__ - 1) / __CHAR_BIT__;
+        if (encoded < profile.digest_bytes + profile.digest_bytes + MINIOS_LIB_PKCS7_PSS_FIXED_BYTES) {
+            return false;
+        }
+    }
+    out = {static_cast<u32>(bits), static_cast<u16>(profile.digest_bytes), static_cast<u16>(bytes)};
+    return true;
+}
+
+bool certificate_limits(Pkcs7Certificate certificate, SignatureProfile profile, X509Info& key, SignatureLimits& out) {
+    if (!certificate.der || !certificate.size) {
+        return false;
+    }
+    if (certificate.size > MINIOS_LIB_PKCS7_MAX_CERT_BYTES || !parse_x509(certificate.der, certificate.size, key)) {
+        return false;
+    }
+    if (key.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_RSA) {
+        return rsa_signature_limits(key, profile, out);
+    }
+    if (key.kind == KeyKind::MINIOS_LIB_PKCS7_KEY_ED25519) {
+        if (profile.encoding != SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW || profile.digest_bytes) {
+            return false;
+        }
+        out = {MINIOS_LIB_PKCS7_ED25519_KEY_BYTES * __CHAR_BIT__, MINIOS_LIB_PKCS7_MESSAGE_LIMIT,
+               MINIOS_LIB_PKCS7_ED25519_SIGNATURE_BYTES};
+        return true;
+    }
+    const auto* const curve = ec_curve_for_key(key.kind);
+    if (!curve || profile.encoding != SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
+        return false;
+    }
+    const auto sha2 =
+        profile.digest_bytes == MINIOS_LIB_HASH_SHA256_BYTES || profile.digest_bytes == MINIOS_LIB_HASH_SHA512_BYTES;
+    if (!sha2 && profile.digest_bytes != MINIOS_LIB_HASH_SHA384_BYTES) {
+        return false;
+    }
+    // Two positive DER INTEGERs. A byte-aligned order can need a leading
+    // sign byte. Only the outer SEQUENCE may require a long-form length.
+    constexpr usize MINIOS_LIB_PKCS7_DER_HEADER_BYTES = 2;
+    const auto order_bits = ec_order_bit_length(*curve, ec_curve_order_limbs(*curve));
+    const auto scalar = order_bits / __CHAR_BIT__ + 1 + MINIOS_LIB_PKCS7_DER_HEADER_BYTES;
+    const auto body = scalar + scalar;
+    const auto total = body + MINIOS_LIB_PKCS7_DER_HEADER_BYTES + (body >= MINIOS_LIB_PKCS7_LENGTH_LONG_FLAG);
+    const auto leading = static_cast<usize>(__builtin_clz(curve->prime[curve->limbs - 1]));
+    const auto bits = curve->limbs * sizeof(u32) * __CHAR_BIT__ - leading;
+    out = {static_cast<u32>(bits), static_cast<u16>(profile.digest_bytes), static_cast<u16>(total)};
+    return true;
+}
+}  // namespace
+
+bool signature_limits(Pkcs7Certificate certificate, SignatureProfile profile, SignatureLimits& out) {
+    X509Info key{};
+    return certificate_limits(certificate, profile, key, out);
+}
+
+bool verify_signature(Pkcs7Certificate certificate, SignatureProfile profile, const u8* data, usize length,
+                      const u8* signature, usize signature_bytes) {
+    if (!data || !signature) {
+        return false;
+    }
+    X509Info key{};
+    SignatureLimits limits{};
+    if (!certificate_limits(certificate, profile, key, limits)) {
+        return false;
+    }
+    if (length > limits.data_bytes || signature_bytes > limits.signature_bytes) {
+        return false;
+    }
+    if (profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_RAW) {
+        return ed25519_verify(key, data, length, signature, signature_bytes) ==
+               Ed25519VerifyResult::MINIOS_LIB_PKCS7_ED25519_OK;
+    }
+    HashValue digest{};
+    if (length != profile.digest_bytes || length > sizeof(digest.bytes)) {
+        return false;
+    }
+    memcpy(digest.bytes, data, length);
+    digest.size = length;
+    if (profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_X962) {
+        return ecdsa_verify(key, signature, signature_bytes, digest) == EcdsaVerifyResult::MINIOS_LIB_PKCS7_ECDSA_OK;
+    }
+    if (signature_bytes != limits.signature_bytes) {
+        return false;
+    }
+    const auto algorithm = length == MINIOS_LIB_HASH_SHA256_BYTES ? HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA256
+                                                                  : HashAlgorithm::MINIOS_LIB_PKCS7_HASH_SHA512;
+    const auto result =
+        profile.encoding == SignatureEncoding::MINIOS_LIB_PKCS7_ENCODING_PKCS1
+            ? rsa_verify_pkcs1_v15(key, signature, signature_bytes, digest, algorithm)
+            : rsa_verify_pss(key, signature, signature_bytes, digest, algorithm, static_cast<u32>(length));
+    return result == RsaVerifyResult::MINIOS_LIB_PKCS7_RSA_OK;
+}
+
 bool pkcs7_validate_certificate(const u8* der, usize size) {
     if (!der || !size) {
         return false;

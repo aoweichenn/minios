@@ -137,6 +137,7 @@ CXX_SRCS := \
 	kernel/src/proc/container.cpp \
 	kernel/src/proc/cpuset.cpp \
 	kernel/src/proc/io_dispatch.cpp \
+	kernel/src/proc/keyctl_pkey.cpp \
 	kernel/src/proc/memory_control.cpp \
 	kernel/src/proc/ipc.cpp \
 	kernel/src/proc/userns.cpp \

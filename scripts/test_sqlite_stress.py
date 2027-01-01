@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a sustained two-process SQLite WAL contention test on a disposable MiniFS disk."""
+"""Measure forced WAL conflicts and free competition on a disposable MiniFS disk."""
 
 import argparse
 import os
@@ -14,6 +14,8 @@ from qemu_test import qemu_command
 from test_sqlite_fault import build_sqlite_elf
 
 MINIOS_TEST_SQLITE_STRESS_ROUNDS = 8192
+MINIOS_TEST_SQLITE_FAIR_COMMITS = 8192
+MINIOS_TEST_SQLITE_FAIR_WRITERS = 3
 MINIOS_TEST_SQLITE_STRESS_TIMEOUT_SECONDS = 300
 
 
@@ -23,6 +25,8 @@ def summarize(text):
         raise RuntimeError("内核自检失败")
     samples = []
     verified = False
+    writers = []
+    fair_verified = False
     exited = False
     for line in text.splitlines():
         if line == f"[sqlite-stress] verify value={2 * MINIOS_TEST_SQLITE_STRESS_ROUNDS} ok":
@@ -30,9 +34,22 @@ def summarize(text):
                 raise RuntimeError("数据库校验顺序异常")
             verified = True
         elif line == "[sqlite-stress] exit=0":
-            if not verified or exited:
+            if not fair_verified or exited:
                 raise RuntimeError("缺少完整的重开校验或重复退出")
             exited = True
+        elif line == f"[sqlite-fair] verify value={MINIOS_TEST_SQLITE_FAIR_COMMITS} ok":
+            if len(writers) != MINIOS_TEST_SQLITE_FAIR_WRITERS or fair_verified:
+                raise RuntimeError("missing writer or repeated fairness verification")
+            fair_verified = True
+        elif line.startswith("[sqlite-fair]"):
+            match = re.fullmatch(r"\[sqlite-fair\] writer=(\d+) commits=(\d+) busy=(\d+) max_gap=(\d+) max_wait_us=(\d+)", line)
+            if not verified or fair_verified or not match or int(match[1]) != len(writers):
+                raise RuntimeError(f"unexpected writer report: {line}")
+            commits, busy, gap, wait_us = map(int, match.groups()[1:])
+            others = MINIOS_TEST_SQLITE_FAIR_COMMITS - commits
+            if not commits or gap > others or (commits + 1) * gap < others:
+                raise RuntimeError(f"inconsistent progress report: {line}")
+            writers.append((commits, busy, gap, wait_us))
         elif line.startswith("[sqlite-stress]"):
             match = re.fullmatch(r"\[sqlite-stress\] round=(\d+) acquire_us=(\d+)", line)
             if not match or int(match[1]) != len(samples) or verified:
@@ -43,6 +60,12 @@ def summarize(text):
     samples.sort()
     stats = {f"p{p}_us": samples[(len(samples) * p + 99) // 100 - 1] for p in (50, 99)}
     stats["max_us"] = samples[-1]
+    for key, values in zip(("commits", "busy", "max_gap", "max_wait_us"), zip(*writers)):
+        stats[key] = list(values)
+    commits = stats["commits"]
+    if sum(commits) != MINIOS_TEST_SQLITE_FAIR_COMMITS or not any(stats["busy"]):
+        raise RuntimeError("incorrect commit total or no lock contention")
+    stats["jain"] = sum(commits) ** 2 / (len(commits) * sum(value ** 2 for value in commits))
     return stats
 
 
@@ -72,6 +95,8 @@ def main():
     print(f"[OK] SQLite WAL contention: rounds={MINIOS_TEST_SQLITE_STRESS_ROUNDS} "
           f"commits={2 * MINIOS_TEST_SQLITE_STRESS_ROUNDS} "
           f"p50_us={stats['p50_us']} p99_us={stats['p99_us']} max_us={stats['max_us']}")
+    print(f"[OK] SQLite WAL writers: commits={stats['commits']} busy={stats['busy']} "
+          f"max_gap={stats['max_gap']} max_wait_us={stats['max_wait_us']} jain={stats['jain']:.6f}")
 
 
 if __name__ == "__main__":

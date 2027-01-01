@@ -1307,10 +1307,6 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
-                process.uid = parent->uid;
-                process.euid = parent->euid;
-                process.suid = parent->suid;
-                process.fsuid = parent->fsuid;
                 process.gid = parent->gid;
                 process.egid = parent->egid;
                 process.sgid = parent->sgid;
@@ -1327,6 +1323,10 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 memcpy(process.groups, parent->groups, sizeof(process.groups));
                 {
                     sync::IrqLockGuard capabilities(parent->capability_lock);
+                    process.uid = parent->uid;
+                    process.euid = parent->euid;
+                    process.suid = parent->suid;
+                    process.fsuid = parent->fsuid;
                     process.cap_inheritable = parent->cap_inheritable;
                     process.cap_permitted = parent->cap_permitted;
                     process.cap_effective = parent->cap_effective;

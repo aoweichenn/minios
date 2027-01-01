@@ -10,7 +10,6 @@ namespace proc::usermode_helper {
 
 constexpr usize MINIOS_PROC_USERMODE_HELPER_ARG_LIMIT = 32;
 constexpr u64 MINIOS_PROC_USERMODE_HELPER_TIMEOUT_TICKS = 500;
-constexpr u32 MINIOS_PROC_USERMODE_HELPER_SIGNAL_KILL = 9;
 
 enum class WaitState : u8 {
     MINIOS_PROC_USERMODE_HELPER_RUNNING = 0,

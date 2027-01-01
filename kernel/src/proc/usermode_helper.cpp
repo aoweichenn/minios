@@ -193,7 +193,7 @@ WaitState poll(u32 helper_pid, i32& status) {
 
 void terminate(u32 helper_pid) {
     i32 status = 0;
-    (void)sched::send_signal(static_cast<i32>(helper_pid), MINIOS_PROC_USERMODE_HELPER_SIGNAL_KILL);
+    sched::terminate_spawned_task(helper_pid);
     (void)sched::wait_spawned_task(helper_pid, false, status);
 }
 

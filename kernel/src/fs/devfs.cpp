@@ -381,7 +381,7 @@ void tty_send_group_signal(u32 pgid, u32 number) {
     if (!pgid || !number) {
         return;
     }
-    (void)sched::send_job_signal(pgid, number, nullptr);
+    (void)sched::send_job_signal(pgid, number);
 }
 
 void tty_echo_locked(TerminalSlot& slot, const u8* data, usize bytes) {

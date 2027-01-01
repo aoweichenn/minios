@@ -287,6 +287,12 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
+### 信号发送授权（待验证）
+
+`kill`、`tkill`、`tgkill`、`rt_sigqueueinfo`、`rt_tgsigqueueinfo` 和 `pidfd_send_signal` 共用授权。除同线程组外，发送者的实际或有效 UID 须匹配目标的实际或保存 UID，或发送者在目标用户命名空间有 `CAP_KILL`（第 5 位）。同会话还可发送 `SIGCONT`。信号 0 成功时不入队。找不到目标返回 `ESRCH`，目标存在但无权发送返回 `EPERM`。组发送至少有一个成员接受即可成功。
+
+`kill` 指定正 TID 时发送给所属线程组；`kill(-1, ...)` 排除自身线程组和可见 PID 1。排队接口按系统调用参数填写信号编号，保留用户载荷；非自身目标拒绝非负 `si_code` 和 `SI_TKILL`。pidfd 仍要求载荷中的信号编号匹配。
+
 ### `SIGCHLD` 载荷（待验证）
 
 `SA_SIGINFO` 处理器和 `sigtimedwait` 可读取 `si_code`、`si_pid`、`si_uid`、`si_status`、`si_utime`、`si_stime`。`SA_NOCLDSTOP` 抑制停止和继续通知，不清除可等待事件。显式设置 `SIG_IGN` 时不发送子进程通知。屏蔽默认处置的 `SIGCHLD` 后仍可同步接收；读取信号和消费等待事件相互独立。

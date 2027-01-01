@@ -30,6 +30,8 @@
 
 [`SIGCHLD` 通知](next-progress.md#sigchld-通知)已接入子进程事件、命名空间身份和处理器时间，待统一验证。
 
+[信号发送权限](next-progress.md#信号发送权限)覆盖 `CAP_KILL`、UID、会话、进程组和 pidfd，待统一验证。
+
 安全随机源已接入 [VirtIO RNG 和 HMAC_DRBG](next-progress.md#安全随机源)，包括周期性重新播种、`getrandom`、随机设备、`AT_RANDOM` 与 ESP-CBC 初始化向量。待统一验证。
 
 [内存与交换分层计费](next-progress.md#内存与交换分层计费)已接入子树用量、峰值、硬上限和软限流。待统一验证。

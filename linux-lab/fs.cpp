@@ -936,6 +936,7 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_VERSION_V2 = 0x20071026U;
 constexpr uint32_t MINIOS_LAB_FS_CAP_CHOWN = 1U << 0;
 constexpr uint32_t MINIOS_LAB_FS_CAP_DAC_OVERRIDE = 1U << 1;
 constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
+constexpr auto MINIOS_LAB_FS_CAP_KILL = 1U << 5;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETGID = 1U << 6;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETUID = 1U << 7;
 constexpr uint32_t MINIOS_LAB_FS_CAP_NET_ADMIN = 1U << 12;
@@ -1043,6 +1044,104 @@ bool capability_target_checks(const LabCapData* baseline) {
     LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, child};
     LabCapData result[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
     return syscall(SYS_capget, &header, result) == -1 && errno == ESRCH;
+}
+
+bool signal_access_denied(pid_t child, decltype(STDIN_FILENO) pidfd) {
+    if (kill(child, 0) != -1 || errno != EPERM) {
+        return false;
+    }
+    if (syscall(SYS_tkill, child, 0) != -1 || errno != EPERM) {
+        return false;
+    }
+    if (syscall(SYS_tgkill, child, child, SIGWINCH) != -1 || errno != EPERM) {
+        return false;
+    }
+    if (syscall(SYS_pidfd_send_signal, pidfd, 0, nullptr, 0) != -1 || errno != EPERM) {
+        return false;
+    }
+    siginfo_t queued{};
+    queued.si_signo = SIGWINCH;
+    queued.si_code = SI_QUEUE;
+    if (syscall(SYS_rt_sigqueueinfo, child, SIGWINCH, &queued) != -1 || errno != EPERM) {
+        return false;
+    }
+    return syscall(SYS_rt_tgsigqueueinfo, child, child, SIGWINCH, &queued) == -1 && errno == EPERM;
+}
+
+bool signal_access_stopped(pid_t child, bool& reaped) {
+    decltype(STDIN_FILENO) status = 0;
+    if (waitpid(child, &status, WUNTRACED) != child) {
+        return false;
+    }
+    reaped = WIFEXITED(status) || WIFSIGNALED(status);
+    return WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP;
+}
+
+bool signal_access_scenario(pid_t child, decltype(STDIN_FILENO) pidfd, bool& reaped) {
+    if (!signal_access_stopped(child, reaped) || !set_effective_capabilities(0)) {
+        return false;
+    }
+    // Only the target's effective UID matches. A zero probe still needs
+    // permission, just like a nonzero signal.
+    if (!signal_access_denied(child, pidfd) || kill(0, 0)) {
+        return false;
+    }
+    if (!set_effective_capabilities(MINIOS_LAB_FS_CAP_KILL) || kill(child, 0)) {
+        return false;
+    }
+    if (syscall(SYS_pidfd_send_signal, pidfd, 0, nullptr, 0)) {
+        return false;
+    }
+    siginfo_t restricted{};
+    restricted.si_signo = SIGWINCH;
+    restricted.si_code = SI_USER;
+    if (syscall(SYS_rt_sigqueueinfo, child, SIGWINCH, &restricted) != -1 || errno != EPERM) {
+        return false;
+    }
+    // Same session allows SIGCONT. After the second stop, only the
+    // target's saved UID matches, which also authorizes ordinary signals.
+    if (!set_effective_capabilities(0) || kill(child, SIGCONT)) {
+        return false;
+    }
+    if (!signal_access_stopped(child, reaped) || kill(child, 0)) {
+        return false;
+    }
+    return !syscall(SYS_tgkill, child, child, 0) && !kill(child, SIGCONT);
+}
+
+bool signal_capability_checks(decltype(LabCapData::effective) original) {
+    constexpr auto MINIOS_LAB_FS_CAP_SIGNAL_OTHER_UID = 1000;
+    const auto child = fork();
+    if (!child) {
+        const auto uid = MINIOS_LAB_FS_CAP_SIGNAL_OTHER_UID;
+        if (setresuid(uid, 0, uid) || kill(getpid(), SIGSTOP)) {
+            _exit(1);
+        }
+        if (setresuid(uid, uid, 0) || kill(getpid(), SIGSTOP)) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    if (child < 0) {
+        return false;
+    }
+    const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_pidfd_open, child, 0));
+    bool reaped = false;
+    const auto ok = fd >= 0 && signal_access_scenario(child, fd, reaped);
+    const auto restored = set_effective_capabilities(original);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (reaped) {
+        return false;
+    }
+    if (!ok) {
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, nullptr, 0);
+        return false;
+    }
+    const auto waited = waited_child_ok(child);
+    return restored && waited;
 }
 
 struct LabStatxTimestamp {
@@ -1216,6 +1315,10 @@ int32_t capabilities() {
     }
     if (!capability_target_checks(caps)) {
         return MINIOS_LAB_FS_CAP_TARGET_FAILURE;
+    }
+    if (!signal_capability_checks(caps[0].effective)) {
+        constexpr auto MINIOS_LAB_FS_CAP_SIGNAL_FAILURE = 27;
+        return MINIOS_LAB_FS_CAP_SIGNAL_FAILURE;
     }
     unlink(MINIOS_LAB_FS_CAP_PATH);
     auto fd = open(MINIOS_LAB_FS_CAP_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);

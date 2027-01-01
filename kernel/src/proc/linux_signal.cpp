@@ -418,7 +418,7 @@ static i64 timed_wait(vaddr_t set, vaddr_t dst, vaddr_t timeout, u64 size) {
 }
 
 i64 queue_signal_info(i32 pid, i32 tid, u64 signal, vaddr_t address) {
-    if (!signal || signal > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+    if (signal > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     SignalInfo info{};
@@ -426,12 +426,9 @@ i64 queue_signal_info(i32 pid, i32 tid, u64 signal, vaddr_t address) {
     if (!loaded) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (info.number != static_cast<i32>(signal)) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    auto& caller = *sched::current();
-    const auto uid = caller.process ? caller.process->uid : 0;
-    return sched::send_signal_info(pid, static_cast<u32>(signal), tid, info.code, uid, info.payload[1]);
+    // rt_sigqueueinfo takes the signo from the syscall argument.
+    info.number = static_cast<i32>(signal);
+    return sched::send_signal(pid, static_cast<u32>(signal), tid, &info);
 }
 
 i64 signal_call(arch::trap::TrapFrame& frame) {

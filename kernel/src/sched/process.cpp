@@ -1149,13 +1149,131 @@ bool signal_target(Task& caller, Task& task, i32 pid, i32 tid) {
         const auto leader_pid = proc::container::pid_in_namespace(task.group_leader(), caller.pid_ns);
         return leader_pid == static_cast<u32>(pid);
     }
+    if (pid > 0) {
+        // kill(TID, ...) also delivers to the entire thread group.
+        return target_pid == static_cast<u32>(pid);
+    }
     if (task.leader) {
         return false;
     }
-    if (pid == -1 && task.process == caller.process) {
-        return false;
+    if (pid == -1) {
+        return target_pid > MINIOS_SCHED_JOB_INIT_PID && task.process != caller.process;
     }
     return matches_pid(*caller.process, *task.process, pid);
+}
+
+// Take the caller snapshot once for a broadcast. A running caller cannot
+// change user namespace from another thread. Never nest credential locks.
+struct SignalSender {
+    Task& task;
+    u32 uid;
+    u32 euid;
+    bool cap_kill;
+};
+
+SignalSender signal_sender(Task& caller) {
+    const auto& process = *caller.process;
+    sync::IrqLockGuard guard(process.capability_lock);
+    return {caller, process.uid, process.euid,
+            (process.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_KILL) != 0};
+}
+
+bool may_signal(const SignalSender& from, const Process& target, u32 number) {
+    const auto& source = *from.task.process;
+    if (&source == &target) {
+        return true;
+    }
+    if (number == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER && source.sid == target.sid) {
+        return true;
+    }
+    if (from.uid == target.uid || from.uid == target.suid) {
+        return true;
+    }
+    if (from.euid == target.uid || from.euid == target.suid) {
+        return true;
+    }
+    if (from.cap_kill && proc::userns::in_userns(source.user_ns, target.user_ns)) {
+        return true;
+    }
+    // A namespace owner also has authority over its descendants.
+    for (auto* ns = target.user_ns; ns; ns = ns->parent) {
+        if (ns->parent == source.user_ns) {
+            return ns->owner_uid == from.euid;
+        }
+    }
+    return false;
+}
+
+bool restricted_sender(const SignalInfo* info) {
+    return info && (info->code >= 0 || info->code == MINIOS_SCHED_SIGNAL_TKILL_CODE);
+}
+
+void project_signal_sender(const SignalSender& from, const Task& target, SignalRecord& record,
+                           const SignalInfo* supplied) {
+    constexpr u32 MINIOS_SCHED_SIGNAL_UID_SHIFT = 32;
+    constexpr auto MINIOS_SCHED_SIGNAL_UID_KIND = proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND;
+    const auto* const ns = target.process->user_ns;
+    const auto pid = proc::container::pid_in_namespace(from.task.group_leader(), target.pid_ns);
+    record.sender_pid = pid;
+    record.sender_uid = proc::userns::from_kernel_or_overflow(ns, from.uid, MINIOS_SCHED_SIGNAL_UID_KIND);
+    if (!supplied) {
+        return;
+    }
+    record.custom_payload = true;
+    record.info = *supplied;
+    record.info.number = static_cast<i32>(record.number);
+    record.code = supplied->code;
+    if (record.code != MINIOS_SCHED_SIGNAL_QUEUE_CODE) {
+        return;
+    }
+    const auto* const sender_ns = from.task.process->user_ns;
+    const auto sender_pid = pid ? static_cast<u32>(supplied->payload[0]) : 0;
+    auto sender_uid = static_cast<u32>(supplied->payload[0] >> MINIOS_SCHED_SIGNAL_UID_SHIFT);
+    if (sender_ns != ns) {
+        u32 global = 0;
+        const auto mapped = proc::userns::to_kernel(sender_ns, sender_uid, MINIOS_SCHED_SIGNAL_UID_KIND, global);
+        sender_uid = mapped ? proc::userns::from_kernel_or_overflow(ns, global, MINIOS_SCHED_SIGNAL_UID_KIND)
+                            : proc::userns::MINIOS_PROC_USERNS_OVERFLOW_ID;
+    }
+    record.info.payload[0] = sender_pid | (static_cast<u64>(sender_uid) << MINIOS_SCHED_SIGNAL_UID_SHIFT);
+}
+
+i64 post_user_signal(const SignalSender& sender, Task& task, u32 number, bool directed, const SignalInfo* info) {
+    SignalRecord record{};
+    record.number = number;
+    record.code = directed ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
+    {
+        sync::IrqLockGuard guard(task.process->capability_lock);
+        if (!may_signal(sender, *task.process, number)) {
+            return MINIOS_SCHED_JOB_EPERM_CODE;
+        }
+        if (!number || task.reap_ready) {
+            return 0;
+        }
+        project_signal_sender(sender, task, record, info);
+    }
+    auto& target = directed ? task : task.group_leader();
+    return post_locked(target, record, directed) ? 0 : MINIOS_SCHED_JOB_EAGAIN_CODE;
+}
+
+// A group send succeeds if at least one permitted member accepts it.
+// A denied member must not suppress delivery to later members.
+template<typename Match>
+i64 signal_members(lib::ListHead& tasks, const SignalSender& sender, u32 number, const SignalInfo* info, Match match) {
+    auto result = MINIOS_SCHED_JOB_ESRCH_CODE;
+    for (auto* link = tasks.next; link != &tasks; link = link->next) {
+        auto& task = *lib::container_of(link, &Task::all_link);
+        if (!match(task)) {
+            continue;
+        }
+        const auto sent = post_user_signal(sender, task, number, false, info);
+        if (result == MINIOS_SCHED_JOB_ESRCH_CODE || result == MINIOS_SCHED_JOB_EPERM_CODE) {
+            result = sent;
+        } else if (!sent) {
+            result = 0;
+        }
+    }
+    return result;
 }
 
 Process* find_process(lib::ListHead& tasks, Task& caller, i32 pid) {
@@ -2388,21 +2506,16 @@ bool session_job(u32 pgid, JobId& out) {
     return true;
 }
 
-static i64 send_job_locked(lib::ListHead& tasks, u32 global_pgid, u32 number, const SignalInfo* info) {
+i64 send_job_signal(u32 global_pgid, u32 number) {
     if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
         return MINIOS_SCHED_JOB_EINVAL_CODE;
     }
     if (!global_pgid) {
         return MINIOS_SCHED_JOB_ESRCH_CODE;
     }
-    SignalRecord record{};
-    record.number = number;
-    record.code = info ? info->code : MINIOS_SCHED_SIGNAL_KERNEL_CODE;
-    if (info) {
-        record.custom_payload = true;
-        record.info = *info;
-        record.info.number = static_cast<i32>(number);
-    }
+    const SignalRecord record{number, MINIOS_SCHED_SIGNAL_KERNEL_CODE};
+    detail::Registry registry;
+    auto& tasks = registry.tasks();
     bool delivered = false;
     for (auto* node = tasks.next; node != &tasks; node = node->next) {
         auto& task = *lib::container_of(node, &Task::all_link);
@@ -2410,9 +2523,6 @@ static i64 send_job_locked(lib::ListHead& tasks, u32 global_pgid, u32 number, co
             continue;
         }
         if (task.reap_ready || task.process->pgid.global() != global_pgid) {
-            continue;
-        }
-        if (info && !proc::container::pid_in_namespace(task, current()->pid_ns)) {
             continue;
         }
         if (!post_locked(task, record, false)) {
@@ -2423,9 +2533,20 @@ static i64 send_job_locked(lib::ListHead& tasks, u32 global_pgid, u32 number, co
     return delivered ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
 }
 
-i64 send_job_signal(u32 global_pgid, u32 number, const SignalInfo* info) {
+void terminate_spawned_task(u32 global_pid) {
     detail::Registry registry;
-    return send_job_locked(registry.tasks(), global_pgid, number, info);
+    auto& tasks = registry.tasks();
+    for (auto* link = tasks.next; link != &tasks; link = link->next) {
+        auto& task = *lib::container_of(link, &Task::all_link);
+        if (task.pid != global_pid || task.ppid != current()->pid) {
+            continue;
+        }
+        if (task.process && !task.process->parent) {
+            const SignalRecord record{MINIOS_SCHED_SIGNAL_KILL_NUMBER, MINIOS_SCHED_SIGNAL_KERNEL_CODE};
+            (void)post_locked(task, record, false);
+        }
+        return;
+    }
 }
 
 i64 group_operation(u64 operation, i32 pid, i32 pgid) {
@@ -2512,43 +2633,39 @@ i64 group_operation(u64 operation, i32 pid, i32 pgid) {
     return 0;
 }
 
-i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value) {
-    if (!number) {
-        return MINIOS_SCHED_JOB_EINVAL_CODE;
-    }
+i64 send_signal(i32 pid, u32 number, i32 tid, const SignalInfo* info) {
     if (number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT || tid < 0) {
         return MINIOS_SCHED_JOB_EINVAL_CODE;
     }
     auto& caller = *current();
-    detail::Registry registry;
-    const SignalRecord record{number, code, caller.group_leader().visible_pid(), sender_uid, value};
-    const auto own_group = !pid && !tid;
-    if (own_group && !caller.pid_ns) {
-        (void)post_job_locked(*caller.process, record);
-        return 0;
+    if (!caller.process) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
     }
+    const auto requested = tid ? tid : pid;
+    if (restricted_sender(info) && requested != static_cast<i32>(caller.visible_pid())) {
+        return MINIOS_SCHED_JOB_EPERM_CODE;
+    }
+    if (info && requested <= 0) {
+        return MINIOS_SCHED_JOB_ESRCH_CODE;
+    }
+    detail::Registry registry;
+    const auto sender = signal_sender(caller);
     auto& head = registry.tasks();
-    bool found = false;
+    if (requested <= 0) {
+        return signal_members(head, sender, number, info,
+                              [&](Task& task) { return signal_target(caller, task, pid, 0); });
+    }
     for (auto* link = head.next; link != &head; link = link->next) {
         auto& task = *lib::container_of(link, &Task::all_link);
-        if (!signal_target(caller, task, pid, tid)) {
-            continue;
-        }
-        const auto posted = post_locked(task, record, tid != 0);
-        if (!posted) {
-            return MINIOS_SCHED_JOB_EAGAIN_CODE;
-        }
-        found = true;
-        if (pid > 0 || tid) {
-            break;
+        if (signal_target(caller, task, pid, tid)) {
+            return post_user_signal(sender, task, number, tid != 0, info);
         }
     }
-    return found ? 0 : MINIOS_SCHED_JOB_ESRCH_CODE;
+    return MINIOS_SCHED_JOB_ESRCH_CODE;
 }
 
-i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, const SignalInfo& info, bool self_only) {
+i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, u32 number, const SignalInfo* info) {
     using enum PidSignalScope;
-    const auto number = static_cast<u32>(info.number);
     if (number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
         return MINIOS_SCHED_JOB_EINVAL_CODE;
     }
@@ -2564,23 +2681,22 @@ i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, const Signal
             return MINIOS_SCHED_JOB_ESRCH_CODE;
         }
         const auto group = scope == MINIOS_SCHED_PID_SIGNAL_PROCESS_GROUP;
-        if (self_only && (&task != &caller || group)) {
+        const auto external = &task != &caller || group;
+        if (restricted_sender(info) && external) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
-        if (!number || task.reap_ready) {
-            return 0;
-        }
+        const auto sender = signal_sender(caller);
         if (group) {
-            return send_job_locked(head, task.process->pgid.global(), number, &info);
+            return signal_members(head, sender, number, info, [&](const Task& member) {
+                if (member.leader || !member.process) {
+                    return false;
+                }
+                return member.process->pgid == task.process->pgid &&
+                       proc::container::pid_in_namespace(member, caller.pid_ns);
+            });
         }
-        SignalRecord record{};
-        record.number = number;
-        record.code = info.code;
-        record.custom_payload = true;
-        record.info = info;
         const auto directed = scope == MINIOS_SCHED_PID_SIGNAL_THREAD;
-        auto& target = directed ? task : task.group_leader();
-        return post_locked(target, record, directed) ? 0 : MINIOS_SCHED_JOB_EAGAIN_CODE;
+        return post_user_signal(sender, task, number, directed, info);
     }
     return MINIOS_SCHED_JOB_ESRCH_CODE;
 }
@@ -2646,13 +2762,6 @@ bool process_thread_runtime_ticks(Process& process, u32 global_pid, u64& ticks) 
     }
     ticks = target->runtime_ticks();
     return true;
-}
-
-i64 send_signal(i32 pid, u32 number, i32 tid) {
-    const auto code = tid ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
-    auto& caller = *current();
-    const auto uid = caller.process ? caller.process->uid : 0;
-    return send_signal_info(pid, number, tid, code, uid, 0);
 }
 
 void queue_signal_locked(Process& target, u32 number, i32 code, u32 sender_pid, u32 sender_uid) {

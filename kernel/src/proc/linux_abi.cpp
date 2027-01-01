@@ -2278,8 +2278,8 @@ void reset_dumpable_on_credentials(sched::Process& process, u32 old_euid, u32 ol
     }
 }
 
+// The caller publishes UID changes and capability fixups under one lock.
 void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_euid, u32 old_suid) {
-    sync::IrqLockGuard guard(process.capability_lock);
     if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return;
     }
@@ -2464,6 +2464,7 @@ bool map_optional_gid(const sched::Process& process, u32 inside, u32& global) {
 
 i64 set_uid_call(sched::Task& task, u32 inside_id) {
     auto& process = *task.process;
+    sync::IrqLockGuard guard(process.capability_lock);
     u32 id = 0;
     if (!map_uid_input(process, inside_id, id)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -2527,6 +2528,7 @@ bool valid_id(u32 id, u32 a, u32 b, u32 c) {
 
 i64 setreuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid) {
     auto& process = *task.process;
+    sync::IrqLockGuard guard(process.capability_lock);
     u32 ruid = 0;
     u32 euid = 0;
     if (!map_optional_uid(process, inside_ruid, ruid)) {
@@ -2598,6 +2600,7 @@ i64 setregid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid) {
 
 i64 setresuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid, u32 inside_suid) {
     auto& process = *task.process;
+    sync::IrqLockGuard guard(process.capability_lock);
     u32 ruid = 0;
     u32 euid = 0;
     u32 suid = 0;
@@ -2690,6 +2693,7 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
         return 0;
     }
     auto& process = *task.process;
+    sync::IrqLockGuard guard(process.capability_lock);
     const auto old_euid = process.euid;
     const auto old_egid = process.egid;
     const auto old_fsgid = process.fsgid;
@@ -2713,7 +2717,6 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
     if (!userns::to_kernel(process.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
         return result;
     }
-    sync::IrqLockGuard guard(process.capability_lock);
     if (old_fsuid == root_uid && id != root_uid) {
         process.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     } else if (old_fsuid != root_uid && id == root_uid) {
@@ -2926,14 +2929,20 @@ i64 set_uts_name_call(sched::Task& task, vaddr_t address, u64 length, bool domai
     return 0;
 }
 
-void reset_namespace_capabilities(sched::Process& process) {
-    sync::IrqLockGuard guard(process.capability_lock);
-    process.securebits = 0;
-    process.cap_inheritable = 0;
-    process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_ambient = 0;
-    process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+void install_user_namespace(sched::Process& process, userns::UserNamespace* target) {
+    userns::UserNamespace* previous = nullptr;
+    {
+        sync::IrqLockGuard guard(process.capability_lock);
+        previous = process.user_ns;
+        process.user_ns = target;
+        process.securebits = 0;
+        process.cap_inheritable = 0;
+        process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+        process.cap_ambient = 0;
+        process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    }
+    userns::put(previous);
 }
 
 i64 setns_user_namespace(sched::Task& task, proc::userns::UserNamespace* target) {
@@ -2948,9 +2957,7 @@ i64 setns_user_namespace(sched::Task& task, proc::userns::UserNamespace* target)
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     proc::userns::get(target);
-    proc::userns::put(process.user_ns);
-    process.user_ns = target;
-    reset_namespace_capabilities(process);
+    install_user_namespace(process, target);
     return 0;
 }
 
@@ -3838,10 +3845,8 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         process.handlers = replacement;
     }
     if (namespaces.user_ns) {
-        userns::put(process.user_ns);
-        process.user_ns = namespaces.user_ns;
+        install_user_namespace(process, namespaces.user_ns);
         namespaces.user_ns = nullptr;
-        reset_namespace_capabilities(process);
     }
     if (namespaces.pid_ns) {
         proc::container::put_pid_ns(process.child_pid_ns);

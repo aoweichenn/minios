@@ -27,8 +27,6 @@ constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG = 1ULL << 2;
 constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_FLAGS_MASK = MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG |
                                                     MINIOS_PROC_PIDFD_SIGNAL_THREAD_GROUP_FLAG |
                                                     MINIOS_PROC_PIDFD_SIGNAL_PROCESS_GROUP_FLAG;
-constexpr i32 MINIOS_PROC_PIDFD_SI_TKILL_CODE = -6;
-constexpr i32 MINIOS_PROC_PIDFD_SI_USER_CODE = 0;
 constexpr u64 MINIOS_PROC_PIDFD_IOCTL_MAGIC = 0xFF;
 constexpr u64 MINIOS_PROC_PIDFD_IOCTL_CGROUP_NAMESPACE = (MINIOS_PROC_PIDFD_IOCTL_MAGIC << 8) | 1ULL;
 constexpr u64 MINIOS_PROC_PIDFD_IOCTL_IPC_NAMESPACE = (MINIOS_PROC_PIDFD_IOCTL_MAGIC << 8) | 2ULL;
@@ -317,17 +315,7 @@ i64 send_signal_call(fs::File& file, i32 signal, vaddr_t info, u64 flags) {
         }
     }
     const auto scope = resolve_scope(*state, flags);
-    auto* const caller = sched::current();
-    const auto restricted = payload.code >= 0 || payload.code == MINIOS_PROC_PIDFD_SI_TKILL_CODE;
-    if (!has_info) {
-        payload.number = signal;
-        payload.code = scope == sched::PidSignalScope::MINIOS_SCHED_PID_SIGNAL_THREAD ? MINIOS_PROC_PIDFD_SI_TKILL_CODE
-                                                                                      : MINIOS_PROC_PIDFD_SI_USER_CODE;
-        const auto tgid = caller ? proc::container::pid_in_namespace(caller->group_leader(), caller->pid_ns) : 0;
-        const auto uid = caller && caller->process ? caller->process->uid : 0;
-        payload.payload[0] = static_cast<u64>(tgid) | (static_cast<u64>(uid) << 32);
-    }
-    return sched::signal_pidfd(*state->target, scope, payload, has_info && restricted);
+    return sched::signal_pidfd(*state->target, scope, static_cast<u32>(signal), has_info ? &payload : nullptr);
 }
 
 i64 getfd_call(fs::File& file, i32 target_fd, u64 flags) {

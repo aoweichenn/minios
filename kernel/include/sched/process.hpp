@@ -268,8 +268,8 @@ struct Process {
     u32 fsgid = 0;
     u32 groups[MINIOS_PROC_CRED_GROUP_LIMIT]{};
     u32 group_count = 0;
-    // Serializes capability updates with multi-mask snapshots, including
-    // const observers. Task registry precedes this lock; never copy user
+    // Serializes UID and capability updates with signal authorization and
+    // const snapshots. Task registry precedes this lock; never copy user
     // memory or enter the scheduler while holding it.
     mutable sync::IrqSpinLock capability_lock{};
     u64 cap_inheritable = 0;
@@ -388,12 +388,16 @@ void finish_exec();
 // Resolve a visible foreground group in the caller's session. Copies its
 // identity on success; no allocation. O(tasks), takes the task registry.
 [[nodiscard]] bool session_job(u32 pgid, JobId& out);
-// Signal an exact global group, including one whose local ID is 1. A
-// supplied pidfd payload limits delivery to visible members; null denotes
-// a terminal signal. O(tasks), no allocation, returns negative Linux errno.
-[[nodiscard]] i64 send_job_signal(u32 global_pgid, u32 number, const SignalInfo* info);
-[[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
-[[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
+// Kernel terminal signal to an exact global group. O(tasks), registry
+// locked, no allocation. Returns zero or a negative Linux errno.
+[[nodiscard]] i64 send_job_signal(u32 global_pgid, u32 number);
+// Stop a helper spawned by this task by its global PID. Registry locked,
+// O(tasks), no allocation. A missing or already exited helper is harmless.
+void terminate_spawned_task(u32 global_pid);
+// Authorize each user signal in the target user namespace. Zero probes
+// permission only. Optional siginfo is borrowed for this call. O(tasks),
+// registry locked, no allocation. Returns zero or negative Linux errno.
+[[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0, const SignalInfo* info = nullptr);
 enum class PidSignalScope : u8 {
     MINIOS_SCHED_PID_SIGNAL_THREAD,
     MINIOS_SCHED_PID_SIGNAL_THREAD_GROUP,
@@ -401,8 +405,7 @@ enum class PidSignalScope : u8 {
 };
 // Borrow a pinned pidfd identity; select and signal under the same registry
 // lock. Signal zero checks the target only. O(tasks), no allocation.
-[[nodiscard]] i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, const SignalInfo& info,
-                               bool self_only);
+[[nodiscard]] i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, u32 number, const SignalInfo* info);
 [[nodiscard]] bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info);
 // 向同进程指定 TID（全局任务 pid）投递带 siginfo 的线程定向信号。
 [[nodiscard]] bool post_thread_signal_siginfo(Process& process, u32 global_pid, u32 number, const SignalInfo& info);

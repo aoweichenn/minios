@@ -28319,11 +28319,72 @@ bool cgroup_hugetlb_private_mapping() {
     return cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, "\nhugetlb 0\n");
 }
 
+bool cgroup_hugetlb_fixed_mapping() {
+    constexpr size_t MINIOS_LAB_FS_HUGETLB_SMALL_PAGE_BYTES = 4096;
+    constexpr uint8_t MINIOS_LAB_FS_HUGETLB_MARKER_BYTE = 53;
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_REPLACE_FLAGS = MINIOS_LAB_FS_HUGETLB_MAP_FLAGS | MAP_FIXED;
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_EXCLUSIVE_FLAGS = MINIOS_LAB_FS_HUGETLB_MAP_FLAGS | MAP_FIXED_NOREPLACE;
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_RW_PROT = PROT_READ | PROT_WRITE;
+    const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
+    // Discover a free, aligned slot without pinning a physical page.
+    auto* const slot = mmap(nullptr, length, PROT_READ, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS | MAP_NORESERVE, -1, 0);
+    if (slot == MAP_FAILED) {
+        return false;
+    }
+    auto* const unaligned = static_cast<uint8_t*>(slot) + MINIOS_LAB_FS_HUGETLB_SMALL_PAGE_BYTES;
+    if (mmap(unaligned, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_REPLACE_FLAGS, -1, 0) != MAP_FAILED || errno != EINVAL) {
+        return false;
+    }
+    if (mmap(slot, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_EXCLUSIVE_FLAGS, -1, 0) != MAP_FAILED || errno != EEXIST) {
+        return false;
+    }
+    auto* const fallback = mmap(slot, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS | MAP_NORESERVE, -1, 0);
+    if (fallback == MAP_FAILED || fallback == slot) {
+        return false;
+    }
+    if (munmap(fallback, length) || munmap(slot, length)) {
+        return false;
+    }
+    constexpr int32_t MINIOS_LAB_FS_HUGETLB_SMALL_FLAGS = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    if (mmap(unaligned, MINIOS_LAB_FS_HUGETLB_SMALL_PAGE_BYTES, MINIOS_LAB_FS_HUGETLB_RW_PROT,
+             MINIOS_LAB_FS_HUGETLB_SMALL_FLAGS, -1, 0) != unaligned) {
+        return false;
+    }
+    auto* const marker = static_cast<volatile uint8_t*>(unaligned);
+    *marker = MINIOS_LAB_FS_HUGETLB_MARKER_BYTE;
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGETLB_RESERVED_MAX, "0\n")) {
+        return false;
+    }
+    if (mmap(slot, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_EXCLUSIVE_FLAGS, -1, 0) != MAP_FAILED || errno != EEXIST) {
+        return false;
+    }
+    if (mmap(slot, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_REPLACE_FLAGS, -1, 0) != MAP_FAILED || errno != ENOMEM) {
+        return false;
+    }
+    if (*marker != MINIOS_LAB_FS_HUGETLB_MARKER_BYTE ||
+        !write_text_to_path(MINIOS_LAB_FS_HUGETLB_RESERVED_MAX, "max\n")) {
+        return false;
+    }
+    if (mmap(slot, 1, PROT_READ, MINIOS_LAB_FS_HUGETLB_REPLACE_FLAGS, -1, 0) != slot || *marker != 0) {
+        return false;
+    }
+    if (munmap(slot, length) || mmap(slot, length, PROT_READ, MINIOS_LAB_FS_HUGETLB_EXCLUSIVE_FLAGS, -1, 0) != slot) {
+        return false;
+    }
+    if (munmap(slot, length) || !cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_RESERVED_CURRENT, "0\n")) {
+        return false;
+    }
+    return cgroup_file_matches(MINIOS_LAB_FS_HUGETLB_CURRENT, "0\n");
+}
+
 bool cgroup_hugetlb_worker() {
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, "0\n")) {
         return false;
     }
     if (!cgroup_hugetlb_private_mapping()) {
+        return false;
+    }
+    if (running_minios() && !cgroup_hugetlb_fixed_mapping()) {
         return false;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_HUGETLB_MAX, "0\n")) {

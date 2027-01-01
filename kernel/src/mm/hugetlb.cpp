@@ -74,16 +74,27 @@ Page* materialize(MmStruct& space, vaddr_t base) {
 }
 }  // namespace
 
-bool reserve_hugetlb_locked(MmStruct& space, vaddr_t start, vaddr_t end) {
+HugeReservations::~HugeReservations() {
+    while (auto* link = this->pending_.pop_front()) {
+        release_block(lib::container_of(link, &Page::link));
+    }
+}
+
+bool HugeReservations::prepare(MmStruct& space, vaddr_t start, vaddr_t end) {
     for (auto va = start; va < end; va += MINIOS_MM_HUGETLB_BLOCK_BYTES) {
         auto* const page = reserve_block(space, va);
         if (!page) {
-            discard_hugetlb_locked(space, start, va);
             return false;
         }
-        space.hugetlb_reservations.push_back(&page->link);
+        this->pending_.push_back(&page->link);
     }
     return true;
+}
+
+void HugeReservations::commit(MmStruct& space) {
+    while (auto* link = this->pending_.pop_front()) {
+        space.hugetlb_reservations.push_back(link);
+    }
 }
 
 void discard_hugetlb_locked(MmStruct& space, vaddr_t start, vaddr_t end) {

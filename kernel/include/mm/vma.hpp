@@ -211,10 +211,23 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
 
 // 2 MiB User-Space HugePage mmap (Sv39 Level-1 megapage on demand fault!)
 vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags);
-// Private anonymous HugeTLB. Holds the space lock, scans the VMA list,
-// optionally reserves one order-9 block per rounded 2 MiB. Zero on failure,
-// with no new mappings or charges. Unmap must respect huge page boundaries.
-[[nodiscard]] vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool reserve);
+enum class HugePlacement : u8 {
+    MINIOS_MM_HUGETLB_PLACEMENT_HINT,
+    MINIOS_MM_HUGETLB_PLACEMENT_REPLACE,
+    MINIOS_MM_HUGETLB_PLACEMENT_EXCLUSIVE,
+};
+struct HugeMapRequest {
+    usize length;
+    u32 prot_flags;
+    bool reserve;
+    vaddr_t address = 0;
+    HugePlacement placement = HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_HINT;
+};
+// Private anonymous HugeTLB. Serialized by the space lock. Scans the VMA
+// list and optionally reserves an order-9 block per rounded 2 MiB. Fixed
+// addresses must be aligned. Returns an address or negative errno. Failure
+// leaves old mappings and reservations intact, including on replacement.
+[[nodiscard]] i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request);
 
 // Change memory protection on [start, start + length) with W^X enforcement,
 // automatic VMA splitting, HugePage splitting, and mm_cpumask TLB shootdown

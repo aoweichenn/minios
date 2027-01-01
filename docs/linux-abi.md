@@ -137,7 +137,9 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 ### 显式大页
 
-`mmap` 支持 `MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB`，可加 `MAP_HUGE_2MB`、`MAP_NORESERVE`。地址由内核按 2 MiB 对齐选择，长度向上取整。要求初始用户命名空间的 `CAP_IPC_LOCK`。其他页大小返回 `EINVAL`，不支持的共享或固定地址组合返回 `EOPNOTSUPP`。预留失败返回 `ENOMEM`；合法访问因物理块或缺页限额不足而失败时发送 `SIGBUS`。`munmap` 和 `mprotect` 不能切开显式大页。
+`mmap` 支持 `MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB`，可加 `MAP_HUGE_2MB`、`MAP_NORESERVE`。长度向上取整到 2 MiB。要求初始用户命名空间的 `CAP_IPC_LOCK`。其他页大小返回 `EINVAL`，共享映射返回 `EOPNOTSUPP`。预留失败返回 `ENOMEM`；合法访问因物理块或缺页限额不足而失败时发送 `SIGBUS`。`munmap` 和 `mprotect` 不能切开显式大页。
+
+开发版选址（待验证）：普通地址提示向上对齐，位置不可用时另选空洞。`MAP_FIXED` 可替换已有映射；`MAP_FIXED_NOREPLACE` 在向上取整后的范围有重叠时返回 `EEXIST`，同时指定两个标志时以禁止替换为准。固定地址必须非零且按 2 MiB 对齐，否则返回 `EINVAL`。
 
 `hugetlb.2MB.*` 属于域控制器，根组不显示这些文件。`max` 和 `rsvd.max` 写字节数或单字母大小后缀，向下取整到 2 MiB；`max` 表示无限。`.events.local` 记录本组驻留限额拒绝，`.events` 向祖先累计，`.numa_stat` 仅有节点 0。参考 Linux 没有预留大页，实际缺页及释放在 MiniOS 验证。见[回归范围](next-progress.md#显式大页与分层计费)。
 

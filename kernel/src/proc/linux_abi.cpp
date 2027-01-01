@@ -3782,7 +3782,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     return 0;
 }
 
-i64 mmap_hugetlb(sched::Task& task, u64 length, u64 prot, u64 flags, u64 offset) {
+i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, u64 offset) {
     const auto size = flags & MINIOS_PROC_LINUX_MAP_HUGE_MASK;
     if (size && size != MINIOS_PROC_LINUX_MAP_HUGE_2MB) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3792,7 +3792,8 @@ i64 mmap_hugetlb(sched::Task& task, u64 length, u64 prot, u64 flags, u64 offset)
     }
     constexpr u64 MINIOS_PROC_LINUX_HUGETLB_ALLOWED_FLAGS =
         MINIOS_PROC_LINUX_MAP_PRIVATE_FLAG | MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG | MINIOS_PROC_LINUX_MAP_HUGETLB_FLAG |
-        MINIOS_PROC_LINUX_MAP_HUGE_MASK | MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG;
+        MINIOS_PROC_LINUX_MAP_HUGE_MASK | MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG | MINIOS_PROC_LINUX_MAP_FIXED_FLAG |
+        MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG;
     if (flags & ~MINIOS_PROC_LINUX_HUGETLB_ALLOWED_FLAGS) {
         return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
     }
@@ -3800,8 +3801,13 @@ i64 mmap_hugetlb(sched::Task& task, u64 length, u64 prot, u64 flags, u64 offset)
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto reserve = !(flags & MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG);
-    const auto start = mm::mm_mmap_hugetlb(*task.mm, length, static_cast<u32>(prot), reserve);
-    return start ? static_cast<i64>(start) : MINIOS_PROC_LINUX_ENOMEM_CODE;
+    mm::HugeMapRequest request{length, static_cast<u32>(prot), reserve, address};
+    if (flags & MINIOS_PROC_LINUX_MAP_FIXED_NOREPLACE_FLAG) {
+        request.placement = mm::HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_EXCLUSIVE;
+    } else if (flags & MINIOS_PROC_LINUX_MAP_FIXED_FLAG) {
+        request.placement = mm::HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE;
+    }
+    return mm::mm_mmap_hugetlb(*task.mm, request);
 }
 
 i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i64 fd, u64 offset) {
@@ -3816,7 +3822,7 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (flags & MINIOS_PROC_LINUX_MAP_HUGETLB_FLAG) {
-        return mmap_hugetlb(task, length, prot, flags, offset);
+        return mmap_hugetlb(task, address, length, prot, flags, offset);
     }
     if (flags & ~MINIOS_PROC_LINUX_MAP_ALLOWED_FLAGS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

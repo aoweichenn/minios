@@ -543,6 +543,8 @@ lib::ListHead* first_gap(MmStruct* mm, vaddr_t& start, usize bytes, usize alignm
     return &mm->vmas;
 }
 
+vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t start, usize bytes);
+
 vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize bytes, usize alignment, vaddr_t limit) {
     auto start = hint ? hint : MINIOS_MM_USER_MMAP_BASE;
     lib::ListHead* pos = nullptr;
@@ -567,10 +569,16 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     if (!node) {
         return 0;
     }
+    return link_area_locked(mm, pos, node, start, bytes);
+}
+
+// All failure points precede this ownership transfer, including any
+// splitting and removal of mappings displaced by MAP_FIXED.
+vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t start, usize bytes) {
     node->start = start;
     node->end = start + bytes;
     pos->push_back(&node->link);
-    mm->mappings.change_range(area.flags, bytes, true);
+    mm->mappings.change_range(node->flags, bytes, true);
 #ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
     const auto index_active = !mm->vma_index.empty();
 #endif
@@ -1272,33 +1280,74 @@ vaddr_t mm_mmap_huge(MmStruct* mm, usize length, u32 prot_flags) {
     return map_area(mm, area, 0, length, sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES);
 }
 
-vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool reserve) {
+namespace {
+constexpr i64 MINIOS_MM_HUGETLB_MAP_INVALID = -22;
+constexpr i64 MINIOS_MM_HUGETLB_MAP_CONFLICT = -17;
+constexpr i64 MINIOS_MM_HUGETLB_MAP_NO_MEMORY = -12;
+
+i64 huge_address_locked(MmStruct& space, const HugeMapRequest& request, usize bytes) {
+    using enum HugePlacement;
+    const auto fixed = request.placement != MINIOS_MM_HUGETLB_PLACEMENT_HINT;
+    const auto address = request.address;
+    if (fixed && (!address || address != align_down_mega(address))) {
+        return MINIOS_MM_HUGETLB_MAP_INVALID;
+    }
+    constexpr auto MINIOS_MM_HUGETLB_MAP_ALIGNMENT = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    const auto last = MINIOS_MM_VMA_MAP_END - bytes;
+    if (address && address <= last) {
+        const auto aligned = align_down_mega(address + MINIOS_MM_HUGETLB_MAP_ALIGNMENT - 1);
+        if (aligned <= last) {
+            auto* const pos = insertion_position(&space, aligned);
+            if (pos == &space.vmas || fits_before(*area_of(pos), aligned, bytes)) {
+                return static_cast<i64>(aligned);
+            }
+            if (fixed) {
+                return request.placement == MINIOS_MM_HUGETLB_PLACEMENT_REPLACE ? static_cast<i64>(aligned)
+                                                                                : MINIOS_MM_HUGETLB_MAP_CONFLICT;
+            }
+        }
+    }
+    if (fixed) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+    }
+    auto start = MINIOS_MM_USER_MMAP_BASE;
+    (void)first_gap(&space, start, bytes, MINIOS_MM_HUGETLB_MAP_ALIGNMENT);
+    return start <= last ? static_cast<i64>(start) : MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+}
+}  // namespace
+
+i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     constexpr auto MINIOS_MM_VMA_HUGETLB_BYTES = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
-    if (!length || length > MINIOS_MM_VMA_MAP_END) {
-        return 0;
+    if (!request.length || !valid_permissions(request.prot_flags)) {
+        return MINIOS_MM_HUGETLB_MAP_INVALID;
     }
-    if (!valid_permissions(prot_flags)) {
-        return 0;
+    if (request.length > align_down_mega(MINIOS_MM_VMA_MAP_END)) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
-    VmArea area{};
-    area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
-    const auto bytes = align_down_mega(length + MINIOS_MM_VMA_HUGETLB_BYTES - 1);
+    const auto bytes = align_down_mega(request.length + MINIOS_MM_VMA_HUGETLB_BYTES - 1);
     sync::IrqLockGuard guard(space.lock);
-    const auto previous_peak = space.mappings.peak_virtual_pages;
-    const auto start = insert_locked(&space, area, 0, bytes, MINIOS_MM_VMA_HUGETLB_BYTES, MINIOS_MM_VMA_MAP_END);
-    if (!start || !reserve) {
-        return start;
+    const auto selected = huge_address_locked(space, request, bytes);
+    if (selected < 0) {
+        return selected;
     }
-    const auto reserved = detail::reserve_hugetlb_locked(space, start, start + bytes);
-    if (!reserved) {
-        // This VMA never merges. Both ends are aligned, so rollback cannot
-        // allocate split descriptors or encounter a partially mapped leaf.
-        const auto removed = erase_locked(&space, start, start + bytes);
-        KASSERT(removed, "hugetlb reservation rollback failed");
-        space.mappings.peak_virtual_pages = previous_peak;
-        return 0;
+    const auto start = static_cast<vaddr_t>(selected);
+    lib::ScopedOwner<VmArea> area(new VmArea{});
+    if (!area) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
-    return start;
+    area->flags =
+        (request.prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
+    detail::HugeReservations reservations;
+    if (request.reserve && !reservations.prepare(space, start, start + bytes)) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+    }
+    if (request.placement == HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE &&
+        !erase_locked(&space, start, start + bytes)) {
+        return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
+    }
+    auto* const pos = insertion_position(&space, start);
+    reservations.commit(space);
+    return static_cast<i64>(link_area_locked(&space, pos, area.release(), start, bytes));
 }
 
 bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {

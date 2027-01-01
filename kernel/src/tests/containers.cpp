@@ -658,11 +658,16 @@ void check_hugetlb_limits() {
     const auto flags = cgroup_mount_flags();
     set_cgroup_mount_flags(flags | MINIOS_PROC_CONTAINER_MOUNT_MEMORY_HUGETLB_FLAG);
     set_hugetlb_limit(*parent, true, 1);
-    const auto excess = mm::mm_mmap_hugetlb(*space, MINIOS_TESTS_CONTAINER_HUGETLB_BYTES + 1,
-                                            MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true);
-    KASSERT(!excess && !hugetlb_snapshot(*parent).reserved, "ancestor reservation rollback");
-    const auto start = mm::mm_mmap_hugetlb(*space, 1, MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true);
-    KASSERT(start && hugetlb_snapshot(*child).reserved == 1, "hugetlb reservation");
+    const auto excess = mm::mm_mmap_hugetlb(*space, {MINIOS_TESTS_CONTAINER_HUGETLB_BYTES + 1,
+                                                     MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true});
+    KASSERT(excess < 0 && !hugetlb_snapshot(*parent).reserved, "ancestor reservation rollback");
+    KASSERT(!space->mappings.peak_virtual_pages, "failed reservation affected virtual peak");
+    const auto selected = mm::mm_mmap_hugetlb(*space, {1, MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true});
+    KASSERT(selected > 0 && hugetlb_snapshot(*child).reserved == 1, "hugetlb reservation");
+    const auto start = static_cast<vaddr_t>(selected);
+    const auto replace = mm::mm_mmap_hugetlb(*space, {1, MINIOS_TESTS_CONTAINER_HUGETLB_PROT, true, start,
+                                                      mm::HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE});
+    KASSERT(replace < 0 && hugetlb_snapshot(*child).reserved == 1, "failed replacement released prior reservation");
     const auto partial = mm::mm_munmap(space, start, mm::MINIOS_MM_PAGE_SIZE_BYTES);
     KASSERT(!partial && !hugetlb_snapshot(*child).current, "split untouched hugetlb reservation");
     set_hugetlb_limit(*parent, false, 0);

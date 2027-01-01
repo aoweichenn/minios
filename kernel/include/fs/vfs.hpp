@@ -521,6 +521,13 @@ public:
     i32 alloc_fd(File* file);
     // 返回编号或负 FileError。只有成功时接管引用。alloc_fd 保留课程接口的统一 -1。
     i32 alloc_fd_from(File* file, i32 min_fd, bool close_exec = false);
+    // Reserve an invisible slot across open or fork. O(limit), may grow the
+    // table. On success the caller must finish exactly once on the same
+    // pinned table. A negative result is a FileError and reserves nothing.
+    [[nodiscard]] i32 reserve_fd(i32 minimum = 0);
+    // Publish one owned reference, or cancel with nullptr. O(1), table lock,
+    // no allocation. Reserved slots cannot be closed, copied or replaced.
+    void finish_fd(i32 slot, File* file, bool close_exec);
     // 在表锁内选两个空位，复制编号成功后一起接管引用。回调不得休眠、缺页或再访问表。
     // 与 alloc_fd_from 同样按需扩容。失败返回负 errno，调用方仍拥有两个引用。
     using PublishPair = bool (*)(vaddr_t, const void*, usize);
@@ -767,8 +774,10 @@ enum class NamespaceFileKind : u8 {
     MINIOS_FS_NAMESPACE_TIME_FOR_CHILDREN_KIND = 8,
     MINIOS_FS_NAMESPACE_CGROUP_KIND = 9,
 };
-// 为目标任务创建独立的命名空间描述符（持有对应命名空间引用）。
-[[nodiscard]] File* create_task_namespace_file(const sched::Task& task, NamespaceFileKind kind);
+// Borrow a pinned pidfd. Allocate the anonymous file outside the registry,
+// then authorize and pin a namespace under it. O(tasks), returns one file
+// reference or null with a negative Linux error.
+[[nodiscard]] File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error);
 // 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
 [[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
 // 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。

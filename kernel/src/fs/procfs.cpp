@@ -891,37 +891,40 @@ usize render_fdinfo(char* tmp, usize capacity, u32 pid, u32 fd) {
             inode_number = file->inode->ino;
         }
     }
-    auto pidfd_target = false;
-    u32 pidfd_pid = 0;
-    bool pidfd_thread = false;
-    if (proc::pidfd::is_pidfd(*file)) {
-        pidfd_target = proc::pidfd::describe(*file, pidfd_pid, pidfd_thread);
-    }
-    file_put(file);
-    if (!pidfd_target) {
+    const auto* const identity = proc::pidfd::identity(*file);
+    if (!identity) {
+        file_put(file);
         return lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\n", offset, flags, 1U,
                               inode_number);
     }
-    auto* const target = pidfd_pid ? resolve_visible_task(pidfd_pid) : nullptr;
-    auto* const viewer = sched::current();
-    const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
-    const auto visible = target ? static_cast<i64>(proc::container::pid_in_namespace(*target, viewer_ns)) : -1;
-    auto used = lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\nPid:\t%ld\nNSpid:\t%ld",
-                               offset, flags, 1U, inode_number, visible, visible);
-    if (target && target->pid_ns) {
-        if (visible > 0) {
-            const auto viewer_level = viewer_ns ? viewer_ns->level : 0;
-            for (u32 level = viewer_level + 1; level <= target->pid_ns->level; ++level) {
-                if (used >= capacity) {
-                    break;
-                }
-                const auto written = lib::ksnprintf(tmp + used, capacity - used, "\t%u", target->pid_by_level[level]);
-                used += written;
-                if (used >= capacity) {
-                    used = capacity - 1;
-                }
+    struct PidView {
+        const sched::PidIdentity* identity;
+        i64 visible = -1;
+        u32 nested[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT]{};
+        usize count = 0;
+    } view{identity};
+    sched::for_each_task(
+        [](sched::Task* target, void* raw) {
+            auto& result = *static_cast<PidView*>(raw);
+            if (target->pid_identity != result.identity) {
+                return;
             }
-        }
+            const auto* const viewer_ns = sched::current()->pid_ns;
+            result.visible = proc::container::pid_in_namespace(*target, viewer_ns);
+            if (!result.visible || !target->pid_ns) {
+                return;
+            }
+            const auto first = viewer_ns ? viewer_ns->level : 0;
+            for (auto level = first + 1; level <= target->pid_ns->level; ++level) {
+                result.nested[result.count++] = target->pid_by_level[level];
+            }
+        },
+        &view);
+    file_put(file);
+    auto used = lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\nPid:\t%ld\nNSpid:\t%ld",
+                               offset, flags, 1U, inode_number, view.visible, view.visible);
+    for (usize index = 0; index < view.count && used < capacity; ++index) {
+        used += lib::ksnprintf(tmp + used, capacity - used, "\t%u", view.nested[index]);
     }
     if (used < capacity) {
         tmp[used++] = '\n';
@@ -1857,13 +1860,8 @@ const FileOps MINIOS_FS_PROCFS_WRITABLE_FILE_OPS = {
     .write_returns_errno = true,
 };
 
-i64 proc_ns_open(File* file) {
-    if (!file || !file->inode) {
-        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
-    }
+i64 pin_task_namespace(File* file, const sched::Task* task) {
     const auto kind = proc_key_kind(file->inode);
-    const auto pid = proc_key_pid(file->inode);
-    auto* const task = resolve_visible_task(pid);
     if (!task || !task->process) {
         return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
     }
@@ -1928,6 +1926,59 @@ i64 proc_ns_open(File* file) {
         return 0;
     }
     return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+}
+
+// Resolve and take the reference without letting a borrowed task pointer
+// escape the registry. A pidfd must never fall back to numeric lookup.
+i64 open_namespace(File& file, const sched::PidIdentity* identity) {
+    constexpr i64 MINIOS_FS_PROCFS_NAMESPACE_ESRCH_CODE = -3;
+    auto* const caller = sched::current();
+    if (!caller) {
+        return MINIOS_FS_PROCFS_NAMESPACE_ESRCH_CODE;
+    }
+    struct Query {
+        File& file;
+        const sched::Task& caller;
+        const sched::PidIdentity* identity;
+        u32 pid;
+        i64 error;
+    } query{file, *caller, identity, proc_key_pid(file.inode),
+            identity ? MINIOS_FS_PROCFS_NAMESPACE_ESRCH_CODE
+                     : static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE)};
+    sched::for_each_task(
+        [](sched::Task* task, void* raw) {
+            auto& request = *static_cast<Query*>(raw);
+            if (!request.error || !task->process) {
+                return;
+            }
+            const auto visible = proc::container::pid_in_namespace(*task, request.caller.pid_ns);
+            if (request.identity) {
+                if (task->pid_identity != request.identity || !visible) {
+                    return;
+                }
+                if (task->reap_ready) {
+                    return;
+                }
+                if (!proc::ptrace::ptrace_may_access(request.caller, *task, false, true)) {
+                    request.error = static_cast<i64>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
+                    return;
+                }
+                auto* const inode = request.file.inode;
+                inode->fs_priv = reinterpret_cast<void*>(proc_key(proc_key_kind(inode), visible));
+            } else if (request.pid ? visible != request.pid : task != &request.caller) {
+                return;
+            }
+            request.error = pin_task_namespace(&request.file, task);
+        },
+        &query);
+    return query.error;
+}
+
+i64 proc_ns_open(File* file) {
+    if (!file || !file->inode) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    return open_namespace(*file, nullptr);
 }
 
 void proc_ns_close(File* file) {
@@ -3771,16 +3822,15 @@ bool proc_time_namespace_from_file(File& file, proc::TimeNamespace*& ns) {
     return true;
 }
 
-File* create_task_namespace_file(const sched::Task& task, NamespaceFileKind kind) {
-    auto* const current = sched::current();
+File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error) {
+    const auto* const identity = proc::pidfd::identity(pidfd);
     auto* const sb = g_proc_meminfo ? g_proc_meminfo->sb : nullptr;
-    if (!current || !sb) {
+    error = static_cast<i64>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    if (!identity || !sb) {
         return nullptr;
     }
-    const auto pid = proc::container::pid_in_namespace(task, current->pid_ns);
-    if (!pid) {
-        return nullptr;
-    }
+    error = static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    const auto pid = u32{0};  // Filled by open_namespace under the registry.
     Inode* ino = nullptr;
     switch (kind) {
         case NamespaceFileKind::MINIOS_FS_NAMESPACE_USER_KIND: {
@@ -3842,13 +3892,11 @@ File* create_task_namespace_file(const sched::Task& task, NamespaceFileKind kind
     file->flags = MINIOS_FS_OPEN_RDONLY_MODE;
     file->fops = ino->fops;
     file->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    if (file->fops->open) {
-        const auto opened = file->fops->open(file);
-        if (opened) {
-            inode_put_ref(ino);
-            delete file;
-            return nullptr;
-        }
+    error = open_namespace(*file, identity);
+    if (error) {
+        inode_put_ref(ino);
+        delete file;
+        return nullptr;
     }
     return file;
 }

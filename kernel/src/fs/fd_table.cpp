@@ -1,4 +1,5 @@
 #include <fs/vfs.hpp>
+#include <lib/panic.hpp>
 #include <lib/string.hpp>
 
 namespace fs {
@@ -176,31 +177,37 @@ i32 FdTable::find_slot_locked(usize minimum) {
     return static_cast<i32>(FileError::MINIOS_FS_ERROR_FD_LIMIT_CODE);
 }
 
-i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy, bool close_exec, u32 create_mode) {
+i32 FdTable::reserve_fd(i32 minimum) {
     if (minimum < 0) {
         return static_cast<i32>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
-    i32 slot = 0;
-    {
-        sync::IrqLockGuard guard(this->lock_);
-        slot = this->find_slot_locked(static_cast<usize>(minimum));
-        if (slot < 0) {
-            return slot;
-        }
+    sync::IrqLockGuard guard(this->lock_);
+    const auto slot = this->find_slot_locked(static_cast<usize>(minimum));
+    if (slot >= 0) {
         this->files_[slot].reserved = true;
+    }
+    return slot;
+}
+
+void FdTable::finish_fd(i32 slot, File* file, bool close_exec) {
+    sync::IrqLockGuard guard(this->lock_);
+    const auto index = static_cast<usize>(slot);
+    KASSERT(index < this->capacity_ && this->files_[index].reserved, "missing descriptor reservation");
+    this->files_[index] = {file, file && close_exec, false};
+    if (!file && index < this->next_fd_) {
+        this->next_fd_ = index;
+    }
+}
+
+i32 FdTable::open_fd(const char* path, u32 flags, i32 minimum, OpenPolicy policy, bool close_exec, u32 create_mode) {
+    const auto slot = this->reserve_fd(minimum);
+    if (slot < 0) {
+        return slot;
     }
     FileError error{};
     auto* const file = open_checked(path, flags, error, policy, create_mode);
-    if (!file) {
-        sync::IrqLockGuard guard(this->lock_);
-        this->files_[slot] = {};
-        return static_cast<i32>(error);
-    }
-    {
-        sync::IrqLockGuard guard(this->lock_);
-        this->files_[slot] = {file, close_exec, false};
-    }
-    return slot;
+    this->finish_fd(slot, file, close_exec);
+    return file ? slot : static_cast<i32>(error);
 }
 
 // 进程退出时独占此表，关闭回调在表锁外执行。
@@ -229,6 +236,8 @@ FdTable* FdTable::clone() {
         if (this->files_[i].file) {
             file_get(this->files_[i].file);
             copy->files_[i] = this->files_[i];
+        } else if (i < copy->next_fd_) {
+            copy->next_fd_ = i;
         }
     }
     return copy;

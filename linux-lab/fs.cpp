@@ -25256,6 +25256,67 @@ int32_t wait_clone3_child(pid_t child, int32_t base_code) {
     return 0;
 }
 
+bool retired_pidfd_view(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_FS_PIDFD_INFO_PATH_BYTES = 128;
+    constexpr auto MINIOS_LAB_FS_PIDFD_INFO_TEXT_BYTES = 512;
+    constexpr char MINIOS_LAB_FS_PIDFD_INFO_DIRECTORY[] = "/fdinfo/";
+    constexpr char MINIOS_LAB_FS_PIDFD_INFO_REAPED[] = "Pid:\t-1\nNSpid:\t-1\n";
+    char path[MINIOS_LAB_FS_PIDFD_INFO_PATH_BYTES]{};
+    char text[MINIOS_LAB_FS_PIDFD_INFO_TEXT_BYTES]{};
+    decltype(sizeof(text)) size = 0;
+    if (!format_pid_fd_subpath(path, sizeof(path), getpid(), MINIOS_LAB_FS_PIDFD_INFO_DIRECTORY, fd)) {
+        return false;
+    }
+    return read_status_text(path, text, sizeof(text), size) && strstr(text, MINIOS_LAB_FS_PIDFD_INFO_REAPED);
+}
+
+bool retired_pidfd_operations(decltype(STDIN_FILENO) fd, decltype(STDIN_FILENO) target, decltype(STDIN_FILENO) ep) {
+    if (syscall(SYS_pidfd_send_signal, fd, 0, nullptr, 0) != -1 || errno != ESRCH) {
+        return false;
+    }
+    if (syscall(SYS_pidfd_getfd, fd, target, 0) != -1 || errno != ESRCH) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_PIDFD_IOCTL_PID_NS, 0) != -1 || errno != ESRCH) {
+        return false;
+    }
+    epoll_event event{};
+    constexpr auto MINIOS_LAB_FS_PIDFD_REAPED_MASK = EPOLLIN | EPOLLHUP;
+    if (epoll_wait(ep, &event, 1, MINIOS_LAB_FS_PIDFD_EPOLL_TIMEOUT_MS) != 1) {
+        return false;
+    }
+    return (event.events & MINIOS_LAB_FS_PIDFD_REAPED_MASK) == MINIOS_LAB_FS_PIDFD_REAPED_MASK &&
+           retired_pidfd_view(fd);
+}
+
+bool pidfd_reused_number(pid_t original, decltype(STDIN_FILENO) fd, decltype(STDIN_FILENO) ep) {
+    constexpr auto MINIOS_LAB_FS_PIDFD_GATE_ENDS = 2;
+    decltype(STDIN_FILENO) gate[MINIOS_LAB_FS_PIDFD_GATE_ENDS]{};
+    if (pipe(gate)) {
+        return false;
+    }
+    LabCloneArgs args{};
+    args.exit_signal = SIGCHLD;
+    args.set_tid = reinterpret_cast<decltype(args.set_tid)>(&original);
+    args.set_tid_size = 1;
+    const auto replacement = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!replacement) {
+        close(gate[1]);
+        char value = 0;
+        _exit(read(gate[0], &value, 1) == 0 ? 0 : 1);
+    }
+    const auto fresh = replacement > 0 ? static_cast<decltype(fd)>(syscall(SYS_pidfd_open, replacement, 0)) : -1;
+    const auto alive = fresh >= 0 && syscall(SYS_pidfd_send_signal, fresh, 0, nullptr, 0) == 0;
+    const auto gone = alive && retired_pidfd_operations(fd, gate[0], ep);
+    if (fresh >= 0) {
+        close(fresh);
+    }
+    close(gate[0]);
+    close(gate[1]);
+    const auto waited = replacement > 0 && waited_child_ok(replacement);
+    return replacement == original && gone && waited;
+}
+
 int32_t run_clone3_pidfd_checks() {
     int ready[2]{};
     if (pipe(ready) != 0) {
@@ -25274,8 +25335,13 @@ int32_t run_clone3_pidfd_checks() {
     }
     if (!child) {
         close(ready[1]);
-        char byte = 0;
-        (void)read(ready[0], &byte, 1);
+        decltype(pidfd) published = 0;
+        if (read(ready[0], &published, sizeof(published)) != sizeof(published)) {
+            _exit(1);
+        }
+        if (fcntl(static_cast<decltype(STDIN_FILENO)>(published), F_GETFD) != -1 || errno != EBADF) {
+            _exit(1);
+        }
         _exit(MINIOS_LAB_FS_USERNS_PIDFD_CHILD_CODE);
     }
     close(ready[0]);
@@ -25293,11 +25359,22 @@ int32_t run_clone3_pidfd_checks() {
         close(static_cast<int32_t>(pidfd));
         return 3;
     }
-    const char go = 1;
-    (void)write(ready[1], &go, 1);
+    const auto ep = epoll_create1(EPOLL_CLOEXEC);
+    epoll_event interest{};
+    interest.events = EPOLLIN;
+    const auto descriptor = static_cast<decltype(epoll_create1(0))>(pidfd);
+    const auto attached = ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, descriptor, &interest) == 0;
+    const auto sent = write(ready[1], &pidfd, sizeof(pidfd)) == sizeof(pidfd);
     close(ready[1]);
     int32_t status = 0;
-    if (waitpid(static_cast<pid_t>(child), &status, 0) != static_cast<pid_t>(child)) {
+    const auto waited = waitpid(static_cast<pid_t>(child), &status, 0) == static_cast<pid_t>(child);
+    const auto observe = attached && sent && waited;
+    const auto stable =
+        observe && (!running_minios() || pidfd_reused_number(static_cast<pid_t>(child), descriptor, ep));
+    if (ep >= 0) {
+        close(ep);
+    }
+    if (!stable) {
         close(static_cast<int32_t>(pidfd));
         return 4;
     }

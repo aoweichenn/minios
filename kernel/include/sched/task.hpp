@@ -34,6 +34,7 @@ struct CgroupNamespace;
 }  // namespace proc
 
 namespace sched {
+struct PidIdentity;
 
 constexpr i32 MINIOS_SCHED_GROUP_RUNNING_STATUS = INT32_MIN;
 constexpr u64 MINIOS_SCHED_TASK_NICE0_WEIGHT = 1024ULL;
@@ -244,6 +245,9 @@ struct Task {
     fs::File* command_output = nullptr;  // 跨 fork 和 exec 共享，最后一个持有者释放。
     bool inherited_output = false;
     proc::PidNamespace* pid_ns = nullptr;
+    // One owned reference while a PID has observers. Attached under the
+    // registry; follows the leader's PID through a worker exec.
+    PidIdentity* pid_identity = nullptr;
     // 线程借用组长的地址空间和文件表。最后一个线程释放内核栈后，父进程才可回收组长。
     Task* leader = nullptr;
     lib::Atomic<u32> workers{0};
@@ -408,6 +412,29 @@ struct WaitQueueHead {
     void wake_all(u32 events = 0);
     // 同步唤醒队列中的睡眠任务，优先在当前 CPU 上运行。
     void wake_all_on_current_cpu(u32 events = 0);
+};
+
+// Shared by a PID and its open pidfds. No Task/Process back pointer: the
+// registry resolves the identity, even after a numeric PID is reused.
+struct PidIdentity {
+    WaitQueueHead changes{};
+    PidIdentity() { this->changes.init("pidfd"); }
+    // Borrow an existing reference; return a new owned reference. O(1).
+    [[nodiscard]] PidIdentity* retain() {
+        this->refs_.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        return this;
+    }
+    // Drop one owned reference, freeing the queue on the last drop.
+    // Thread safe, no allocation. All watchers must hold a file reference
+    // or detach before the final file close.
+    static void put(PidIdentity* identity) {
+        if (identity && identity->refs_.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) == 1) {
+            delete identity;
+        }
+    }
+
+private:
+    lib::Atomic<u32> refs_{1};
 };
 
 }  // namespace sched

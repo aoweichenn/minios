@@ -3654,7 +3654,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         cgroup_file.reset(loaded.release());
     }
-    fs::File* pidfd_file = nullptr;
+    detail::FileRef pidfd_file(nullptr);
     i32 pidfd_fd = -1;
     if (pidfd_requested) {
         if (!args.pidfd || args.pidfd % alignof(u32) != 0) {
@@ -3663,14 +3663,16 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         if (!syscall::prepare_user_write(args.pidfd, sizeof(u32))) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        pidfd_file = proc::pidfd::create(0);
+        pidfd_file.reset(proc::pidfd::create());
         if (!pidfd_file) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
-        pidfd_fd = task.fd_table ? task.fd_table->alloc_fd_from(pidfd_file, 0, true) : -1;
+        if (!task.fd_table) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        pidfd_fd = task.fd_table->reserve_fd();
         if (pidfd_fd < 0) {
-            fs::file_put(pidfd_file);
-            return pidfd_fd < 0 ? pidfd_fd : MINIOS_PROC_LINUX_EBADF_CODE;
+            return pidfd_fd;
         }
     }
     const auto finish_pidfd = [&](i64 result) -> i64 {
@@ -3678,17 +3680,15 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
             return result;
         }
         if (result <= 0) {
-            if (pidfd_fd >= 0) {
-                (void)task.fd_table->close(pidfd_fd);
-            }
+            task.fd_table->finish_fd(pidfd_fd, nullptr, false);
             return result;
         }
-        proc::pidfd::set_pid(*pidfd_file, static_cast<u32>(result));
         const auto fd_value = static_cast<u32>(pidfd_fd);
         if (!copy_to_user(args.pidfd, &fd_value, sizeof(fd_value))) {
-            (void)task.fd_table->close(pidfd_fd);
+            task.fd_table->finish_fd(pidfd_fd, nullptr, false);
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
+        task.fd_table->finish_fd(pidfd_fd, pidfd_file.release(), true);
         return result;
     };
     const sched::PidRequest pid_request{requested_tids.values, requested_tids.count};
@@ -3699,6 +3699,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
             return finish_pidfd(validation);
         }
         auto options = clone_fork_options(fork_flags);
+        options.pid_identity = pidfd_file ? proc::pidfd::identity(*pidfd_file) : nullptr;
         options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
         options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
         options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
@@ -3728,6 +3729,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         return finish_pidfd(tid_validation);
     }
     auto options = clone_fork_options(fork_flags);
+    options.pid_identity = pidfd_file ? proc::pidfd::identity(*pidfd_file) : nullptr;
     options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
     options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
     options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;

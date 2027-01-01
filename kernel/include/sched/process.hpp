@@ -368,8 +368,15 @@ void finish_exec();
 [[nodiscard]] i64 send_job_signal(u32 global_pgid, u32 number, const SignalInfo* info);
 [[nodiscard]] i64 send_signal(i32 pid, u32 number, i32 tid = 0);
 [[nodiscard]] i64 send_signal_info(i32 pid, u32 number, i32 tid, i32 code, u32 sender_uid, u64 value);
-// 以完整 128 字节 siginfo_t 载荷投递信号，供 pidfd_send_signal 等接口使用。
-[[nodiscard]] i64 send_signal_siginfo(i32 pid, u32 number, i32 tid, const SignalInfo& info);
+enum class PidSignalScope : u8 {
+    MINIOS_SCHED_PID_SIGNAL_THREAD,
+    MINIOS_SCHED_PID_SIGNAL_THREAD_GROUP,
+    MINIOS_SCHED_PID_SIGNAL_PROCESS_GROUP,
+};
+// Borrow a pinned pidfd identity; select and signal under the same registry
+// lock. Signal zero checks the target only. O(tasks), no allocation.
+[[nodiscard]] i64 signal_pidfd(const PidIdentity& identity, PidSignalScope scope, const SignalInfo& info,
+                               bool self_only);
 [[nodiscard]] bool post_signal_siginfo(Process& process, u32 number, const SignalInfo& info);
 // 向同进程指定 TID（全局任务 pid）投递带 siginfo 的线程定向信号。
 [[nodiscard]] bool post_thread_signal_siginfo(Process& process, u32 global_pid, u32 number, const SignalInfo& info);

@@ -287,6 +287,10 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 `/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
 
+### pidfd 生命周期（待验证）
+
+`clone3(CLONE_PIDFD)` 预留一个不可查找的槽位，子进程发布前取得 PID 对象，成功后向父进程安装带 `FD_CLOEXEC` 的 pidfd。独立复制的子文件表不继承这个槽位。`pidfd_open` 可打开仍未收割的僵尸进程。收割后，旧 pidfd 的 `Pid:` 和 `NSpid:` 为 `-1`，epoll 返回 `EPOLLIN | EPOLLHUP`，发送信号、复制文件和查询命名空间返回 `ESRCH`，即使编号已被其他任务使用。
+
 ### `getrusage` 和 `wait4`（待验证）
 
 RV64 系统调用 `getrusage`（165）接受 `RUSAGE_SELF`、`RUSAGE_THREAD` 和 `RUSAGE_CHILDREN`。非法选择器返回 `EINVAL`，不可写目标返回 `EFAULT`。`wait4`（260）的第四个参数可接收 144 字节的内核 `rusage`。停止、继续、跟踪和退出事件均可读取对应统计。`WNOHANG` 无事件时不访问用量指针；收割后写回用量失败返回 `EFAULT`，该事件已消费。

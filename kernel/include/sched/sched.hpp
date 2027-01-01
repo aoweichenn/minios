@@ -49,6 +49,7 @@ struct PidRequest {
     usize count = 0;
 };
 struct ForkOptions {
+    PidIdentity* pid_identity = nullptr;  // Borrowed until publication; child retains on success.
     bool same_parent = false;
     bool inherit_ptrace = false;
     bool untraced = false;

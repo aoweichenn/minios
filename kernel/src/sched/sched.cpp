@@ -154,6 +154,7 @@ void release_thread_resources(Task* task) {
 
 void release_thread(Task* task) {
     release_thread_resources(task);
+    PidIdentity::put(task->pid_identity);
     delete task;
 }
 
@@ -385,6 +386,7 @@ void put_traced_worker(Task* worker) {
     const auto previous = worker->ptrace_zombie_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     KASSERT(previous, "unbalanced traced worker release");
     if (previous == 1) {
+        PidIdentity::put(worker->pid_identity);
         delete worker;
     }
 }
@@ -403,6 +405,9 @@ void finish_exit(Task* prev, Task* leader) {
             }
             prev->member_link.unlink();
             prev->all_link.unlink();
+            if (prev->pid_identity) {
+                prev->pid_identity->changes.wake_all();
+            }
             if (traced_zombie) {
                 constexpr u32 MINIOS_SCHED_PTRACE_ZOMBIE_INITIAL_REFS = 2;
                 prev->ptrace_zombie_refs.store(MINIOS_SCHED_PTRACE_ZOMBIE_INITIAL_REFS);
@@ -440,6 +445,9 @@ void finish_exit(Task* prev, Task* leader) {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const owner = leader ? leader : prev;
         kernel_waiter = finalize_locked(*owner, leader != nullptr, retired);
+        if (owner->pid_identity && (!leader || owner->reap_ready)) {
+            owner->pid_identity->changes.wake_all();
+        }
         if (owner->process) {
             detail::notify_change_locked(*owner->process);
         }
@@ -1397,6 +1405,9 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 }
             }
         }
+        if (options.pid_identity) {
+            child->pid_identity = options.pid_identity->retain();
+        }
         g_all_tasks.push_back(&child->all_link);
     }
     enqueue_task(child);
@@ -1659,6 +1670,14 @@ bool begin_exec() {
                     p.collected_io.add(owner->io_snapshot());
                     p.retired_usage.add(owner->resource_usage());
                     owner->all_link.unlink();
+                    // The worker's former TID disappears. Transfer its
+                    // reference to the retired task for release outside the lock.
+                    auto* const old_tid = self->pid_identity;
+                    self->pid_identity = owner->pid_identity;
+                    owner->pid_identity = old_tid;
+                    if (old_tid) {
+                        old_tid->changes.wake_all();
+                    }
                     self->pid = owner->pid;
                     self->ns_pid = owner->ns_pid;
                     self->ns_ppid = owner->ns_ppid;
@@ -2107,6 +2126,10 @@ void detail::reap_child(Task* target) {
     if (target->ptrace_worker_zombie) {
         put_traced_worker(target);
         return;
+    }
+    if (target->pid_identity) {
+        target->pid_identity->changes.wake_all();
+        PidIdentity::put(target->pid_identity);
     }
     delete target->signals;
     proc::seccomp::put(target->seccomp.filter);

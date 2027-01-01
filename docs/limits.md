@@ -329,6 +329,8 @@ MiniFS 在文件系统锁内扫描已缓存 inode 的待提交访问时间；失
 
 ### 进程与线程目录快照（待验证）
 
+`personality` 逐线程保存，fork 和 clone 复制，RV64 exec 清除低八位执行域。生效的 setuid/setgid 或新增 permitted 能力还会清除 `READ_IMPLIES_EXEC`、`ADDR_NO_RANDOMIZE`、`ADDR_COMPAT_LAYOUT`、`MMAP_PAGE_ZERO`。`READ_IMPLIES_EXEC` 对 `mmap` 和 `mprotect` 的可读映射隐含执行权限，逐 VMA 保留 `noexec`、共享内存执行上限及 MDWE 限制。隐含权限导致同时可写可执行时返回 `EACCES`。除该标志和 `UNAME26` 外，其余兼容位只保存与回读，不提供其他架构的执行环境、零页映射或地址布局切换。
+
 OOM 调整值和非特权下限由线程组共享，fork 复制，exec 保留。通过文件写权限检查后，只有初始用户命名空间的 `CAP_SYS_RESOURCE` 可将 `oom_score_adj` 降至下限以下；持有该能力的写入同时重设下限。旧接口 `oom_adj` 不改变下限，非特权写入不能低于当前分值。两种降分拒绝都返回 `EACCES`。更新在任务表锁内同步到共享同一地址空间的其他进程，跳过正在 `vfork` 的子进程、已退出进程和全局 PID 1。写入按打开时绑定的 PID 身份查找。
 
 `children` 按打开时的线程身份查找，使用读取者的 PID 命名空间。获取子进程列表时在任务表锁内筛选实际父线程并复制编号，锁外按需分配和格式化。超过 64 个编号时按首次计数的两倍扩容后再取一次，仍不足返回 `EAGAIN`。短读保留整份文本；从偏移零重读时目标已消失则返回空列表。

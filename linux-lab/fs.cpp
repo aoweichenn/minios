@@ -8551,6 +8551,157 @@ int32_t procinfo_dynamic_files(uint32_t own_pid) {
     return 0;
 }
 
+constexpr auto MINIOS_LAB_FS_UTS_FIELD_BYTES = 65U;
+struct LabUtsName {
+    char sysname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char nodename[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char release[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char version[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char machine[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+    char domainname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
+};
+
+constexpr auto MINIOS_LAB_FS_PERSONALITY_QUERY = UINT32_MAX;
+constexpr auto MINIOS_LAB_FS_PERSONALITY_UNAME26 = 0x00020000U;
+constexpr auto MINIOS_LAB_FS_PERSONALITY_READ_EXEC = 0x00400000U;
+constexpr auto MINIOS_LAB_FS_PERSONALITY_DOMAIN = 6U;
+constexpr char MINIOS_LAB_FS_PERSONALITY_SELF[] = "/proc/self/personality";
+constexpr char MINIOS_LAB_FS_PERSONALITY_THREAD[] = "/proc/thread-self/personality";
+constexpr char MINIOS_LAB_FS_PERSONALITY_COMPAT[] = "00020000\n";
+constexpr char MINIOS_LAB_FS_PERSONALITY_NATIVE[] = "00000000\n";
+
+bool personality_text(const char* path, const char* expected) {
+    char text[sizeof(MINIOS_LAB_FS_PERSONALITY_COMPAT)]{};
+    decltype(sizeof(text)) length = 0;
+    return read_status_text(path, text, sizeof(text), length) && !strcmp(text, expected);
+}
+
+void* personality_worker(void* raw) {
+    auto& matched = *static_cast<bool*>(raw);
+    const auto previous = syscall(SYS_personality, 0);
+    if (previous == MINIOS_LAB_FS_PERSONALITY_UNAME26) {
+        matched = personality_text(MINIOS_LAB_FS_PERSONALITY_THREAD, MINIOS_LAB_FS_PERSONALITY_NATIVE) &&
+                  personality_text(MINIOS_LAB_FS_PERSONALITY_SELF, MINIOS_LAB_FS_PERSONALITY_COMPAT);
+    }
+    return nullptr;
+}
+
+bool personality_mapping() {
+    constexpr auto MINIOS_LAB_FS_PERSONALITY_MAP_ADDRESS = UINT64_C(0x30000000);
+    constexpr auto MINIOS_LAB_FS_PERSONALITY_MAP_FLAGS = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+    constexpr char MINIOS_LAB_FS_PERSONALITY_MAPS[] = "/proc/self/maps";
+    constexpr char MINIOS_LAB_FS_PERSONALITY_EXECUTABLE[] = "30000000-30001000 r-xp";
+    constexpr auto MINIOS_LAB_FS_PERSONALITY_MAPS_BYTES = 4096U;
+    if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_READ_EXEC) != MINIOS_LAB_FS_PERSONALITY_UNAME26) {
+        return false;
+    }
+    auto* const page = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_PERSONALITY_MAP_ADDRESS),
+                            MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ, MINIOS_LAB_FS_PERSONALITY_MAP_FLAGS, -1, 0);
+    if (page == MAP_FAILED) {
+        return false;
+    }
+    const auto executable = [&] {
+        char maps[MINIOS_LAB_FS_PERSONALITY_MAPS_BYTES]{};
+        decltype(sizeof(maps)) length = 0;
+        return read_status_text(MINIOS_LAB_FS_PERSONALITY_MAPS, maps, sizeof(maps), length) &&
+               strstr(maps, MINIOS_LAB_FS_PERSONALITY_EXECUTABLE);
+    };
+    const auto mapped = executable();
+    if (running_minios()) {
+        const auto writable = mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ | PROT_WRITE);
+        if (writable != -1 || errno != EACCES) {
+            munmap(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES);
+            return false;
+        }
+    }
+    const auto cleared = !mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_NONE);
+    const auto restored = !mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ) && executable();
+    if (running_minios()) {
+        const auto protected_mm = !prctl(MINIOS_LAB_FS_PROC_MDWE_SET, MINIOS_LAB_FS_PROC_MDWE_REFUSE, 0, 0, 0);
+        const auto revoked = !mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_NONE);
+        const auto denied = mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ) == -1 && errno == EACCES;
+        if (!protected_mm || (!revoked || !denied)) {
+            munmap(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES);
+            return false;
+        }
+    }
+    const auto released = !munmap(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES);
+    return (mapped && cleared) && (restored && released);
+}
+
+bool personality_noexec(const char* path) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto saved = syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_READ_EXEC);
+    auto* const page = mmap(nullptr, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (page == MAP_FAILED) {
+        return false;
+    }
+    const auto readable = !mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ);
+    const auto requested = mprotect(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES, PROT_READ | PROT_EXEC);
+    const auto denied = requested == -1 && errno == EACCES;
+    const auto released = !munmap(page, MINIOS_LAB_FS_PROC_MAP_PAGE_BYTES);
+    const auto restored = syscall(SYS_personality, saved) == MINIOS_LAB_FS_PERSONALITY_READ_EXEC;
+    return (readable && denied) && (released && restored);
+}
+
+bool personality_child() {
+    constexpr char MINIOS_LAB_FS_PERSONALITY_RELEASE[] = "2.6.72";
+    if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_UNAME26) != 0) {
+        return false;
+    }
+    LabUtsName name{};
+    if (syscall(SYS_uname, &name) ||
+        strncmp(name.release, MINIOS_LAB_FS_PERSONALITY_RELEASE, sizeof(MINIOS_LAB_FS_PERSONALITY_RELEASE) - 1)) {
+        return false;
+    }
+    bool matched = false;
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, personality_worker, &matched) || pthread_join(worker, nullptr)) {
+        return false;
+    }
+    if (!matched || syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_QUERY) != MINIOS_LAB_FS_PERSONALITY_UNAME26) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_PERSONALITY_SELF, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_QUERY) != MINIOS_LAB_FS_PERSONALITY_UNAME26 ||
+            !set_effective_capabilities(0)) {
+            _exit(1);
+        }
+        char byte = 0;
+        _exit(read(fd, &byte, 1) == -1 && errno == EPERM ? 0 : 1);
+    }
+    close(fd);
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    return personality_mapping();
+}
+
+bool personality_checks() {
+    constexpr char MINIOS_LAB_FS_PERSONALITY_NAME[] = "personality";
+    constexpr char MINIOS_LAB_FS_PERSONALITY_DIR[] = "/proc/self";
+    if (!directory_has_entry(MINIOS_LAB_FS_PERSONALITY_DIR, MINIOS_LAB_FS_PERSONALITY_NAME, DT_REG)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(personality_child() ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    return personality_text(MINIOS_LAB_FS_PERSONALITY_SELF, MINIOS_LAB_FS_PERSONALITY_NATIVE);
+}
+
 constexpr auto MINIOS_LAB_FS_PROC_AUXV_WORDS = 66U;
 constexpr auto MINIOS_LAB_FS_AUXV_SET_MM = 35;
 constexpr auto MINIOS_LAB_FS_AUXV_SET_OPTION = 12;
@@ -8583,6 +8734,10 @@ bool pass_aux_vector_to_marker() {
 }
 
 int32_t procmarker() {
+    if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_QUERY) != MINIOS_LAB_FS_PERSONALITY_UNAME26) {
+        constexpr auto MINIOS_LAB_FS_PERSONALITY_EXEC_ERROR = 32;
+        return MINIOS_LAB_FS_PERSONALITY_EXEC_ERROR;
+    }
     char buffer[256]{};
     size_t length = 0;
     if (!read_status_text("/proc/self/cmdline", buffer, sizeof(buffer), length)) {
@@ -8735,6 +8890,9 @@ int32_t procinfo_exec_marker() {
         if (!pass_aux_vector_to_marker()) {
             constexpr auto MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR = 6;
             _exit(MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR);
+        }
+        if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_UNAME26 | MINIOS_LAB_FS_PERSONALITY_DOMAIN)) {
+            _exit(1);
         }
         const char* const args[] = {"/musl", "procmarker", nullptr};
         const char* const environment[] = {"MINIOS_ENV=one", "SECOND=two", nullptr};
@@ -19728,6 +19886,11 @@ int32_t procinfo() {
         umask(saved_mask);
         return dynamic;
     }
+    if (!personality_checks()) {
+        constexpr auto MINIOS_LAB_FS_PERSONALITY_CHECK_ERROR = 149;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PERSONALITY_CHECK_ERROR;
+    }
     const auto marker = procinfo_exec_marker();
     if (marker) {
         umask(saved_mask);
@@ -21026,7 +21189,6 @@ constexpr char MINIOS_LAB_FS_CGROUP_TYPE_THREADED[] = "threaded\n";
 constexpr uint64_t MINIOS_LAB_FS_USERNS_CAP_FULL =
     (static_cast<uint64_t>(MINIOS_LAB_FS_CRED_CAP_HIGH_FULL) << 32) | MINIOS_LAB_FS_CRED_CAP_LOW_FULL;
 constexpr uint32_t MINIOS_LAB_FS_USERNS_OVERFLOW_ID = 65534;
-constexpr size_t MINIOS_LAB_FS_UTS_FIELD_BYTES = 65;
 constexpr char MINIOS_LAB_FS_UTS_HOSTNAME[] = "minios-uts";
 constexpr char MINIOS_LAB_FS_UTS_DOMAINNAME[] = "minios.domain";
 constexpr char MINIOS_LAB_FS_UTS_HOSTNAME_LINE[] = "minios-uts\n";
@@ -21183,15 +21345,6 @@ struct LabIpcMessage {
     long type;
     char text[64];
 };
-struct LabUtsName {
-    char sysname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-    char nodename[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-    char release[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-    char version[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-    char machine[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-    char domainname[MINIOS_LAB_FS_UTS_FIELD_BYTES];
-};
-
 bool pipe_write_byte(int fd) {
     const char value = 'x';
     return write(fd, &value, 1) == 1;
@@ -23553,6 +23706,9 @@ int32_t mount_flags_check() {
         return 27;
     }
     if (!noexec_child) {
+        if (!personality_noexec(MINIOS_LAB_FS_MOUNT_NOEXEC)) {
+            _exit(1);
+        }
         char* const argv[] = {const_cast<char*>(MINIOS_LAB_FS_MOUNT_NOEXEC), nullptr};
         char* const envp[] = {const_cast<char*>("PATH=/"), nullptr};
         execve(MINIOS_LAB_FS_MOUNT_NOEXEC, argv, envp);

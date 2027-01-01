@@ -405,6 +405,14 @@ bool apply_exec_capabilities(sched::Task& task, const ExecFileIdentity& identity
     const bool credentials_changed =
         cred.euid != old_euid || cred.egid != old_egid || cred.fsuid != old_fsuid || cred.fsgid != old_fsgid;
     const bool caps_gained = (cred.cap_permitted & ~old_permitted) != 0;
+    // A native RV64 exec selects PER_LINUX. Privileged transitions also
+    // discard layout and implicit execution flags before entering user mode.
+    auto clear = sched::MINIOS_SCHED_PERSONALITY_DOMAIN_MASK;
+    const auto set_id = setuid || setgid;
+    if (set_id || caps_gained) {
+        clear |= sched::MINIOS_SCHED_PERSONALITY_CLEAR_ON_SETID_MASK;
+    }
+    task.personality.fetch_and(~clear);
     const bool real_ids_match = cred.euid == cred.uid && cred.egid == cred.gid;
     cred.suid = cred.euid;
     cred.sgid = cred.egid;

@@ -48,6 +48,15 @@ constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
 constexpr u32 MINIOS_SCHED_PID_NUMBER_LIMIT = 4'194'304;
 constexpr usize MINIOS_SCHED_TASK_NAME_BYTES = 32;
 constexpr usize MINIOS_SCHED_TASK_COMM_BYTES = 16;
+constexpr u32 MINIOS_SCHED_PERSONALITY_DOMAIN_MASK = 0xff;
+constexpr u32 MINIOS_SCHED_PERSONALITY_UNAME26_FLAG = 0x00020000;
+constexpr u32 MINIOS_SCHED_PERSONALITY_NO_RANDOMIZE_FLAG = 0x00040000;
+constexpr u32 MINIOS_SCHED_PERSONALITY_PAGE_ZERO_FLAG = 0x00100000;
+constexpr u32 MINIOS_SCHED_PERSONALITY_COMPAT_LAYOUT_FLAG = 0x00200000;
+constexpr u32 MINIOS_SCHED_PERSONALITY_READ_EXEC_FLAG = 0x00400000;
+constexpr u32 MINIOS_SCHED_PERSONALITY_CLEAR_ON_SETID_MASK =
+    MINIOS_SCHED_PERSONALITY_NO_RANDOMIZE_FLAG | MINIOS_SCHED_PERSONALITY_PAGE_ZERO_FLAG |
+    MINIOS_SCHED_PERSONALITY_COMPAT_LAYOUT_FLAG | MINIOS_SCHED_PERSONALITY_READ_EXEC_FLAG;
 constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_BYTES = 128;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS = 14;
@@ -341,6 +350,7 @@ struct Task {
     // tasks outside a process have the neutral adjustment.
     [[nodiscard]] i32 oom_adjustment() const;
     lib::Atomic<u32> pdeath_signal{0};     // Cleared on credential changes; sampled on parent-thread exit.
+    lib::Atomic<u32> personality{0};       // Only the owning thread writes; procfs may read remotely.
     bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
     proc::seccomp::ThreadState seccomp{};  // 每线程独立的 seccomp 模式与过滤链头引用
 

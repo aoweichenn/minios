@@ -299,7 +299,9 @@ struct HugeMapRequest {
 // automatic VMA splitting, HugePage splitting, and mm_cpumask TLB shootdown
 // If supplied, policy_denied distinguishes MDWE or access ceilings from invalid
 // input. The whole interval is checked before changing any VMA or leaf.
-bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied = nullptr);
+// READ_IMPLIES_EXEC is evaluated per VMA, respecting noexec and W^X.
+bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied = nullptr,
+                 bool read_implies_exec = false);
 
 // Linux-style brk() heap grow/shrink (returns current/new brk address)
 vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk);

@@ -212,6 +212,10 @@ MiniFS 在页面第一次从干净变脏时固定写入者所在组。页回收�
 
 内核自检构造同组的脏页和干净页，检查跳过脏页、显式同步及重新回收。`test-reclaim` 在最低水位比较普通单页、写回线程多页、写回线程单页以及余量耗尽时的分配结果。`procinfo` 增加 MiniOS 的 fork 和线程继承与独立清除用例。ABI 保持 43 项，尚未运行。
 
+### 线程执行域与兼容标志
+
+`personality(92)` 和进程、线程目录中的 `personality` 已接入。`procinfo` 检查旧值返回、查询、fork 和工作线程继承、线程独立更新、跨进程读取权限、exec 的执行域重置、`UNAME26` 和 `READ_IMPLIES_EXEC`。`userns` 在 `noexec` 挂载上检查只读映射和显式执行权限拒绝。MiniOS 分支另测 W^X 和 MDWE。沿用 43 项，待统一验证。
+
 ### 辅助向量读写与转储
 
 `PR_SET_MM_AUXV`、`PR_GET_AUXV`、`/proc/<pid>/auxv` 和 ELF `NT_AUXV` 使用同一份地址空间数据。`procinfo` 覆盖前缀替换、单字节写、完整写入的终止项、权限和失败不改值、分段读取、fork 隔离、exec 后旧描述符与新向量的区分及转储内容。`userns` 的 legacy clone 和 clone3 用例检查非线程 `CLONE_VM` 共享修改。沿用 43 项，待统一验证。

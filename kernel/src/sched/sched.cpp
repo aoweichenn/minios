@@ -1451,6 +1451,7 @@ Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread, pr
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
     child->no_new_privs = parent->no_new_privs;
+    child->personality.store(parent->personality.load());
     child->io_flusher = parent->io_flusher;
     child->timer_slack_ns.store(parent->timer_slack_ns.load());
 

@@ -3422,7 +3422,7 @@ bool ptrace_may_access(const sched::Task& caller, const sched::Task& target, boo
         if (!accessible && !capable) {
             return false;
         }
-        if (!attach && !capable) {
+        if (!capable && (!attach || fs_creds)) {
             const auto& source = caller.credentials;
             const auto capabilities = fs_creds ? source.cap_effective : source.cap_permitted;
             if (source.user_ns != cred.user_ns || (cred.cap_permitted & ~capabilities)) {

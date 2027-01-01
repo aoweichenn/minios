@@ -162,6 +162,7 @@ constexpr u64 MINIOS_PROC_LINUX_STATX_NUMBER = 291;
 constexpr u64 MINIOS_PROC_LINUX_UTIMENSAT_NUMBER = 88;
 constexpr u64 MINIOS_PROC_LINUX_CAPGET_NUMBER = 90;
 constexpr u64 MINIOS_PROC_LINUX_CAPSET_NUMBER = 91;
+constexpr u64 MINIOS_PROC_LINUX_PERSONALITY_NUMBER = 92;
 constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_1 = 0x19980330U;
 constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_2 = 0x20071026U;
 constexpr u32 MINIOS_PROC_LINUX_CAP_VERSION_3 = 0x20080522U;
@@ -479,6 +480,7 @@ static_assert(sizeof(LinuxUtsName) == 6 * MINIOS_PROC_CONTAINER_UTS_NAME_BYTES,
               "Linux utsname layout must have six 65-byte fields");
 constexpr char MINIOS_PROC_LINUX_UTS_SYSNAME[] = "Linux";
 constexpr char MINIOS_PROC_LINUX_UTS_RELEASE[] = "6.12.0-minios";
+constexpr char MINIOS_PROC_LINUX_UTS_LEGACY_RELEASE[] = "2.6.72-minios";
 constexpr char MINIOS_PROC_LINUX_UTS_VERSION[] = "minios-riscv64";
 constexpr char MINIOS_PROC_LINUX_UTS_MACHINE[] = "riscv64";
 
@@ -2926,7 +2928,8 @@ i64 umount2_call(sched::Task& task, vaddr_t target, u32 flags) {
 i64 uname_call(sched::Task& task, vaddr_t destination) {
     LinuxUtsName name{};
     copy_uts_field(name.sysname, MINIOS_PROC_LINUX_UTS_SYSNAME);
-    copy_uts_field(name.release, MINIOS_PROC_LINUX_UTS_RELEASE);
+    const auto legacy = task.personality.load() & sched::MINIOS_SCHED_PERSONALITY_UNAME26_FLAG;
+    copy_uts_field(name.release, legacy ? MINIOS_PROC_LINUX_UTS_LEGACY_RELEASE : MINIOS_PROC_LINUX_UTS_RELEASE);
     copy_uts_field(name.version, MINIOS_PROC_LINUX_UTS_VERSION);
     copy_uts_field(name.machine, MINIOS_PROC_LINUX_UTS_MACHINE);
     auto* const ns = task.uts_ns ? task.uts_ns : proc::container::root_uts_namespace();
@@ -3689,6 +3692,12 @@ i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags
     return mm::mm_mmap_hugetlb(*task.mm, request);
 }
 
+bool implicit_exec(const sched::Task& task, u64 prot) {
+    constexpr u64 MINIOS_PROC_LINUX_IMPLICIT_EXEC_MASK = mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_EXEC_MASK;
+    return (prot & MINIOS_PROC_LINUX_IMPLICIT_EXEC_MASK) == mm::MINIOS_MM_VMA_READ_MASK &&
+           (task.personality.load() & sched::MINIOS_SCHED_PERSONALITY_READ_EXEC_FLAG);
+}
+
 i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i64 fd, u64 offset) {
     if (!length) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -3709,6 +3718,13 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     }
     const auto explicit_huge = (flags & MINIOS_PROC_LINUX_MAP_HUGETLB_FLAG) != 0;
     const auto anonymous = (flags & MINIOS_PROC_LINUX_MAP_ANONYMOUS_FLAG) != 0;
+    const auto imply_exec = implicit_exec(task, prot);
+    if (anonymous && imply_exec) {
+        if (prot & mm::MINIOS_MM_VMA_WRITE_MASK) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        prot |= mm::MINIOS_MM_VMA_EXEC_MASK;
+    }
     if (explicit_huge && anonymous) {
         return mmap_hugetlb(task, address, length, prot, flags, offset);
     }
@@ -3733,10 +3749,9 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     if (length > static_cast<u64>(INTPTR_MAX)) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto prot_flags = static_cast<u32>(prot);
     const auto hint = static_cast<vaddr_t>(address);
     if (anonymous) {
-        const auto vm_flags = prot_flags | (shared ? mm::MINIOS_MM_VMA_SHARED_MASK : 0U);
+        const auto vm_flags = static_cast<u32>(prot) | (shared ? mm::MINIOS_MM_VMA_SHARED_MASK : 0U);
         auto mapped =
             mm::mm_mmap_anon(task.mm, hint, static_cast<usize>(length), vm_flags, fixed, no_replace, growsdown);
         bool retry_hint = false;
@@ -3767,6 +3782,17 @@ i64 mmap_call(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags, i
     if (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
+    if (fs::mount_noexec(*file->inode)) {
+        if (prot & mm::MINIOS_MM_VMA_EXEC_MASK) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+    } else if (imply_exec) {
+        if (prot & mm::MINIOS_MM_VMA_WRITE_MASK) {
+            return MINIOS_PROC_LINUX_EACCES_CODE;
+        }
+        prot |= mm::MINIOS_MM_VMA_EXEC_MASK;
+    }
+    const auto prot_flags = static_cast<u32>(prot);
     if (shared) {
         if ((prot_flags & mm::MINIOS_MM_VMA_WRITE_MASK) != 0) {
             if ((file->flags & fs::MINIOS_FS_OPEN_RDWR_MODE) == 0) {
@@ -3856,7 +3882,7 @@ i64 mprotect_call(sched::Task& task, u64 address, u64 length, u64 prot) {
     }
     bool denied = false;
     const auto changed = mm::mm_mprotect(task.mm, static_cast<vaddr_t>(address), static_cast<usize>(length),
-                                         static_cast<u32>(prot), &denied);
+                                         static_cast<u32>(prot), &denied, implicit_exec(task, prot));
     if (denied) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
@@ -5672,6 +5698,10 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_CAPSET_NUMBER: {
             return task->process ? capset_call(*task, a, b) : MINIOS_PROC_LINUX_ESRCH_CODE;
+        }
+        case MINIOS_PROC_LINUX_PERSONALITY_NUMBER: {
+            const auto value = static_cast<u32>(a);
+            return value == UINT32_MAX ? task->personality.load() : task->personality.exchange(value);
         }
         case MINIOS_PROC_LINUX_UTIMENSAT_NUMBER: {
             return utimensat_call(*task, static_cast<i32>(a), b, c, d);

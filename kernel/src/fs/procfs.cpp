@@ -110,8 +110,11 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND = 87,
     MINIOS_FS_PROCFS_CHILDREN_KIND = 88,
     MINIOS_FS_PROCFS_OOM_ADJ_KIND = 89,
+    MINIOS_FS_PROCFS_PERSONALITY_KIND = 90,
 };
 
+constexpr char MINIOS_FS_PROCFS_PERSONALITY_NAME[] = "personality";
+constexpr u32 MINIOS_FS_PROCFS_OWNER_READ_MODE = 0400;
 constexpr char MINIOS_FS_PROCFS_OOM_LEGACY_NAME[] = "oom_adj";
 constexpr i32 MINIOS_FS_PROCFS_OOM_LEGACY_MAX = 15;
 constexpr i32 MINIOS_FS_PROCFS_OOM_LEGACY_DISABLE = -17;
@@ -400,6 +403,7 @@ struct ProcTarget {
     u32 number;
     const sched::PidIdentity* identity = nullptr;
     bool found = false;
+    i64 error = 0;
 
     template<typename Action>
     bool visit(Action action) {
@@ -426,6 +430,24 @@ struct ProcTarget {
             }
         });
         return present;
+    }
+
+    // Authorization and the snapshot use the same live identity. Refuse
+    // transiently while exec is installing credentials and the new image.
+    template<typename Action>
+    void visit_trace(Action action) {
+        const auto* const caller = sched::current();
+        this->visit_process([&](const sched::Task& task) {
+            if (task.process->executing) {
+                this->error = static_cast<i64>(FileError::MINIOS_FS_ERROR_AGAIN_CODE);
+                return;
+            }
+            if (!caller || !proc::ptrace::ptrace_may_access(*caller, task, true, true)) {
+                this->error = static_cast<i64>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+                return;
+            }
+            action(task);
+        });
     }
 };
 
@@ -1058,6 +1080,15 @@ usize render_locks(char* tmp, usize capacity) {
 }
 
 usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND) {
+        constexpr char MINIOS_FS_PROCFS_PERSONALITY_FORMAT[] = "%08x\n";
+        usize length = 0;
+        query.visit_trace([&](const sched::Task& task) {
+            length = lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, MINIOS_FS_PROCFS_PERSONALITY_FORMAT,
+                                    task.personality.load());
+        });
+        return length;
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
         return net::ipsec_format_status(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     }
@@ -1355,6 +1386,10 @@ isize proc_read(File* file, void* buf, usize len) {
     if (!file->offset || !snapshot.size) {
         ProcTarget query{0, view.target.get()};
         snapshot.size = render_snapshot(proc_key_kind(file->inode), snapshot.bytes, query, proc_key_aux(file->inode));
+        if (query.error) {
+            snapshot.size = 0;
+            return query.error;
+        }
         if (query.identity && !query.found) {
             snapshot.size = 0;
             return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
@@ -2083,17 +2118,19 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->fops = writable_proc_kind(kind) ? &MINIOS_FS_PROCFS_WRITABLE_FILE_OPS : &MINIOS_FS_PROCFS_FILE_OPS;
     const auto comm = kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
     const auto auxv = kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
+    const auto restricted = auxv || kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND;
     if (comm) {
         ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
         ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;
     } else if (oom_setting(kind)) {
         ino->fops = &MINIOS_FS_PROCFS_OOM_FILE_OPS;
     } else if (auxv) {
-        constexpr u32 MINIOS_FS_PROCFS_AUXV_OWNER_MODE = 0400;
-        ino->mode = MINIOS_FS_PROCFS_AUXV_OWNER_MODE;
         ino->fops = &MINIOS_FS_PROCFS_AUXV_FILE_OPS;
     }
-    const auto owned = comm || auxv;
+    if (restricted) {
+        ino->mode = MINIOS_FS_PROCFS_OWNER_READ_MODE;
+    }
+    const auto owned = comm || restricted;
     if (owned || writable_proc_kind(kind)) {
         visit_visible_process(pid, [&](const sched::Task& task) {
             sync::IrqLockGuard guard(task.credential_lock);
@@ -2989,6 +3026,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_WCHAN_KIND;
     } else if (strcmp(name, "auxv") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
+    } else if (strcmp(name, MINIOS_FS_PROCFS_PERSONALITY_NAME) == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND;
     } else if (strcmp(name, "timens_offsets") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
     } else if (strcmp(name, "cgroup") == 0) {
@@ -3088,6 +3127,7 @@ isize proc_pid_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize s
                                  "coredump_filter",
                                  "wchan",
                                  "auxv",
+                                 MINIOS_FS_PROCFS_PERSONALITY_NAME,
                                  "cwd",
                                  "root",
                                  "exe",

@@ -94,7 +94,8 @@ constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY = 2;
 constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH = 3;
 constexpr u64 MINIOS_PROC_PTRACE_YAMA_ANY_TRACER = ~0ULL;
 
-// Yama ptrace 权限规则与 PR_SET_PTRACER 例外。fs_creds 对应 PTRACE_MODE_READ_FSCREDS。
+// fs_creds uses filesystem IDs and effective capabilities. With attach it
+// implements PTRACE_MODE_ATTACH_FSCREDS, including Yama restrictions.
 [[nodiscard]] i32 yama_scope();
 [[nodiscard]] bool yama_set_scope(i32 scope);
 [[nodiscard]] i64 yama_set_ptracer(sched::Task& task, u64 argument);

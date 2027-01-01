@@ -1425,7 +1425,8 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     if (readonly_shared) {
         area.flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
     }
-    if (ino->shm_segment && !(prot_flags & MINIOS_MM_VMA_EXEC_MASK)) {
+    const auto restricted_shm = ino->shm_segment && !(prot_flags & MINIOS_MM_VMA_EXEC_MASK);
+    if (restricted_shm || fs::mount_noexec(*ino)) {
         area.flags |= MINIOS_MM_VMA_NOEXEC_MASK;
     }
     area.vm_inode = MappedInode(file->inode);
@@ -1545,7 +1546,28 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     return static_cast<i64>(link_area_locked(&space, pos, area.release(), start, bytes));
 }
 
-bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied) {
+namespace {
+void change_leaf_permissions(MmStruct& space, const VmArea& area, u32 prot) {
+    for (auto va = area.start; (va = sv39::next_populated(space.page_table, va, area.end)) < area.end;) {
+        i32 level = 0;
+        auto* const pte = sv39::lookup_pte_raw(space.page_table, va, &level);
+        if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
+            auto flags = detail::vma_to_pte_flags(prot);
+            // Keep the first write fault for shared files and COW pages.
+            const auto file_trap = level == 0 && (*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK);
+            if (file_trap || (*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
+                flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
+            }
+            *pte = (*pte &
+                    ~(sv39::MINIOS_MM_PTE_READ_MASK | sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_EXEC_MASK)) |
+                   flags;
+        }
+        va += level == 1 ? sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES : MINIOS_MM_PAGE_SIZE_BYTES;
+    }
+}
+}  // namespace
+
+bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* policy_denied, bool read_implies_exec) {
     if (policy_denied) {
         *policy_denied = false;
     }
@@ -1556,11 +1578,16 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
         return false;
     }
     const auto end = align_up_page(start + length);
-    const auto prot = new_prot & MINIOS_MM_VMA_PERMISSION_MASK;
+    const auto requested = new_prot & MINIOS_MM_VMA_PERMISSION_MASK;
+    const auto imply_exec = read_implies_exec && (requested & MINIOS_MM_VMA_READ_MASK);
+    const auto effective = [&](const VmArea& area) {
+        return imply_exec && !(area.flags & MINIOS_MM_VMA_NOEXEC_MASK) ? requested | MINIOS_MM_VMA_EXEC_MASK
+                                                                       : requested;
+    };
     sync::IrqLockGuard guard(mm->lock);
-    const auto check_exec = (mm->mdwe_flags & MINIOS_MM_MDWE_REFUSE_EXEC_GAIN) && (prot & MINIOS_MM_VMA_EXEC_MASK);
+    const auto mdwe = (mm->mdwe_flags & MINIOS_MM_MDWE_REFUSE_EXEC_GAIN) != 0;
     if (!valid_permissions(new_prot)) {
-        if (check_exec && policy_denied) {
+        if (policy_denied && (mdwe && (requested & MINIOS_MM_VMA_EXEC_MASK))) {
             *policy_denied = true;
         }
         return false;
@@ -1573,7 +1600,9 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
             return false;
         }
         if (area->end > covered) {
-            if (check_exec && !(area->flags & MINIOS_MM_VMA_EXEC_MASK)) {
+            const auto prot = effective(*area);
+            const auto gains_exec = (prot & MINIOS_MM_VMA_EXEC_MASK) && !(area->flags & MINIOS_MM_VMA_EXEC_MASK);
+            if (!valid_permissions(prot) || (mdwe && gains_exec)) {
                 if (policy_denied) {
                     *policy_denied = true;
                 }
@@ -1600,28 +1629,14 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
     for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {
         auto* const area = area_of(cur);
         if (area->start >= start && area->end <= end) {
+            const auto prot = effective(*area);
             mm->mappings.change_range(area->flags, area->end - area->start, false);
             area->flags = (area->flags & ~MINIOS_MM_VMA_PERMISSION_MASK) | prot;
             mm->mappings.change_range(area->flags, area->end - area->start, true);
+            change_leaf_permissions(*mm, *area, prot);
         }
     }
     merge_neighbors(mm);
-    for (auto va = start; (va = sv39::next_populated(mm->page_table, va, end)) < end;) {
-        i32 level = 0;
-        auto* const pte = sv39::lookup_pte_raw(mm->page_table, va, &level);
-        if (pte && (*pte & sv39::MINIOS_MM_PTE_VALID_MASK)) {
-            auto flags = detail::vma_to_pte_flags(prot);
-            // 共享缓存页首次写入须经缺页处理，私有页则由 COW 处理。
-            const auto file_trap = level == 0 && (*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK);
-            if (file_trap || (*pte & sv39::MINIOS_MM_PTE_COW_MASK)) {
-                flags &= ~sv39::MINIOS_MM_PTE_WRITE_MASK;
-            }
-            *pte = (*pte &
-                    ~(sv39::MINIOS_MM_PTE_READ_MASK | sv39::MINIOS_MM_PTE_WRITE_MASK | sv39::MINIOS_MM_PTE_EXEC_MASK)) |
-                   flags;
-        }
-        va += level == 1 ? sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES : MINIOS_MM_PAGE_SIZE_BYTES;
-    }
     ++mm->mprotect_calls;
     vmscan::note_mprotect();
     arch::smp::tlb_shootdown_mask(mm->cpu_mask, start, end - start);

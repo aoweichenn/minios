@@ -227,6 +227,8 @@ MiniFS 缓存页在每轮首次写脏时记录所属组。即使写入者已经�
 
 ### 进程与线程目录（待验证）
 
+`personality(92)` 取参数低 32 位，`0xffffffff` 只查询，其他值写入调用线程，返回原值。`/proc/<pid>/personality` 和 `/proc/<pid>/task/<tid>/personality` 输出八位小写十六进制数和换行。文件模式为 `0400`，生成快照时按 `PTRACE_MODE_ATTACH_FSCREDS` 检查，拒绝返回 `EPERM`；exec 提交期间返回 `EAGAIN`。`UNAME26` 使 `uname.release` 返回 `2.6.72-minios`。
+
 `prctl(PR_SET_MM, PR_SET_MM_AUXV, addr, len, 0)` 需要初始用户命名空间的 `CAP_SYS_RESOURCE`，权限不足返回 `EPERM`。长度为 0 时不访问地址，超过 528 字节或第五参数非零返回 `EINVAL`，复制失败返回 `EFAULT`。按字节覆盖前缀，保留其余内容，最后一对字固定为零。`PR_GET_AUXV` 仍返回 528，按缓冲区容量截断复制；`/proc/<pid>/auxv` 和 ELF `NT_AUXV` 只输出到首个 `AT_NULL`（含该项）。
 
 `oom_score_adj` 接受 -1000～1000。兼容入口 `oom_adj` 接受 -17～15，写入 15 映射到 1000，其余乘 1000 后除以 17；读回时乘 17 后除以 1000，上限 15，除法向零截断。每次最多复制并返回 12 字节，支持符号和自动进制识别。超出 32 位有符号整数范围返回 `ERANGE`，格式或策略范围错误返回 `EINVAL`。两种入口均支持在同一描述符上反复写入。

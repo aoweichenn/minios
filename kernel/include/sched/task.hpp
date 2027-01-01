@@ -173,6 +173,15 @@ struct Task {
     // User-space resources (Phase 5 & Phase 6) & Container isolation (Topic C3)
     mm::MmStruct* mm = nullptr;
     fs::FdTable* fd_table = nullptr;
+    // Publish an owned table on the group leader or detach it at final
+    // exit. Procfs pins it under state_lock. Release the returned owner
+    // outside the lock since closing files may block.
+    [[nodiscard]] fs::FdTable* exchange_fd_table(fs::FdTable* replacement) {
+        sync::IrqLockGuard guard(this->state_lock);
+        auto* const previous = this->fd_table;
+        this->fd_table = replacement;
+        return previous;
+    }
     fs::File* command_output = nullptr;  // 跨 fork 和 exec 共享，最后一个持有者释放。
     bool inherited_output = false;
     proc::PidNamespace* pid_ns = nullptr;

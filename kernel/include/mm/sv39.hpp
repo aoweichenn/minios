@@ -91,6 +91,11 @@ PageTable* create_page_table();
 // seamlessly)
 PageTable* create_user_page_table();
 
+// Count private lower-level tables in the user half, excluding the root
+// and all leaves. Caller holds the address space lock. No allocation;
+// visits the user root slots and one level of allocated directories.
+[[nodiscard]] usize user_table_pages(const PageTable& root);
+
 // 在已锁定的用户地址空间 [va,end) 查找下一个非空页表项，含交换项，无结果返回 end。
 // 仅访问现有页表，不分配，输入需页对齐。
 vaddr_t next_populated(PageTable* root, vaddr_t va, vaddr_t end);

@@ -592,8 +592,7 @@ public:
         if (this->unshared_files_) {
             auto* const replacement = this->unshared_files_;
             this->unshared_files_ = nullptr;
-            fs::fd_table_put(task.fd_table);
-            task.fd_table = replacement;
+            fs::fd_table_put(task.exchange_fd_table(replacement));
         }
         if (this->unshared_handlers_) {
             auto* const replacement = this->unshared_handlers_;

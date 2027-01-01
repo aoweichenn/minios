@@ -109,6 +109,24 @@ PageTable* create_user_page_table() {
     return pt;
 }
 
+usize user_table_pages(const PageTable& root) {
+    usize pages = 0;
+    for (usize index = 0; index < MINIOS_MM_SV39_USER_ENTRIES; ++index) {
+        const auto entry = root.entries[index];
+        if (!(entry & MINIOS_MM_PTE_VALID_MASK) || pte_is_leaf(entry)) {
+            continue;
+        }
+        ++pages;
+        const auto* const directory = arch::direct_ptr<const PageTable>(pte_to_pa(entry));
+        for (const auto child : directory->entries) {
+            if ((child & MINIOS_MM_PTE_VALID_MASK) && !pte_is_leaf(child)) {
+                ++pages;
+            }
+        }
+    }
+    return pages;
+}
+
 void destroy_user_page_table(PageTable* root) {
     if (!root) {
         return;

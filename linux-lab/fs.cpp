@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -8008,7 +8009,7 @@ int32_t procinfo_child() {
     return 0;
 }
 
-bool directory_has_entry(const char* path, const char* wanted) {
+bool directory_has_entry(const char* path, const char* wanted, decltype(dirent::d_type) expected_type = DT_UNKNOWN) {
     const auto fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         return false;
@@ -8038,8 +8039,10 @@ bool directory_has_entry(const char* path, const char* wanted) {
                 ++name_len;
             }
             if (name_len == strlen(wanted) && memcmp(name, wanted, name_len) == 0) {
+                constexpr auto MINIOS_LAB_FS_DIRENT_TYPE_OFFSET = 18;
+                const auto type = entry[MINIOS_LAB_FS_DIRENT_TYPE_OFFSET];
                 close(fd);
-                return true;
+                return expected_type == DT_UNKNOWN || expected_type == type;
             }
             offset += records;
         }
@@ -9610,6 +9613,25 @@ int32_t receive_core_stream(int conn, const char* core_path) {
     return result;
 }
 
+bool proc_core_dumping(pid_t pid) {
+    constexpr auto MINIOS_LAB_FS_CORE_STATUS_BYTES = 4096;
+    constexpr auto MINIOS_LAB_FS_CORE_STATUS_PATH_BYTES = 64;
+    constexpr char MINIOS_LAB_FS_CORE_STATUS_FIELD[] = "CoreDumping:";
+    char path[MINIOS_LAB_FS_CORE_STATUS_PATH_BYTES]{};
+    if (pid <= 0) {
+        return false;
+    }
+    if (!format_pid_status_path(path, sizeof(path), pid)) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_CORE_STATUS_BYTES]{};
+    auto length = sizeof(text);
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    return status_number_equals(text, MINIOS_LAB_FS_CORE_STATUS_FIELD, 1);
+}
+
 int32_t run_core_socket_scenario(const char* socket_path, const char* pattern, const char* core_path, bool request,
                                  bool invalid_ack) {
     unlink(socket_path);
@@ -9671,6 +9693,10 @@ int32_t run_core_socket_scenario(const char* socket_path, const char* pattern, c
             request_error = 19;
         } else if ((req.mask & MINIOS_LAB_FS_CORE_SOCKET_MASK_REQUIRED) != MINIOS_LAB_FS_CORE_SOCKET_MASK_REQUIRED) {
             request_error = 20;
+        } else if (!proc_core_dumping(child)) {
+            // The child is blocked waiting for our acknowledgement.
+            constexpr auto MINIOS_LAB_FS_CORE_STATUS_ERROR = 21;
+            request_error = MINIOS_LAB_FS_CORE_STATUS_ERROR;
         }
         if (request_error) {
             close(conn);
@@ -10515,6 +10541,7 @@ struct ProcMemory {
     uint64_t data = 0;
     uint64_t stack = 0;
     uint64_t executable = 0;
+    uint64_t table_kib = 0;
     uint64_t swap = 0;
 };
 
@@ -10532,10 +10559,12 @@ bool proc_memory_snapshot(ProcMemory& memory) {
         const char* key;
         uint64_t* value;
     };
-    const Field fields[] = {{"VmSize:", &memory.size},      {"VmPeak:", &memory.peak},       {"VmRSS:", &memory.rss},
-                            {"VmHWM:", &memory.high_water}, {"RssAnon:", &memory.anonymous}, {"RssFile:", &memory.file},
-                            {"RssShmem:", &memory.shmem},   {"VmData:", &memory.data},       {"VmStk:", &memory.stack},
-                            {"VmExe:", &memory.executable}, {"VmSwap:", &memory.swap}};
+    const Field fields[] = {{"VmSize:", &memory.size},       {"VmPeak:", &memory.peak},
+                            {"VmRSS:", &memory.rss},         {"VmHWM:", &memory.high_water},
+                            {"RssAnon:", &memory.anonymous}, {"RssFile:", &memory.file},
+                            {"RssShmem:", &memory.shmem},    {"VmData:", &memory.data},
+                            {"VmStk:", &memory.stack},       {"VmExe:", &memory.executable},
+                            {"VmSwap:", &memory.swap},       {"VmPTE:", &memory.table_kib}};
     for (const auto& field : fields) {
         char value[MINIOS_LAB_FS_MEMORY_FIELD_BYTES]{};
         if (!status_line(text, field.key, value, sizeof(value))) {
@@ -10551,6 +10580,10 @@ bool proc_memory_snapshot(ProcMemory& memory) {
         }
     }
     if (memory.peak < memory.size || memory.high_water < memory.rss) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_FS_MEMORY_TABLE_PAGE_KIB = 4;
+    if (!memory.table_kib || memory.table_kib % MINIOS_LAB_FS_MEMORY_TABLE_PAGE_KIB) {
         return false;
     }
     return memory.rss == memory.anonymous + memory.file + memory.shmem;
@@ -10574,10 +10607,95 @@ bool proc_memory_matches(const ProcMemory& memory, const uint64_t* fields) {
     return fields[MINIOS_LAB_FS_MEMORY_DATA_INDEX] * MINIOS_LAB_FS_MEMORY_PAGE_KIB == memory.data + memory.stack;
 }
 
+bool descriptor_table_views() {
+    constexpr char MINIOS_LAB_FS_FDTABLE_SOURCE_PATH[] = "/dev/null";
+    constexpr char MINIOS_LAB_FS_FDTABLE_DIR_PATH[] = "/proc/self/fd";
+    constexpr char MINIOS_LAB_FS_FDTABLE_INFO_PATH[] = "/proc/self/fdinfo";
+    constexpr char MINIOS_LAB_FS_FDTABLE_HIGH_INFO[] = "/proc/self/fdinfo/512";
+    constexpr char MINIOS_LAB_FS_FDTABLE_HIGH_NAME[] = "512";
+    constexpr auto MINIOS_LAB_FS_FDTABLE_HIGH_FD = 512;
+    constexpr auto MINIOS_LAB_FS_FDTABLE_BATCH_COUNT = 132;
+    constexpr auto MINIOS_LAB_FS_FDTABLE_STATUS_BYTES = 4096;
+    constexpr auto MINIOS_LAB_FS_FDTABLE_FIELD_BYTES = 48;
+    constexpr char MINIOS_LAB_FS_FDTABLE_STATUS_PATH[] = "/proc/self/status";
+    constexpr char MINIOS_LAB_FS_FDTABLE_SIZE_KEY[] = "FDSize:";
+    constexpr char MINIOS_LAB_FS_FDTABLE_CORE_KEY[] = "CoreDumping:";
+    constexpr char MINIOS_LAB_FS_FDTABLE_THREAD_KEY[] = "Kthread:";
+    constexpr char MINIOS_LAB_FS_FDTABLE_FLAGS_KEY[] = "flags:";
+    // The caller exits this child immediately; no descriptors escape.
+    const auto source = open(MINIOS_LAB_FS_FDTABLE_SOURCE_PATH, O_RDONLY);
+    if (source < 0) {
+        return false;
+    }
+    for (auto index = 0; index < MINIOS_LAB_FS_FDTABLE_BATCH_COUNT; ++index) {
+        if (dup(source) < 0) {
+            return false;
+        }
+    }
+    const auto high = fcntl(source, F_DUPFD_CLOEXEC, MINIOS_LAB_FS_FDTABLE_HIGH_FD);
+    if (high != MINIOS_LAB_FS_FDTABLE_HIGH_FD) {
+        return false;
+    }
+    if (!directory_has_entry(MINIOS_LAB_FS_FDTABLE_DIR_PATH, MINIOS_LAB_FS_FDTABLE_HIGH_NAME, DT_LNK)) {
+        return false;
+    }
+    if (!directory_has_entry(MINIOS_LAB_FS_FDTABLE_INFO_PATH, MINIOS_LAB_FS_FDTABLE_HIGH_NAME, DT_REG)) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_FDTABLE_STATUS_BYTES]{};
+    char field[MINIOS_LAB_FS_FDTABLE_FIELD_BYTES]{};
+    auto length = sizeof(text);
+    const auto close_exec_matches = [&](bool expected) {
+        if (!read_status_text(MINIOS_LAB_FS_FDTABLE_HIGH_INFO, text, sizeof(text), length)) {
+            return false;
+        }
+        if (!status_line(text, MINIOS_LAB_FS_FDTABLE_FLAGS_KEY, field, sizeof(field))) {
+            return false;
+        }
+        auto flags = UINT64_C(0);
+        if (!parse_octal_number(field, flags)) {
+            return false;
+        }
+        return ((flags & O_CLOEXEC) != 0) == expected;
+    };
+    if (!close_exec_matches(true)) {
+        return false;
+    }
+    if (fcntl(high, F_SETFD, 0) != 0 || !close_exec_matches(false)) {
+        return false;
+    }
+    close(high);
+    if (!read_status_text(MINIOS_LAB_FS_FDTABLE_STATUS_PATH, text, sizeof(text), length)) {
+        return false;
+    }
+    if (!status_number_equals(text, MINIOS_LAB_FS_FDTABLE_CORE_KEY, 0)) {
+        return false;
+    }
+    if (!status_number_equals(text, MINIOS_LAB_FS_FDTABLE_THREAD_KEY, 0)) {
+        return false;
+    }
+    if (!status_line(text, MINIOS_LAB_FS_FDTABLE_SIZE_KEY, field, sizeof(field))) {
+        return false;
+    }
+    auto slots = UINT64_C(0);
+    return parse_status_numbers(field, &slots, 1) && slots > MINIOS_LAB_FS_FDTABLE_HIGH_FD;
+}
+
 int32_t procinfo_memory_views() {
     constexpr int32_t MINIOS_LAB_FS_MEMORY_STATUS_ERROR = 31;
     constexpr int32_t MINIOS_LAB_FS_MEMORY_PEAK_ERROR = 32;
     const auto minios = running_minios();
+    constexpr auto MINIOS_LAB_FS_FDTABLE_STATUS_ERROR = 33;
+    const auto observer = fork();
+    if (observer < 0) {
+        return MINIOS_LAB_FS_FDTABLE_STATUS_ERROR;
+    }
+    if (!observer) {
+        _exit(descriptor_table_views() ? 0 : 1);
+    }
+    if (!waited_child_ok(observer)) {
+        return MINIOS_LAB_FS_FDTABLE_STATUS_ERROR;
+    }
     ProcMemory initial{};
     if (!proc_memory_snapshot(initial)) {
         return MINIOS_LAB_FS_MEMORY_STATUS_ERROR;

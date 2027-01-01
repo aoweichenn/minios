@@ -2033,8 +2033,7 @@ namespace {
             proc::linux_abi::detail::release_process_locks(self->process);
             proc::linux_abi::detail::release_process_sysvipc(self->process);
             proc::linux_abi::detail::release_process_timers(self->process);
-            fs::fd_table_put(leader.fd_table);
-            leader.fd_table = nullptr;
+            fs::fd_table_put(leader.exchange_fd_table(nullptr));
         }
     }
     arch::disable_irq();

@@ -127,7 +127,7 @@ constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
 constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr u64 MINIOS_FS_PROCFS_PAGE_KIB = mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
-constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
+constexpr usize MINIOS_FS_PROCFS_TID_ENTRY_LIMIT = 128;
 constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
@@ -163,6 +163,10 @@ u32 proc_key_aux(const Inode* inode) {
 
 struct StatusInfo {
     bool present = false;
+    bool kernel_thread = false;
+    bool core_dumping = false;
+    usize fd_capacity = 0;
+    usize table_pages = 0;
     char name[32]{};
     sched::TaskState state = sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     u32 pid = 0;
@@ -277,6 +281,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         info.last_cpu = task->last_cpu;
         info.exit_code = task->exit_code;
         info.state = task->state;
+        info.kernel_thread = !task->is_user;
         info.schedule = task->schedule_stats;
         info.schedule.running_us = info.schedule.runtime_us(arch::timer::microseconds());
         info.schedule.running = false;
@@ -312,6 +317,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     info.sgid = process->sgid;
     info.fsgid = process->fsgid;
     info.umask = process->fs->umask;
+    info.core_dumping = process->active_core_dumps.load() != 0;
     info.group_count = process->group_count;
     memcpy(info.groups, process->groups, sizeof(info.groups));
     {
@@ -335,6 +341,7 @@ struct StatusSearch {
     sched::Task* task = nullptr;
     StatusInfo* info = nullptr;
     mm::MmStruct** space = nullptr;
+    FdTable** files = nullptr;
 };
 
 void find_status_task(sched::Task* task, void* raw) {
@@ -346,6 +353,14 @@ void find_status_task(sched::Task* task, void* raw) {
         return;
     }
     search.task = task;
+    if (search.files) {
+        // Threads borrow their leader's table. Pin the owning pointer
+        // before exit, unshare or exec can detach and drop its reference.
+        auto& leader = task->group_leader();
+        sync::IrqLockGuard guard(leader.state_lock);
+        *search.files = leader.fd_table;
+        fd_table_get(*search.files);
+    }
     if (search.info) {
         capture_status(task, *search.info, search.pid_ns, search.space);
     } else if (search.space) {
@@ -368,23 +383,44 @@ bool status_task_exists(u32 pid) {
 // Take the reference under the task registry and publication locks, but
 // acquire the address space lock only after both have been released.
 using AddressSpace = lib::ScopedOwner<mm::MmStruct, mm::mm_put>;
-AddressSpace pin_address_space(u32 pid, StatusInfo* info = nullptr) {
+using FileTable = lib::ScopedOwner<FdTable, fd_table_put>;
+
+FileTable pin_file_table(u32 pid) {
+    const auto* const viewer = sched::current();
+    if (!pid && viewer) {
+        pid = viewer->visible_pid();
+    }
+    FdTable* files = nullptr;
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, nullptr, nullptr, &files};
+    sched::for_each_task(find_status_task, &search);
+    return FileTable(files);
+}
+
+AddressSpace pin_address_space(u32 pid, StatusInfo* info = nullptr, FdTable** files = nullptr) {
     const auto* const viewer = sched::current();
     if (!pid && viewer) {
         pid = viewer->visible_pid();
     }
     mm::MmStruct* space = nullptr;
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, info, &space};
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, info, &space, files};
     sched::for_each_task(find_status_task, &search);
     return AddressSpace(space);
 }
 
-void read_task_status(u32 pid, StatusInfo& info) {
-    const auto space = pin_address_space(pid, &info);
+void read_task_status(u32 pid, StatusInfo& info, bool include_tables = false) {
+    FdTable* pinned = nullptr;
+    const auto space = pin_address_space(pid, &info, include_tables ? &pinned : nullptr);
+    const FileTable files(pinned);
+    if (files) {
+        info.fd_capacity = files->capacity();
+    }
     if (!space) {
         return;
     }
     sync::IrqLockGuard guard(space->lock);
+    if (include_tables && space->page_table) {
+        info.table_pages = mm::sv39::user_table_pages(*space->page_table);
+    }
     info.memory = space->mappings;
     info.rss_pages = space->rss_pages;
     info.swap_pages = space->swap_pages;
@@ -411,7 +447,7 @@ usize render_schedstat(char* tmp, usize capacity, u32 pid) {
 
 usize render_status(char* tmp, usize capacity, u32 pid) {
     StatusInfo info{};
-    read_task_status(pid, info);
+    read_task_status(pid, info, true);
     if (!info.present) {
         return lib::ksnprintf(tmp, capacity, "Name:\t-\n");
     }
@@ -470,6 +506,7 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("TracerPid:\t%u\n", info.tracer);
     append("Uid:\t%u\t%u\t%u\t%u\n", map_uid(info.uid), map_uid(info.euid), map_uid(info.suid), map_uid(info.fsuid));
     append("Gid:\t%u\t%u\t%u\t%u\n", map_gid(info.gid), map_gid(info.egid), map_gid(info.sgid), map_gid(info.fsgid));
+    append("FDSize:\t%lu\n", static_cast<u64>(info.fd_capacity));
     append("%s", "Groups:");
     for (u32 i = 0; i < info.group_count; ++i) {
         append("\t%u", map_gid(info.groups[i]));
@@ -511,9 +548,12 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("VmData:\t%lu kB\n", memory.data_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmStk:\t%lu kB\n", memory.stack_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmExe:\t%lu kB\n", memory.text_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmPTE:\t%lu kB\n", info.table_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("VmSwap:\t%lu kB\n", info.swap_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("HugetlbPages:\t%lu kB\n", info.hugetlb_kib);
+    append("CoreDumping:\t%u\n", info.core_dumping ? 1U : 0U);
     append("THP_enabled:\t%u\n", info.thp_enabled ? 1U : 0U);
+    append("Kthread:\t%u\n", info.kernel_thread ? 1U : 0U);
     constexpr usize MINIOS_FS_PROCFS_CPU_HEX_BITS = 4;
     constexpr usize MINIOS_FS_PROCFS_CPU_GROUP_BITS = 32;
     constexpr u64 MINIOS_FS_PROCFS_CPU_NIBBLE_MASK = 0xf;
@@ -607,9 +647,9 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
 usize render_limits(char* tmp, usize capacity, u32 pid) {
     u64 soft = 0;
     u64 hard = 0;
-    auto* const task = resolve_visible_task(pid);
-    if (task && task->fd_table) {
-        soft = task->fd_table->limit();
+    const auto files = pin_file_table(pid);
+    if (files) {
+        soft = files->limit();
         hard = FdTable::MINIOS_FS_FD_HARD_LIMIT;
     }
     return lib::ksnprintf(tmp, capacity,
@@ -780,11 +820,12 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
 }
 
 usize render_fdinfo(char* tmp, usize capacity, u32 pid, u32 fd) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->fd_table) {
+    const auto files = pin_file_table(pid);
+    if (!files) {
         return 0;
     }
-    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    bool close_exec = false;
+    auto* const file = files->acquire(static_cast<i32>(fd), &close_exec);
     if (!file) {
         return 0;
     }
@@ -794,7 +835,11 @@ usize render_fdinfo(char* tmp, usize capacity, u32 pid, u32 fd) {
     {
         sync::IrqLockGuard guard(file->position_lock);
         offset = file->offset;
-        flags = file->flags;
+        constexpr u32 MINIOS_FS_PROCFS_FDINFO_CLOEXEC_MASK = 02000000;
+        flags = file->flags & ~MINIOS_FS_PROCFS_FDINFO_CLOEXEC_MASK;
+        if (close_exec) {
+            flags |= MINIOS_FS_PROCFS_FDINFO_CLOEXEC_MASK;
+        }
         if (file->inode) {
             inode_number = file->inode->ino;
         }
@@ -2711,11 +2756,11 @@ isize proc_fd_readlink(Inode* inode, char* out, usize capacity) {
     }
     const auto pid = proc_key_pid(inode);
     const auto fd = proc_key_aux(inode);
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->fd_table) {
+    const auto files = pin_file_table(pid);
+    if (!files) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
     }
-    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    auto* const file = files->acquire(static_cast<i32>(fd));
     if (!file) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
     }
@@ -2803,11 +2848,11 @@ LookupResult proc_fd_lookup(Inode* dir, const char* name, Inode*) {
         return {};
     }
     const auto pid = proc_key_pid(dir);
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->fd_table) {
+    const auto files = pin_file_table(pid);
+    if (!files) {
         return {};
     }
-    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    auto* const file = files->acquire(static_cast<i32>(fd));
     if (!file) {
         return {};
     }
@@ -2819,24 +2864,28 @@ isize proc_fd_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize sk
     if (!max_entries) {
         return 0;
     }
-    auto* const task = resolve_visible_task(proc_key_pid(dir));
-    if (!task || !task->fd_table) {
+    const auto files = pin_file_table(proc_key_pid(dir));
+    if (!files) {
         return 0;
     }
-    i32 fds[MINIOS_FS_PROCFS_FD_ENTRY_LIMIT]{};
-    const auto total = task->fd_table->snapshot_fds(fds, MINIOS_FS_PROCFS_FD_ENTRY_LIMIT);
-    const auto visible = total < MINIOS_FS_PROCFS_FD_ENTRY_LIMIT ? total : MINIOS_FS_PROCFS_FD_ENTRY_LIMIT;
-    if (skip >= visible) {
+    // Keep only descriptor numbers under the table lock. Returning a
+    // short batch tells the VFS that the entire directory fits.
+    const auto total =
+        files->visit_fds(skip, max_entries, [out](usize index, i32 fd) { out[index].ino = static_cast<u32>(fd); });
+    if (skip >= total) {
         return 0;
     }
-    const auto available = visible - skip;
+    constexpr u64 MINIOS_FS_PROCFS_FD_INO_BASE = 4000;
+    constexpr u64 MINIOS_FS_PROCFS_FDINFO_INO_BASE = 6000;
+    const auto info = proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_FDINFO_DIR_KIND;
+    const auto available = total - skip;
     const auto n = max_entries < available ? max_entries : available;
     for (usize i = 0; i < n; ++i) {
+        const auto fd = static_cast<u32>(out[i].ino);
         memset(&out[i], 0, sizeof(out[i]));
-        const auto fd = static_cast<u32>(fds[skip + i]);
         (void)format_pid_name(out[i].name, fd);
-        out[i].ino = 4000 + fd;
-        out[i].type = InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+        out[i].ino = (info ? MINIOS_FS_PROCFS_FDINFO_INO_BASE : MINIOS_FS_PROCFS_FD_INO_BASE) + fd;
+        out[i].type = info ? InodeType::MINIOS_FS_INODE_REGULAR_TYPE : InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
         out[i].size = 0;
     }
     return static_cast<isize>(n);
@@ -2856,11 +2905,11 @@ LookupResult proc_fdinfo_lookup(Inode* dir, const char* name, Inode*) {
         return {};
     }
     const auto pid = proc_key_pid(dir);
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->fd_table) {
+    const auto files = pin_file_table(pid);
+    if (!files) {
         return {};
     }
-    auto* const file = task->fd_table->acquire(static_cast<i32>(fd));
+    auto* const file = files->acquire(static_cast<i32>(fd));
     if (!file) {
         return {};
     }
@@ -2869,36 +2918,9 @@ LookupResult proc_fdinfo_lookup(Inode* dir, const char* name, Inode*) {
                            fd)};
 }
 
-isize proc_fdinfo_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
-    if (!max_entries) {
-        return 0;
-    }
-    auto* const task = resolve_visible_task(proc_key_pid(dir));
-    if (!task || !task->fd_table) {
-        return 0;
-    }
-    i32 fds[MINIOS_FS_PROCFS_FD_ENTRY_LIMIT]{};
-    const auto total = task->fd_table->snapshot_fds(fds, MINIOS_FS_PROCFS_FD_ENTRY_LIMIT);
-    const auto visible = total < MINIOS_FS_PROCFS_FD_ENTRY_LIMIT ? total : MINIOS_FS_PROCFS_FD_ENTRY_LIMIT;
-    if (skip >= visible) {
-        return 0;
-    }
-    const auto available = visible - skip;
-    const auto n = max_entries < available ? max_entries : available;
-    for (usize i = 0; i < n; ++i) {
-        memset(&out[i], 0, sizeof(out[i]));
-        const auto fd = static_cast<u32>(fds[skip + i]);
-        (void)format_pid_name(out[i].name, fd);
-        out[i].ino = 6000 + fd;
-        out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
-        out[i].size = 0;
-    }
-    return static_cast<isize>(n);
-}
-
 const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS = {
     .lookup = proc_fdinfo_lookup,
-    .readdir = proc_fdinfo_readdir,
+    .readdir = proc_fd_readdir,
 };
 
 LookupResult proc_task_lookup(Inode* dir, const char* name, Inode*) {
@@ -2921,7 +2943,7 @@ LookupResult proc_task_lookup(Inode* dir, const char* name, Inode*) {
 }
 
 struct ProcTaskList {
-    u32 tids[MINIOS_FS_PROCFS_FD_ENTRY_LIMIT]{};
+    u32 tids[MINIOS_FS_PROCFS_TID_ENTRY_LIMIT]{};
     usize count = 0;
     const proc::PidNamespace* pid_ns = nullptr;
     const sched::Process* process = nullptr;
@@ -2942,7 +2964,7 @@ void collect_proc_task(sched::Task* task, void* raw) {
     if (!tid) {
         return;
     }
-    if (list.count >= MINIOS_FS_PROCFS_FD_ENTRY_LIMIT) {
+    if (list.count >= MINIOS_FS_PROCFS_TID_ENTRY_LIMIT) {
         return;
     }
     list.tids[list.count++] = tid;

@@ -3821,8 +3821,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     }
     if (unshared_files) {
         auto* const replacement = unshared_files.release();
-        fs::fd_table_put(task.fd_table);
-        task.fd_table = replacement;
+        fs::fd_table_put(task.exchange_fd_table(replacement));
     }
     if (unshared_handlers) {
         auto* const replacement = unshared_handlers.release();
@@ -4340,7 +4339,17 @@ i64 read_directory(fs::File* file, vaddr_t dst, usize capacity) {
         memcpy(record, &entry.ino, 8);
         memcpy(record + 8, &next, 8);
         memcpy(record + 16, &size, 2);
-        record[18] = entry.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE ? 4 : 8;
+        constexpr usize MINIOS_PROC_LINUX_DIRENT_TYPE_OFFSET = 18;
+        constexpr u8 MINIOS_PROC_LINUX_DIRENT_DIRECTORY_TYPE = 4;
+        constexpr u8 MINIOS_PROC_LINUX_DIRENT_FILE_TYPE = 8;
+        constexpr u8 MINIOS_PROC_LINUX_DIRENT_LINK_TYPE = 10;
+        auto type = MINIOS_PROC_LINUX_DIRENT_FILE_TYPE;
+        if (entry.type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+            type = MINIOS_PROC_LINUX_DIRENT_DIRECTORY_TYPE;
+        } else if (entry.type == fs::InodeType::MINIOS_FS_INODE_SYMLINK_TYPE) {
+            type = MINIOS_PROC_LINUX_DIRENT_LINK_TYPE;
+        }
+        record[MINIOS_PROC_LINUX_DIRENT_TYPE_OFFSET] = type;
         memcpy(record + 19, entry.name, name_bytes);
         const auto stored = copy_to_user(dst + used, record, size);
         if (!stored) {

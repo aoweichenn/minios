@@ -772,6 +772,7 @@ void check_huge_pages() {
 
     MmStruct* hmm = mm_create();
     KASSERT(hmm != nullptr, "create huge page fixture");
+    KASSERT(!sv39::user_table_pages(*hmm->page_table), "empty user space counted shared page tables");
     hmm->cpu_mask.add(arch::current_cpu().cpu_index);
 
     constexpr usize MINIOS_TEST_HUGE_PAGE_COUNT = sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_MM_PAGE_SIZE_BYTES;
@@ -794,6 +795,7 @@ void check_huge_pages() {
     u64* pte_huge = sv39::lookup_pte_raw(hmm->page_table, huge_va, &lvl);
     KASSERT(pte_huge != nullptr, "missing page table entry");
     KASSERT(lvl == 1, "unexpected page table level");
+    KASSERT(sv39::user_table_pages(*hmm->page_table) == 1, "megapage counted as a table");
     KASSERT(sv39::pte_is_leaf(*pte_huge), "deep-mm: expected Level-1 2 MiB leaf PTE!");
 
     paddr_t hp0 = 0, hp1 = 0;
@@ -813,6 +815,8 @@ void check_huge_pages() {
     const auto protected_first = mm_mprotect(hmm, huge_va, mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK);
     KASSERT(protected_first, "deep-mm: partial mprotect on HugePage failed");
     KASSERT(hmm->huge_splits == 1, "deep-mm: expected split_huge_page() count == 1!");
+    constexpr usize MINIOS_TEST_PTE_SPLIT_TABLE_PAGES = 2;
+    KASSERT(sv39::user_table_pages(*hmm->page_table) == MINIOS_TEST_PTE_SPLIT_TABLE_PAGES, "missing split page table");
 
     i32 l0_a = -1, l0_b = -1;
     u64* pa_pte = sv39::lookup_pte_raw(hmm->page_table, huge_va, &l0_a);

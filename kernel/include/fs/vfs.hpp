@@ -493,6 +493,9 @@ public:
     // 软限制只约束新编号。降低限制不关闭现有描述符，越界请求失败并保留原值。
     bool set_limit(usize limit);
     usize limit();
+    // Allocated descriptor slots, including unused slots. The caller
+    // holds a table reference. O(1) under the table lock, no allocation.
+    [[nodiscard]] usize capacity() const;
     // 成功转移一个引用。扩容按倍增分配，失败时表和原引用不变。
     // 表锁内先扩容并选择空位，再执行可能截断文件的 open。返回新编号或负的 FileError。
     // 可能分配文件、路径与描述符数组，寻找空位最坏与软限制成正比。
@@ -517,8 +520,28 @@ public:
     File* get(i32 fd);
     // 原子快照当前占用槽位，按编号升序写入 out（最多 capacity 项），返回总占用数。不分配。
     usize snapshot_fds(i32* out, usize capacity);
+    // Visit occupied numbers in ascending order after skipping `skip` of
+    // them. Returns the total before skipping. O(allocated slots), no
+    // allocation. The callback runs under the table lock and must only
+    // write to preallocated kernel memory; it must not re-enter the VFS.
+    template<typename Visit>
+    [[nodiscard]] usize visit_fds(usize skip, usize capacity, Visit visit) const {
+        sync::IrqLockGuard guard(this->lock_);
+        usize total = 0;
+        for (usize i = 0; i < this->capacity_; ++i) {
+            if (!this->files_[i].file) {
+                continue;
+            }
+            if (total >= skip && total - skip < capacity) {
+                visit(total - skip, static_cast<i32>(i));
+            }
+            ++total;
+        }
+        return total;
+    }
     // 与 close 互斥，成功返回独立引用，调用者必须 file_put。越界或未占用返回空，O(1) 不分配。
-    [[nodiscard]] File* acquire(i32 fd);
+    // Capture close-on-exec from the same slot on success, unchanged on failure.
+    [[nodiscard]] File* acquire(i32 fd, bool* close_exec = nullptr);
     bool close(i32 fd);
     void close_all();
     FdTable* clone();
@@ -530,7 +553,7 @@ public:
     i32 install_fixed(File* file, i32 new_fd, bool close_exec, File*& replaced);
 
 private:
-    sync::IrqSpinLock lock_;
+    mutable sync::IrqSpinLock lock_;  // Synchronizes const capacity snapshots with growth.
     // 仅跳过已经确定占用的前缀，close 后可以复用低号描述符。
     usize next_fd_ = 0;
     usize limit_ = abi::MINIOS_ABI_FILE_OPEN_LIMIT;

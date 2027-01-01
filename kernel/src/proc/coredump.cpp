@@ -1099,7 +1099,8 @@ bool write_core_stream(fs::File* file, const u8* headers, usize header_bytes, co
 
 class [[nodiscard("keep IRQ enabled during core dump")]] DumpIrqGuard {
 public:
-    DumpIrqGuard() : was_enabled_(arch::irq_enabled()) {
+    explicit DumpIrqGuard(sched::Process& process) : process_(process), was_enabled_(arch::irq_enabled()) {
+        this->process_.active_core_dumps.fetch_add(1);
         if (!this->was_enabled_) {
             arch::enable_irq();
         }
@@ -1108,11 +1109,13 @@ public:
         if (!this->was_enabled_) {
             arch::disable_irq();
         }
+        this->process_.active_core_dumps.fetch_sub(1);
     }
     DumpIrqGuard(const DumpIrqGuard&) = delete;
     DumpIrqGuard& operator=(const DumpIrqGuard&) = delete;
 
 private:
+    sched::Process& process_;
     bool was_enabled_;
 };
 
@@ -1285,7 +1288,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     if (!task.process->dumpable || !signal_has_core_dump(signal)) {
         return;
     }
-    DumpIrqGuard irq_guard;
+    DumpIrqGuard irq_guard(*task.process);
     sched::stop_other_threads_for_coredump(task, -static_cast<i32>(signal));
     bool pipe_mode = false;
     bool socket_mode = false;

@@ -39,6 +39,11 @@ usize FdTable::limit() {
     return this->limit_;
 }
 
+usize FdTable::capacity() const {
+    sync::IrqLockGuard guard(this->lock_);
+    return this->capacity_;
+}
+
 bool FdTable::set_limit(usize limit) {
     if (limit > MINIOS_FS_FD_HARD_LIMIT) {
         return false;
@@ -235,26 +240,18 @@ File* FdTable::get(i32 fd) {
 }
 
 usize FdTable::snapshot_fds(i32* out, usize capacity) {
-    sync::IrqLockGuard guard(this->lock_);
-    usize total = 0;
-    for (usize i = 0; i < this->capacity_; ++i) {
-        if (!this->files_[i].file) {
-            continue;
-        }
-        if (out && total < capacity) {
-            out[total] = static_cast<i32>(i);
-        }
-        ++total;
-    }
-    return total;
+    return this->visit_fds(0, out ? capacity : 0, [out](usize index, i32 fd) { out[index] = fd; });
 }
 
-File* FdTable::acquire(i32 fd) {
+File* FdTable::acquire(i32 fd, bool* close_exec) {
     sync::IrqLockGuard guard(this->lock_);
     if (static_cast<usize>(fd) >= this->capacity_) {
         return nullptr;
     }
     auto* const file = this->files_[fd].file;
+    if (file && close_exec) {
+        *close_exec = this->files_[fd].close_exec;
+    }
     file_get(file);
     return file;
 }

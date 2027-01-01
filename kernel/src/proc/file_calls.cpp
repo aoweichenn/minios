@@ -124,7 +124,7 @@ i64 open_file(sched::Task& task, vaddr_t name, u32 flags) {
         return -1;
     }
     if (!task.fd_table) {
-        task.fd_table = new fs::FdTable();
+        fs::fd_table_put(task.exchange_fd_table(new fs::FdTable()));
     }
     if (!task.fd_table) {
         return -1;

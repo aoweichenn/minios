@@ -12203,6 +12203,55 @@ int32_t procinfo_ptrace_siginfo_scenario() {
     return 0;
 }
 
+bool procinfo_trace_status(uint32_t pid, uint32_t tid, uint64_t expected_mask, bool inspect_signals) {
+    constexpr size_t MINIOS_LAB_FS_TRACE_STATUS_PATH_BYTES = 128;
+    constexpr size_t MINIOS_LAB_FS_TRACE_STATUS_BUFFER_BYTES = 4096;
+    constexpr size_t MINIOS_LAB_FS_TRACE_STATUS_VALUE_BYTES = 64;
+    constexpr size_t MINIOS_LAB_FS_TRACE_STATUS_MASK_DIGITS = 16;
+    char path[MINIOS_LAB_FS_TRACE_STATUS_PATH_BYTES]{};
+    char text[MINIOS_LAB_FS_TRACE_STATUS_BUFFER_BYTES]{};
+    char value[MINIOS_LAB_FS_TRACE_STATUS_VALUE_BYTES]{};
+    size_t length = 0;
+    if (!format_pid_task_subpath(path, sizeof(path), pid, tid, "/status") ||
+        !read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    if (!status_number_equals(text, "NStgid:", pid) || !status_number_equals(text, "NSpid:", tid)) {
+        return false;
+    }
+    if (!status_number_equals(text, "TracerPid:", static_cast<uint32_t>(getpid()))) {
+        return false;
+    }
+    if (!status_line(text, "State:", value, sizeof(value)) || value[0] != 't') {
+        return false;
+    }
+    if (!inspect_signals) {
+        return true;
+    }
+    const auto matches = [&](const char* key, uint64_t mask, uint64_t expected) {
+        uint64_t bits = 0;
+        if (!status_line(text, key, value, sizeof(value)) || strlen(value) != MINIOS_LAB_FS_TRACE_STATUS_MASK_DIGITS) {
+            return false;
+        }
+        return parse_status_hex(value, bits) && (bits & mask) == expected;
+    };
+    constexpr uint64_t MINIOS_LAB_FS_TRACE_STATUS_USR_MASK =
+        MINIOS_LAB_FS_PTRACE_SIGSET_USR1 | MINIOS_LAB_FS_PTRACE_SIGSET_USR2;
+    constexpr uint64_t MINIOS_LAB_FS_TRACE_STATUS_IGNORED_BIT = 1ULL << (SIGURG - 1);
+    constexpr uint64_t MINIOS_LAB_FS_TRACE_STATUS_CAUGHT_BIT = 1ULL << (SIGWINCH - 1);
+    if (!matches("SigPnd:", MINIOS_LAB_FS_TRACE_STATUS_USR_MASK, MINIOS_LAB_FS_PTRACE_SIGSET_USR1) ||
+        !matches("ShdPnd:", MINIOS_LAB_FS_TRACE_STATUS_USR_MASK, MINIOS_LAB_FS_PTRACE_SIGSET_USR2)) {
+        return false;
+    }
+    if (!matches("SigBlk:", MINIOS_LAB_FS_TRACE_STATUS_USR_MASK, expected_mask)) {
+        return false;
+    }
+    constexpr uint64_t MINIOS_LAB_FS_TRACE_STATUS_ACTION_MASK =
+        MINIOS_LAB_FS_TRACE_STATUS_IGNORED_BIT | MINIOS_LAB_FS_TRACE_STATUS_CAUGHT_BIT;
+    return matches("SigIgn:", MINIOS_LAB_FS_TRACE_STATUS_ACTION_MASK, MINIOS_LAB_FS_TRACE_STATUS_IGNORED_BIT) &&
+           matches("SigCgt:", MINIOS_LAB_FS_TRACE_STATUS_ACTION_MASK, MINIOS_LAB_FS_TRACE_STATUS_CAUGHT_BIT);
+}
+
 int32_t procinfo_ptrace_sigmask_scenario() {
     const auto child = fork();
     if (child < 0) {
@@ -12222,6 +12271,16 @@ int32_t procinfo_ptrace_sigmask_scenario() {
         sigaddset(&blocked, SIGUSR1);
         sigaddset(&blocked, SIGUSR2);
         if (sigprocmask(SIG_BLOCK, &blocked, nullptr) != 0) {
+            _exit(2);
+        }
+        struct sigaction action{};
+        sigemptyset(&action.sa_mask);
+        action.sa_handler = SIG_IGN;
+        if (sigaction(SIGURG, &action, nullptr) != 0) {
+            _exit(2);
+        }
+        action.sa_handler = procinfo_pdeath_handler;
+        if (sigaction(SIGWINCH, &action, nullptr) != 0) {
             _exit(2);
         }
         union sigval value{};
@@ -12324,6 +12383,10 @@ int32_t procinfo_ptrace_sigmask_scenario() {
     if (mask != (MINIOS_LAB_FS_PTRACE_SIGSET_USR1 | MINIOS_LAB_FS_PTRACE_SIGSET_USR2)) {
         return 14;
     }
+    if (!procinfo_trace_status(child, child, mask, true)) {
+        kill(child, SIGKILL);
+        return 14;
+    }
     errno = 0;
     if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_GETSIGMASK_REQUEST, child, MINIOS_LAB_FS_PTRACE_SIGSET_WRONG_BYTES,
                              reinterpret_cast<uint64_t>(&mask)) != -1 ||
@@ -12360,6 +12423,10 @@ int32_t procinfo_ptrace_sigmask_scenario() {
         return 20;
     }
     if (mask != MINIOS_LAB_FS_PTRACE_SIGSET_USR1) {
+        return 21;
+    }
+    if (!procinfo_trace_status(child, child, mask, true)) {
+        kill(child, SIGKILL);
         return 21;
     }
     changed = MINIOS_LAB_FS_PTRACE_SIGSET_USR1 | MINIOS_LAB_FS_PTRACE_SIGSET_USR2;
@@ -12726,6 +12793,10 @@ int32_t procinfo_ptrace_thread_scenario() {
     }
     int32_t status = 0;
     if (!procinfo_wait_stopped(tid, SIGSTOP, status)) {
+        kill(child, SIGKILL);
+        return 5;
+    }
+    if (!procinfo_trace_status(child, tid, 0, false)) {
         kill(child, SIGKILL);
         return 5;
     }
@@ -17055,6 +17126,14 @@ int32_t procinfo() {
         umask(saved_mask);
         return 9;
     }
+    if (!status_number_equals(buffer, "NStgid:", tgid) || !status_number_equals(buffer, "NSpid:", pid)) {
+        umask(saved_mask);
+        return 9;
+    }
+    if (!status_number_equals(buffer, "TracerPid:", 0)) {
+        umask(saved_mask);
+        return 9;
+    }
     LabCapData caps[2]{};
     if (!get_capabilities(caps)) {
         umask(saved_mask);
@@ -19689,6 +19768,29 @@ int32_t nested_pid_level2() {
     return 0;
 }
 
+bool nested_pid_status(uint32_t child) {
+    constexpr size_t MINIOS_LAB_FS_NESTED_PID_LEVELS = 2;
+    constexpr size_t MINIOS_LAB_FS_NESTED_PID_PATH_BYTES = 128;
+    constexpr size_t MINIOS_LAB_FS_NESTED_PID_STATUS_BYTES = 4096;
+    constexpr size_t MINIOS_LAB_FS_NESTED_PID_VALUE_BYTES = 64;
+    char path[MINIOS_LAB_FS_NESTED_PID_PATH_BYTES]{};
+    char text[MINIOS_LAB_FS_NESTED_PID_STATUS_BYTES]{};
+    size_t length = 0;
+    if (!format_pid_status_path(path, sizeof(path), child) || !read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    const auto matches = [&](const char* key) {
+        char value[MINIOS_LAB_FS_NESTED_PID_VALUE_BYTES]{};
+        uint64_t fields[MINIOS_LAB_FS_NESTED_PID_LEVELS]{};
+        if (!status_line(text, key, value, sizeof(value)) ||
+            !parse_status_numbers(value, fields, MINIOS_LAB_FS_NESTED_PID_LEVELS)) {
+            return false;
+        }
+        return fields[0] == child && fields[1] == 1;
+    };
+    return matches("NSpid:") && matches("NStgid:");
+}
+
 int32_t nested_pid_level1() {
     if (getpid() != 1) {
         return 1;
@@ -19699,14 +19801,36 @@ int32_t nested_pid_level1() {
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG) != 0) {
         return 3;
     }
+    constexpr size_t MINIOS_LAB_FS_NESTED_PID_PIPE_ENDS = 2;
+    int32_t gate[MINIOS_LAB_FS_NESTED_PID_PIPE_ENDS]{};
+    if (pipe(gate) != 0) {
+        return 4;
+    }
     const auto child = fork();
     if (child < 0) {
+        close(gate[0]);
+        close(gate[1]);
         return 4;
     }
     if (!child) {
+        close(gate[1]);
+        char token = 0;
+        const auto released = read_exact_fd(gate[0], &token, 1);
+        close(gate[0]);
+        if (!released) {
+            _exit(1);
+        }
         _exit(nested_pid_level2());
     }
-    if (child != 2) {
+    close(gate[0]);
+    // MiniOS resolves procfs from the viewer's namespace. The reference
+    // guest retains its initial procfs mount across unshare.
+    const auto visible = !running_minios() || nested_pid_status(static_cast<uint32_t>(child));
+    const char token = 1;
+    const auto released = write_all_fd(gate[1], &token, 1);
+    close(gate[1]);
+    if (child != 2 || !visible || !released) {
+        (void)waitpid(child, nullptr, 0);
         return 5;
     }
     int32_t status = 0;

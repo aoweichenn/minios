@@ -93,6 +93,10 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 默认 `make run` 和自动测试的 MiniOS 来宾挂接 `-device virtio-rng-device`。成功初始化后每次 Linux exec 都在新栈写入 16 字节，并通过 `AT_RANDOM` 传递其地址。
 
+### 任务身份和信号（待验证）
+
+`/proc/<pid>/status` 和 `task/<tid>/status` 的 `NStgid` 与 `NSpid` 从读取者可见的编号依次列到目标最内层命名空间。`TracerPid` 为零表示无跟踪者或跟踪者不可见。`State` 区分 `t (tracing stop)` 和 `T (stopped)`。`SigPnd` 是线程私有待处理集，`ShdPnd` 是进程共享待处理集，`SigBlk`、`SigIgn`、`SigCgt` 分别是线程屏蔽、显式忽略和已安装处理函数的信号集。五项均使用 16 位十六进制，最低位对应信号 1。
+
 ### 线程调度统计（待验证）
 
 `/proc/self/schedstat`、`/proc/<pid>/schedstat` 和 `/proc/<pid>/task/<tid>/schedstat` 使用三个空格分隔的十进制字段：运行纳秒、运行队列等待纳秒、调入次数。`status` 中的 `voluntary_ctxt_switches` 统计阻塞等离开可运行状态的切换，`nonvoluntary_ctxt_switches` 统计仍可运行时被换出的次数。参考内核若未编译 `schedstat`，仍检查 `status` 字段。

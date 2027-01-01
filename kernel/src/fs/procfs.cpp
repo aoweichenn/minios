@@ -144,6 +144,17 @@ struct StatusInfo {
     u32 pid = 0;
     u32 tgid = 0;
     u32 ppid = 0;
+    u32 tracer = 0;
+    bool tracing_stop = false;
+    bool job_stop = false;
+    u32 levels = 0;
+    u32 namespace_pids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+    u32 namespace_tgids[sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
+    u64 pending = 0;
+    u64 shared_pending = 0;
+    u64 blocked = 0;
+    u64 ignored = 0;
+    u64 caught = 0;
     u32 uid = 0;
     u32 euid = 0;
     u32 suid = 0;
@@ -186,6 +197,34 @@ u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns
     return task->pid_ns == viewer_ns ? task->visible_ppid() : 0;
 }
 
+// The task registry pins the tracer, handler table, and thread group while
+// taking this snapshot. Never follow those pointers after dropping the lock.
+void capture_signals(const sched::Task& task, StatusInfo& info, const proc::PidNamespace* viewer_ns) {
+    if (task.ptrace_tracer && task.ptrace_tracer->owner) {
+        info.tracer = proc::container::pid_in_namespace(*task.ptrace_tracer->owner, viewer_ns);
+    }
+    info.tracing_stop = task.ptrace_stopped;
+    if (task.signals) {
+        info.pending = task.signals->thread_pending.load();
+        info.blocked = task.signals->signal_mask.load();
+    }
+    const auto& process = *task.process;
+    info.job_stop = process.stopped.load();
+    info.shared_pending = process.pending.load();
+    if (!process.handlers) {
+        return;
+    }
+    for (u32 index = 0; index < sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT; ++index) {
+        const auto handler = process.handlers->actions[index].handler;
+        const auto bit = sched::signal_bit(index + 1);
+        if (handler == sched::MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
+            info.ignored |= bit;
+        } else if (handler) {
+            info.caught |= bit;
+        }
+    }
+}
+
 void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespace* viewer_ns) {
     if (!task) {
         return;
@@ -204,12 +243,21 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         info.schedule.running = false;
     }
     info.pid = proc::container::pid_in_namespace(*task, viewer_ns);
-    info.tgid = proc::container::pid_in_namespace(task->group_leader(), viewer_ns);
+    const auto& leader = task->group_leader();
+    info.tgid = proc::container::pid_in_namespace(leader, viewer_ns);
     info.ppid = task_parent_pid(task, viewer_ns);
+    const auto first = viewer_ns ? viewer_ns->level : 0;
+    const auto last = task->pid_ns ? task->pid_ns->level : 0;
+    for (auto level = first; level <= last && level <= sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT; ++level) {
+        info.namespace_pids[info.levels] = level == first ? info.pid : task->pid_by_level[level];
+        info.namespace_tgids[info.levels] = level == first ? info.tgid : leader.pid_by_level[level];
+        ++info.levels;
+    }
     const auto* const process = task->process;
     if (!process) {
         return;
     }
+    capture_signals(*task, info, viewer_ns);
     info.uid = process->uid;
     info.euid = process->euid;
     info.suid = process->suid;
@@ -237,19 +285,21 @@ struct StatusSearch {
     u32 pid = 0;
     const proc::PidNamespace* pid_ns = nullptr;
     sched::Task* task = nullptr;
-    StatusInfo info{};
+    StatusInfo* info = nullptr;
 };
 
 void find_status_task(sched::Task* task, void* raw) {
     auto& search = *static_cast<StatusSearch*>(raw);
-    if (search.info.present || !task) {
+    if (search.task || !task) {
         return;
     }
     if (proc::container::pid_in_namespace(*task, search.pid_ns) != search.pid) {
         return;
     }
     search.task = task;
-    capture_status(task, search.info, search.pid_ns);
+    if (search.info) {
+        capture_status(task, *search.info, search.pid_ns);
+    }
 }
 
 bool status_task_exists(u32 pid) {
@@ -259,20 +309,16 @@ bool status_task_exists(u32 pid) {
     const auto* const viewer = sched::current();
     StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
     sched::for_each_task(find_status_task, &search);
-    return search.info.present;
+    return search.task != nullptr;
 }
 
 void read_task_status(u32 pid, StatusInfo& info) {
-    const auto* const viewer_task_for_self = sched::current();
-    const auto* const viewer_ns_for_self = viewer_task_for_self ? viewer_task_for_self->pid_ns : nullptr;
-    if (pid == 0) {
-        capture_status(sched::current(), info, viewer_ns_for_self);
-    } else {
-        const auto* const viewer = sched::current();
-        StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
-        sched::for_each_task(find_status_task, &search);
-        info = search.info;
+    const auto* const viewer = sched::current();
+    if (!pid && viewer) {
+        pid = viewer->visible_pid();
     }
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, &info};
+    sched::for_each_task(find_status_task, &search);
 }
 
 usize render_schedstat(char* tmp, usize capacity, u32 pid) {
@@ -332,19 +378,39 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
         return proc::userns::from_kernel_or_overflow(viewer_ns, id,
                                                      proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
     };
+    if (info.state != sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        if (info.tracing_stop) {
+            state = "t (tracing stop)";
+        } else if (info.job_stop) {
+            state = "T (stopped)";
+        }
+    }
     append("Name:\t%s\n", info.name);
     append("Umask:\t%04o\n", info.umask);
     append("State:\t%s\n", state);
     append("Tgid:\t%u\n", info.tgid);
     append("Pid:\t%u\n", info.pid);
     append("PPid:\t%u\n", info.ppid);
+    append("TracerPid:\t%u\n", info.tracer);
     append("Uid:\t%u\t%u\t%u\t%u\n", map_uid(info.uid), map_uid(info.euid), map_uid(info.suid), map_uid(info.fsuid));
     append("Gid:\t%u\t%u\t%u\t%u\n", map_gid(info.gid), map_gid(info.egid), map_gid(info.sgid), map_gid(info.fsgid));
     append("%s", "Groups:");
     for (u32 i = 0; i < info.group_count; ++i) {
         append("\t%u", map_gid(info.groups[i]));
     }
-    append("%s", "\n");
+    const auto append_ids = [&](const char* label, const u32* ids) {
+        append("\n%s:", label);
+        for (u32 index = 0; index < info.levels; ++index) {
+            append("\t%u", ids[index]);
+        }
+    };
+    append_ids("NStgid", info.namespace_tgids);
+    append_ids("NSpid", info.namespace_pids);
+    append("\nSigPnd:\t%016lx\n", info.pending);
+    append("ShdPnd:\t%016lx\n", info.shared_pending);
+    append("SigBlk:\t%016lx\n", info.blocked);
+    append("SigIgn:\t%016lx\n", info.ignored);
+    append("SigCgt:\t%016lx\n", info.caught);
     append("CapInh:\t%016lx\n", info.cap_inheritable);
     append("CapPrm:\t%016lx\n", info.cap_permitted);
     append("CapEff:\t%016lx\n", info.cap_effective);
@@ -394,7 +460,7 @@ sched::Task* resolve_visible_task(u32 pid) {
     const auto* const viewer = sched::current();
     StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr};
     sched::for_each_task(find_status_task, &search);
-    return search.info.present ? search.task : nullptr;
+    return search.task;
 }
 
 usize render_maps(char* tmp, usize capacity, u32 pid) {

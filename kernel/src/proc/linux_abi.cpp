@@ -287,6 +287,8 @@ constexpr u64 MINIOS_PROC_LINUX_KEYCTL_UNLINK = 9;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SEARCH = 10;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_READ = 11;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SET_TIMEOUT = 15;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_SECURITY = 17;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SESSION_TO_PARENT = 18;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INVALIDATE = 21;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_PERSISTENT = 22;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING = 29;
@@ -4706,6 +4708,22 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
     if (option == MINIOS_PROC_LINUX_KEYCTL_SET_TIMEOUT) {
         return fs::keyring_set_timeout(task, static_cast<i64>(arg2), static_cast<i64>(arg3));
     }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_GET_SECURITY) {
+        const auto status = fs::keyring_get_security(task, static_cast<i64>(arg2));
+        if (status < 0) {
+            return status;
+        }
+        if (arg3 && arg4 > 0) {
+            const char empty = 0;
+            if (!copy_to_user(arg3, &empty, sizeof(empty))) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+        }
+        return 1;
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_SESSION_TO_PARENT) {
+        return fs::keyring_session_to_parent(task);
+    }
     if (option == MINIOS_PROC_LINUX_KEYCTL_INVALIDATE) {
         return fs::keyring_invalidate(task, static_cast<i64>(arg2));
     }
@@ -5426,7 +5444,15 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
 }
 
 i64 dispatch(arch::trap::TrapFrame& frame) {
-    return dispatch_inner(frame, false);
+    auto* const task = sched::current();
+    if (task && task->process) {
+        fs::keyring_apply_pending_session(*task->process);
+    }
+    const auto result = dispatch_inner(frame, false);
+    if (task && task->process) {
+        fs::keyring_apply_pending_session(*task->process);
+    }
+    return result;
 }
 
 }  // namespace proc::linux_abi

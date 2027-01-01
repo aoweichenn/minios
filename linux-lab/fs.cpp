@@ -2202,6 +2202,8 @@ constexpr unsigned long MINIOS_LAB_FS_KEYCTL_UNLINK = 9;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SEARCH = 10;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_READ = 11;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT = 15;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_SECURITY = 17;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SESSION_TO_PARENT = 18;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INVALIDATE = 21;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT = 22;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
@@ -31735,6 +31737,134 @@ int32_t run_keyring_abi_checks() {
             errno != EPERM) {
             return 30;
         }
+    }
+    const auto security_key =
+        syscall(SYS_add_key, "user", "security-key", "security", 8, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING);
+    if (security_key <= 0) {
+        return 31;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_SECURITY, security_key, 0, 0, 0) != 1) {
+        return 31;
+    }
+    unsigned char security_buffer[8]{};
+    memset(security_buffer, 0xaa, sizeof(security_buffer));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_SECURITY, security_key,
+                reinterpret_cast<unsigned long>(security_buffer), sizeof(security_buffer), 0) != 1) {
+        return 31;
+    }
+    if (security_buffer[0] != 0 || security_buffer[1] != 0xaa) {
+        return 31;
+    }
+    memset(security_buffer, 0xaa, sizeof(security_buffer));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_SECURITY, security_key,
+                reinterpret_cast<unsigned long>(security_buffer), 1, 0) != 1) {
+        return 31;
+    }
+    if (security_buffer[0] != 0 || security_buffer[1] != 0xaa) {
+        return 31;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_SECURITY, security_key, 1, 1, 0) != -1 || errno != EFAULT) {
+        return 31;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_SECURITY, 0x7FFFFFFF, 0, 0, 0) != -1 || errno != ENOKEY) {
+        return 31;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, security_key, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING, 0, 0) !=
+        0) {
+        return 31;
+    }
+    const auto session_before_parent =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING, 0, 0, 0);
+    if (session_before_parent <= 0) {
+        return 32;
+    }
+    const auto session_to_parent_child = fork();
+    if (session_to_parent_child < 0) {
+        return 33;
+    }
+    if (!session_to_parent_child) {
+        const auto replacement =
+            syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-session-to-parent", 0, 0, 0);
+        if (replacement <= 0) {
+            _exit(1);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SESSION_TO_PARENT, 0, 0, 0, 0) != 0) {
+            _exit(2);
+        }
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(session_to_parent_child), &child_status, 0) !=
+        static_cast<pid_t>(session_to_parent_child)) {
+        return 34;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 34;
+    }
+    const auto session_after_parent =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING, 0, 0, 0);
+    if (session_after_parent <= 0 || session_after_parent == session_before_parent) {
+        return 34;
+    }
+    memset(line, 0, sizeof(line));
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_DESCRIBE, session_after_parent, line, sizeof(line), 0) <= 0) {
+        return 34;
+    }
+    constexpr char MINIOS_LAB_FS_KEY_PARENT_SESSION_DESCRIBE[] = "keyring;0;0;3f3f0000;minios-session-to-parent\n";
+    if (strcmp(line, MINIOS_LAB_FS_KEY_PARENT_SESSION_DESCRIBE) != 0) {
+        return 34;
+    }
+    const auto same_session_child = fork();
+    if (same_session_child < 0) {
+        return 35;
+    }
+    if (!same_session_child) {
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SESSION_TO_PARENT, 0, 0, 0, 0) != 0) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(same_session_child), &child_status, 0) != static_cast<pid_t>(same_session_child)) {
+        return 35;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 35;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING, 0, 0, 0) !=
+        session_after_parent) {
+        return 35;
+    }
+    const auto denied_session_child = fork();
+    if (denied_session_child < 0) {
+        return 36;
+    }
+    if (!denied_session_child) {
+        if (setresgid(1000, 1000, 1000) != 0) {
+            _exit(1);
+        }
+        if (setresuid(1000, 1000, 1000) != 0) {
+            _exit(2);
+        }
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-session-denied", 0, 0, 0) <= 0) {
+            _exit(3);
+        }
+        errno = 0;
+        if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SESSION_TO_PARENT, 0, 0, 0, 0) != -1 || errno != EPERM) {
+            _exit(4);
+        }
+        _exit(0);
+    }
+    if (waitpid(static_cast<pid_t>(denied_session_child), &child_status, 0) !=
+        static_cast<pid_t>(denied_session_child)) {
+        return 36;
+    }
+    if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) {
+        return 36;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_GET_KEYRING_ID, MINIOS_LAB_FS_KEY_SPEC_SESSION_KEYRING, 0, 0, 0) !=
+        session_after_parent) {
+        return 36;
     }
     return 0;
 }

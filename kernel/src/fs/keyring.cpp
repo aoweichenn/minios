@@ -43,6 +43,7 @@ constexpr u8 MINIOS_FS_KEYRING_STATE_REVOKED = 1;
 constexpr u8 MINIOS_FS_KEYRING_STATE_INVALIDATED = 2;
 constexpr i64 MINIOS_FS_KEYRING_ERR_EPERM = -1;
 constexpr i64 MINIOS_FS_KEYRING_ERR_ENOENT = -2;
+constexpr i64 MINIOS_FS_KEYRING_ERR_EACCES = -13;
 constexpr i64 MINIOS_FS_KEYRING_ERR_EINVAL = -22;
 constexpr i64 MINIOS_FS_KEYRING_ERR_ENOSPC = -28;
 constexpr i64 MINIOS_FS_KEYRING_ERR_ERANGE = -34;
@@ -840,6 +841,133 @@ i64 keyring_join_session(sched::Task& task, const char* name) {
     return serial;
 }
 
+i64 keyring_get_security(sched::Task& task, i64 key_id) {
+    sync::IrqLockGuard guard(g_keyring_lock);
+    ensure_initialized_locked();
+    const auto serial = resolve_serial_locked(&task, key_id, false, false);
+    if (serial < 0) {
+        return serial;
+    }
+    usize index = 0;
+    if (!find_slot_locked(static_cast<u32>(serial), index)) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    const auto& object = g_keyring_objects[index];
+    const auto state = state_error_locked(object);
+    if (state < 0) {
+        return state;
+    }
+    if (!has_permission_locked(object, &task, MINIOS_FS_KEYRING_PERMISSION_VIEW)) {
+        return MINIOS_FS_KEYRING_ERR_EACCES;
+    }
+    return 1;
+}
+
+i64 keyring_session_to_parent(sched::Task& task) {
+    if (!task.process) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    auto& process = *task.process;
+    auto* const parent = process.parent;
+    if (!parent || !parent->owner) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (parent->owner->pid <= 1) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (parent->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (process.euid != parent->euid || process.egid != parent->egid) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (process.uid != process.euid || process.gid != process.egid) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (parent->uid != parent->euid || parent->gid != parent->egid) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    sync::IrqLockGuard guard(g_keyring_lock);
+    ensure_initialized_locked();
+    const auto serial = resolve_serial_locked(&task, MINIOS_FS_KEYRING_SPEC_SESSION, false, true);
+    if (serial < 0) {
+        return serial;
+    }
+    const auto session_serial = static_cast<u32>(serial);
+    usize ring_index = 0;
+    if (!find_slot_locked(session_serial, ring_index)) {
+        return MINIOS_FS_KEYRING_ERR_ENOKEY;
+    }
+    const auto& ring = g_keyring_objects[ring_index];
+    const auto state = state_error_locked(ring);
+    if (state < 0) {
+        return state;
+    }
+    if (ring.kind != KeyKind::MINIOS_FS_KEYRING_KIND_RING) {
+        return MINIOS_FS_KEYRING_ERR_ENOTDIR;
+    }
+    if (!has_permission_locked(ring, &task, MINIOS_FS_KEYRING_PERMISSION_LINK)) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    if (ring.uid != process.euid) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    const auto parent_serial = parent->session_keyring_serial;
+    if (parent_serial == session_serial) {
+        return 0;
+    }
+    if (parent_serial) {
+        usize parent_index = 0;
+        if (!find_slot_locked(parent_serial, parent_index)) {
+            return MINIOS_FS_KEYRING_ERR_EPERM;
+        }
+        if (g_keyring_objects[parent_index].uid != process.euid) {
+            return MINIOS_FS_KEYRING_ERR_EPERM;
+        }
+    }
+    const auto previous_pending =
+        parent->pending_session_keyring_serial.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (previous_pending == session_serial) {
+        return 0;
+    }
+    if (previous_pending) {
+        usize previous_index = 0;
+        if (find_slot_locked(previous_pending, previous_index)) {
+            drop_reference_locked(previous_index);
+        }
+    }
+    ++g_keyring_objects[ring_index].refs;
+    parent->pending_session_keyring_serial.store(session_serial, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return 0;
+}
+
+void keyring_apply_pending_session(sched::Process& process) {
+    if (!process.pending_session_keyring_serial.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_keyring_lock);
+    const auto pending =
+        process.pending_session_keyring_serial.exchange(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (!pending) {
+        return;
+    }
+    usize pending_index = 0;
+    if (!find_slot_locked(pending, pending_index)) {
+        return;
+    }
+    if (process.session_keyring_serial == pending) {
+        drop_reference_locked(pending_index);
+        return;
+    }
+    if (process.session_keyring_serial) {
+        usize old_index = 0;
+        if (find_slot_locked(process.session_keyring_serial, old_index)) {
+            drop_reference_locked(old_index);
+        }
+    }
+    process.session_keyring_serial = pending;
+}
+
 i64 keyring_describe(sched::Task& task, i64 key_id, char* out, usize capacity) {
     char line[MINIOS_FS_KEYRING_DESCRIBE_LINE_BYTES]{};
     usize line_length = 0;
@@ -1577,6 +1705,14 @@ void keyring_process_forked(const sched::Process& parent, sched::Process& child)
 void keyring_release_process(sched::Process& process) {
     sync::IrqLockGuard guard(g_keyring_lock);
     ensure_initialized_locked();
+    const auto pending =
+        process.pending_session_keyring_serial.exchange(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    if (pending) {
+        usize pending_index = 0;
+        if (find_slot_locked(pending, pending_index)) {
+            drop_reference_locked(pending_index);
+        }
+    }
     if (process.session_keyring_serial) {
         usize index = 0;
         if (find_slot_locked(process.session_keyring_serial, index)) {

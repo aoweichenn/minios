@@ -36,6 +36,11 @@ i64 keyring_get_keyring_id(sched::Task& task, i64 id, bool create);
 i64 keyring_get_persistent(sched::Task& task, u32 uid, i64 destination_ring);
 // 加入指定名称（空指针或空串为匿名）的会话密钥环。
 i64 keyring_join_session(sched::Task& task, const char* name);
+// 查询密钥安全标签所需的验证与长度（无 LSM 时标签为单个 NUL 字节）。
+i64 keyring_get_security(sched::Task& task, i64 key_id);
+// 将调用者当前会话密钥环安排到父进程在下次返回用户态前生效。
+i64 keyring_session_to_parent(sched::Task& task);
+void keyring_apply_pending_session(sched::Process& process);
 i64 keyring_describe(sched::Task& task, i64 key_id, char* out, usize capacity);
 i64 keyring_read(sched::Task& task, i64 key_id, u8* out, usize capacity, usize& required);
 i64 keyring_search(sched::Task& task, i64 ring_id, const char* type, const char* description);

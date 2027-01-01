@@ -147,6 +147,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 向 `cgroup.procs` 写入存活工作线程的 TID 时，组长及其余存活线程一并迁移。`cgroup.threads` 仅迁移对应线程，仍要求源和目标在同一资源域。指定已退出的 TID 返回 `ESRCH`。启用 `nsdelegate` 后，整组迁移中任一存活成员位于写者的 cgroup 命名空间根之外时返回 `ENOENT`，所有成员保留原归属。
 
+### `cpu.stat` 运行时间（待验证）
+
+`usage_usec` 是 `user_usec` 与 `system_usec` 的饱和总和，三者均包含后代。线程迁出、退出和删除子组均保留已有用量。Linux 对照按纳秒分别换算三项，允许两项相加比总量少 1 微秒；MiniOS 对未饱和计数要求精确相等。
+
 ### `cgroup.events`（待验证）
 
 订阅 `EPOLLPRI` 时，`populated` 或 `frozen` 变化报告 `EPOLLPRI | EPOLLERR`。独立打开分别确认，`dup` 与 fork 共享确认位置。偏移 0 成功读取非空数据确认该次快照版本，后续短读不清除读取过程中出现的新变化。删组后原描述符持续报告变化，读取返回 `ENOENT`，同名重建不会复用原观察对象。

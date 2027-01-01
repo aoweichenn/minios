@@ -619,7 +619,30 @@ __attribute__((noinline)) void check_cgroup_memory_protection() {
     destroy_cgroup(parent);
 }
 
+void check_cgroup_cpu_time() {
+    constexpr char MINIOS_TESTS_CGROUP_CPU_TIME_PARENT[] = "cpu-time";
+    constexpr char MINIOS_TESTS_CGROUP_CPU_TIME_CHILD[] = "worker";
+    constexpr u64 MINIOS_TESTS_CGROUP_CPU_TIME_USER_TICKS = 2;
+    auto* const group = create_cgroup(MINIOS_TESTS_CGROUP_CPU_TIME_PARENT, 0, 0);
+    KASSERT(group, "CPU time parent");
+    auto* const child = cgroup_create_child(group, MINIOS_TESTS_CGROUP_CPU_TIME_CHILD);
+    KASSERT(child, "CPU time child");
+    KASSERT(!child->charge_tick(0, true), "unlimited user tick");
+    KASSERT(!child->charge_tick(1, false), "unlimited kernel tick");
+    KASSERT(!group->charge_tick(1, true), "unlimited parent tick");
+    const auto own = cgroup_cpu_stats(*child);
+    KASSERT(own.user_ticks == 1 && own.system_ticks == 1, "CPU tick mode");
+    const auto total = cgroup_cpu_stats(*group);
+    KASSERT(total.user_ticks == MINIOS_TESTS_CGROUP_CPU_TIME_USER_TICKS && total.system_ticks == 1, "CPU subtree time");
+    KASSERT(cgroup_remove_child(group, MINIOS_TESTS_CGROUP_CPU_TIME_CHILD), "CPU time child removal");
+    destroy_cgroup(child);
+    const auto retained = cgroup_cpu_stats(*group);
+    KASSERT(retained.user_ticks == total.user_ticks && retained.system_ticks == total.system_ticks, "lost CPU history");
+    destroy_cgroup(group);
+}
+
 __attribute__((noinline)) void check_cgroup_controls() {
+    check_cgroup_cpu_time();
     auto* const clock = new Cgroup();
     KASSERT(clock, "cgroup clock fixture");
     clock->cpu_quota_ticks = 2;
@@ -641,6 +664,9 @@ __attribute__((noinline)) void check_cgroup_controls() {
     const auto allowed = group->account_cpu(1);
     const auto throttled = !group->account_cpu(UINT64_MAX);
     KASSERT(allowed && throttled, "CPU 用量回绕");
+    const auto saturated = cgroup_cpu_stats(*group);
+    KASSERT(saturated.user_ticks == UINT64_MAX && saturated.total_ticks() == UINT64_MAX, "CPU time overflow");
+    KASSERT(CgroupCpuStats::microseconds(saturated.total_ticks()) == UINT64_MAX, "CPU time conversion overflow");
     delete group;
 
     auto* const burst = new Cgroup();

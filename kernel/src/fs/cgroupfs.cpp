@@ -97,7 +97,6 @@ constexpr char MINIOS_FS_CGROUPFS_ZSWAP_MAX_NAME[] = "memory.zswap.max";
 constexpr char MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_NAME[] = "memory.zswap.writeback";
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
 constexpr usize MINIOS_FS_CGROUPFS_PID_LIMIT = 128;
-constexpr usize MINIOS_FS_CGROUPFS_CPU_TICK_US = 10000;
 constexpr u64 MINIOS_FS_CGROUPFS_BYTES_PER_PAGE = 4096;
 constexpr u64 MINIOS_FS_CGROUPFS_PIDS_MAX_LIMIT = 4'194'305ULL;
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR = 100;
@@ -1117,28 +1116,25 @@ void render_memory_peak(proc::Cgroup* group, CgroupOutput& out, const CgroupFile
 }
 
 void render_cpu_stat(proc::Cgroup* group, CgroupOutput& out) {
-    u64 total_ticks = 0;
-    u64 periods = 0;
-    u64 throttles = 0;
-    u64 nr_bursts = 0;
-    u64 burst_ticks = 0;
-    proc::container::cgroup_cpu_stats(group, total_ticks, periods, throttles, nr_bursts, burst_ticks);
-    const auto usage_usec = total_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US;
-    const auto throttled_usec = throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US;
+    constexpr char MINIOS_FS_CGROUPFS_CPU_SYSTEM_KEY[] = "\nsystem_usec ";
+    constexpr char MINIOS_FS_CGROUPFS_CPU_PERIODS_KEY[] = "\nnr_periods ";
+    const auto stats = proc::container::cgroup_cpu_stats(*group);
     out.append_text("usage_usec ");
-    out.append_u64(usage_usec);
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.total_ticks()));
     out.append_text("\nuser_usec ");
-    out.append_u64(usage_usec);
-    out.append_text("\nsystem_usec 0\nnr_periods ");
-    out.append_u64(periods);
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.user_ticks));
+    out.append_text(MINIOS_FS_CGROUPFS_CPU_SYSTEM_KEY);
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.system_ticks));
+    out.append_text(MINIOS_FS_CGROUPFS_CPU_PERIODS_KEY);
+    out.append_u64(stats.periods);
     out.append_text("\nnr_throttled ");
-    out.append_u64(throttles);
+    out.append_u64(stats.throttles);
     out.append_text("\nthrottled_usec ");
-    out.append_u64(throttled_usec);
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.throttles));
     out.append_text("\nnr_bursts ");
-    out.append_u64(nr_bursts);
+    out.append_u64(stats.bursts);
     out.append_text("\nburst_usec ");
-    out.append_u64(burst_ticks * MINIOS_FS_CGROUPFS_CPU_TICK_US);
+    out.append_u64(proc::CgroupCpuStats::microseconds(stats.burst_ticks));
     out.append_text("\n");
 }
 
@@ -1149,7 +1145,7 @@ void render_cpu_stat_local(proc::Cgroup* group, CgroupOutput& out) {
         throttles = group->cpu_throttles;
     }
     out.append_text("throttled_usec ");
-    out.append_u64(throttles * MINIOS_FS_CGROUPFS_CPU_TICK_US);
+    out.append_u64(proc::CgroupCpuStats::microseconds(throttles));
     out.append_text("\n");
 }
 

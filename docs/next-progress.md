@@ -495,6 +495,10 @@ PID 命名空间文件支持四种 PID/TGID 换算。`userns` 让新 PID 1 和�
 
 `procinfo` 增加短读与回卷、向量写、线程退出及子进程收割的计数检查。MiniOS 分支另用 `clone3.set_tid` 复用进程号，确认旧描述符不会指向新进程。`test_writeback_group` 增加重复写脏、写回重试和脏页丢弃计费检查。参考内核未提供 `io` 时跳过该视图，ABI 对照仍为 43 项。待统一验证。
 
+### CPU 运行时间分账
+
+`cpu.stat` 与任务计时共用每核中断的执行模式，分别累计用户态和内核态时间。根组包括直接运行的非空闲任务。内核自检注入两种节拍，检查父子组分账、删组后的历史用量和饱和换算。`userns` 在工作进程退出后核对两组的三项时间，再删除子组检查父组累计值。沿用 43 项，待统一验证。
+
 ### 每线程调度统计
 
 `sched.cpp` 在实际切换的边界累计运行时间、排队时间、调入次数和两类切出次数。`/proc/<pid>/schedstat` 以及对应的 `task/<tid>/schedstat` 输出运行纳秒、等待纳秒和调入次数。`status` 增加 `voluntary_ctxt_switches` 与 `nonvoluntary_ctxt_switches`。`procinfo` 新增目录、字段格式和计数单调性用例；`scripts/test_fair.py` 使用给定时间戳区分阻塞、排队和运行。尚未运行。

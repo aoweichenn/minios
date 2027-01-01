@@ -289,6 +289,24 @@ struct VirtualMemoryEvents {
     u64 swap_outs = 0;
 };
 
+struct CgroupCpuStats {
+    u64 user_ticks = 0;
+    u64 system_ticks = 0;
+    u64 periods = 0;
+    u64 throttles = 0;
+    u64 bursts = 0;
+    u64 burst_ticks = 0;
+
+    [[nodiscard]] u64 total_ticks() const {
+        return this->system_ticks > UINT64_MAX - this->user_ticks ? UINT64_MAX : this->user_ticks + this->system_ticks;
+    }
+    [[nodiscard]] static constexpr u64 microseconds(u64 ticks) {
+        return ticks > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US
+                   ? UINT64_MAX
+                   : ticks * MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US;
+    }
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -387,7 +405,9 @@ struct Cgroup {
     u64 cpu_burst_credits_ticks = 0;
     u64 period_start = 0;
     u64 cpu_used_ticks = 0;
-    u64 cpu_total_ticks = 0;
+    // Lifetime subtree runtime, including removed descendants. Guarded by lock.
+    u64 cpu_user_ticks = 0;
+    u64 cpu_system_ticks = 0;
     u64 cpu_periods = 0;
     u64 cpu_throttles = 0;
     u64 cpu_nr_bursts = 0;
@@ -463,9 +483,12 @@ struct Cgroup {
     void note_zswap_load();
     void uncharge_swap(u64 pages, u64 compressed_bytes = 0);
     void note_swap_fail();
-    bool account_cpu(u64 ticks);
-    // 在定时中断中按当前时间结算一个用户 tick。返回节流至下一周期所需的 tick 数。
-    u64 charge_tick(u64 now);
+    // Charge synthetic user ticks for the quota probe, returning whether
+    // budget remains. Like charge_tick, caller pins the membership chain.
+    [[nodiscard]] bool account_cpu(u64 ticks);
+    // One non-idle timer sample. Returns the delay to the next period in
+    // ticks. IRQ-safe, O(depth), one group lock at a time, no allocation.
+    [[nodiscard]] u64 charge_tick(u64 now, bool user = true);
 };
 
 // Cgroup Namespace (analogous to Linux kernel/cgroup/namespace.c)
@@ -599,8 +622,9 @@ struct DescendantCounts {
 // Consistent snapshot under the registry lock. Caller pins the group.
 // Visits only the live subtree, uses no heap storage.
 [[nodiscard]] DescendantCounts cgroup_descendants(const Cgroup& group);
-// 汇总 group 及其全部后代的 CPU 累计 ticks、周期数、限流与 burst 统计；任意组件溢出时饱和到 UINT64_MAX。
-void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks);
+// Caller pins the group. Sample both modes under one group lock, and
+// aggregate bandwidth counters over the live subtree. No heap allocation.
+[[nodiscard]] CgroupCpuStats cgroup_cpu_stats(Cgroup& group);
 // 设置组调度控制项；weight 对应 cpu.weight，shares 直接保持 Linux nice 表权重。
 [[nodiscard]] u64 cgroup_cpu_weight_value(const Cgroup* group);
 [[nodiscard]] i64 cgroup_cpu_weight_nice_value(const Cgroup* group);

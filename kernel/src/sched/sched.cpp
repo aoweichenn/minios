@@ -2542,15 +2542,17 @@ void on_timer_tick() {
     }
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
-        if (cur->cgroup) {
-            const auto delay = cur->cgroup->charge_tick(now_ticks);
+        const auto* const frame = cur->active_frame;
+        const auto user = frame && !(frame->sstatus & arch::MINIOS_ARCH_SSTATUS_SPP_MASK);
+        {
+            sync::IrqLockGuard membership(cur->cgroup_membership_lock);
+            auto* const owner = cur->cgroup ? cur->cgroup : proc::container::root_cgroup();
+            const auto delay = owner->charge_tick(now_ticks, user);
             if (delay) {
                 cur->throttle_until = now_ticks + delay;
                 pcpu.need_resched = true;
             }
         }
-        const auto* const frame = cur->active_frame;
-        const auto user = frame && !(frame->sstatus & arch::MINIOS_ARCH_SSTATUS_SPP_MASK);
         auto& ticks = user ? cur->user_ticks : cur->system_ticks;
         ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         if (cur->process) {

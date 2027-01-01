@@ -32950,6 +32950,27 @@ bool cgroup_read_stat_field(const char* path, const char* key, uint64_t& value) 
     return false;
 }
 
+// Read after the worker has exited. Linux rounds the three nanosecond
+// counters independently, whereas MiniOS publishes whole timer ticks.
+bool cgroup_cpu_time(const char* path, LabImageAddress& usage) {
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_TOTAL_KEY[] = "usage_usec";
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_USER_KEY[] = "user_usec";
+    constexpr char MINIOS_LAB_FS_CGROUP_CPU_SYSTEM_KEY[] = "system_usec";
+    LabImageAddress user = 0;
+    LabImageAddress system = 0;
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_CGROUP_CPU_TOTAL_KEY, usage) || !usage) {
+        return false;
+    }
+    if (!cgroup_read_stat_field(path, MINIOS_LAB_FS_CGROUP_CPU_USER_KEY, user) ||
+        !cgroup_read_stat_field(path, MINIOS_LAB_FS_CGROUP_CPU_SYSTEM_KEY, system)) {
+        return false;
+    }
+    if (user > usage || system > usage - user) {
+        return false;
+    }
+    return usage - user - system <= (running_minios() ? 0U : 1U);
+}
+
 bool cgroup_parse_pressure_point(const char* text, size_t length, size_t& pos, uint32_t& hundredths) {
     constexpr uint32_t MINIOS_LAB_FS_CGROUP_PRESSURE_MAX_HUNDREDTHS = 10000;
     constexpr uint32_t MINIOS_LAB_FS_CGROUP_PRESSURE_DECIMAL_BASE = 10;
@@ -37472,19 +37493,22 @@ int32_t cgroup_mount_child() {
     if (WEXITSTATUS(cpu_status) != 0) {
         return 72;
     }
-    uint64_t child_cpu_usage = 0;
-    uint64_t parent_cpu_usage = 0;
-    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_CHILD_STAT, "usage_usec", child_cpu_usage)) {
+    LabImageAddress child_cpu_usage = 0;
+    LabImageAddress parent_cpu_usage = 0;
+    if (!cgroup_cpu_time(MINIOS_LAB_FS_CGROUP_CPU_CHILD_STAT, child_cpu_usage) ||
+        !cgroup_cpu_time(MINIOS_LAB_FS_CGROUP_CPU_GROUP_STAT, parent_cpu_usage)) {
         return 73;
     }
-    if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_CPU_GROUP_STAT, "usage_usec", parent_cpu_usage)) {
-        return 73;
-    }
-    if (!child_cpu_usage || parent_cpu_usage < child_cpu_usage) {
+    if (parent_cpu_usage < child_cpu_usage) {
         return 74;
     }
     if (rmdir(MINIOS_LAB_FS_CGROUP_CPU_CHILD) != 0) {
         return 75;
+    }
+    LabImageAddress retained_cpu_usage = 0;
+    if (!cgroup_cpu_time(MINIOS_LAB_FS_CGROUP_CPU_GROUP_STAT, retained_cpu_usage) ||
+        retained_cpu_usage < parent_cpu_usage) {
+        return 74;
     }
     if (rmdir(MINIOS_LAB_FS_CGROUP_CPU_GROUP) != 0) {
         return 75;

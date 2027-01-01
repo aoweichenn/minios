@@ -270,12 +270,23 @@ u64 IoLimiter::reserve(const IoUsage& usage, u64 now_us) {
     return deadline;
 }
 
+namespace {
+void charge_cpu_time(Cgroup& owner, u64 ticks, bool user) {
+    // The task reference pins the immutable chain across migration and
+    // removal. Never reconstruct historical CPU time from live children.
+    for (auto* group = &owner; group; group = group->memory_parent) {
+        sync::IrqLockGuard guard(group->lock);
+        auto& counter = user ? group->cpu_user_ticks : group->cpu_system_ticks;
+        counter = pressure_add_saturating(counter, ticks);
+    }
+}
+}  // namespace
+
 bool Cgroup::account_cpu(u64 ticks) {
+    charge_cpu_time(*this, ticks, true);
     sync::IrqLockGuard g(this->lock);
     const auto remaining = UINT64_MAX - this->cpu_used_ticks;
     this->cpu_used_ticks += ticks < remaining ? ticks : remaining;
-    const auto total_remaining = UINT64_MAX - this->cpu_total_ticks;
-    this->cpu_total_ticks += ticks < total_remaining ? ticks : total_remaining;
     if (!this->cpu_quota_ticks) {
         return true;
     }
@@ -288,7 +299,8 @@ bool Cgroup::account_cpu(u64 ticks) {
     return true;
 }
 
-u64 Cgroup::charge_tick(u64 now) {
+u64 Cgroup::charge_tick(u64 now, bool user) {
+    charge_cpu_time(*this, 1, user);
     sync::IrqLockGuard guard(this->lock);
     const auto elapsed = now - this->period_start;
     if (elapsed >= this->cpu_period_ticks) {
@@ -313,9 +325,6 @@ u64 Cgroup::charge_tick(u64 now) {
         ++this->cpu_periods;
     }
     ++this->cpu_used_ticks;
-    if (this->cpu_total_ticks != UINT64_MAX) {
-        ++this->cpu_total_ticks;
-    }
     if (!this->cpu_quota_ticks) {
         return 0;
     }
@@ -462,7 +471,8 @@ void init() {
     g_root_cgroup.memory_swap_max_events = 0;
     g_root_cgroup.memory_swap_fail_events = 0;
     g_root_cgroup.cpu_used_ticks = 0;
-    g_root_cgroup.cpu_total_ticks = 0;
+    g_root_cgroup.cpu_user_ticks = 0;
+    g_root_cgroup.cpu_system_ticks = 0;
     g_root_cgroup.cpu_periods = 0;
     g_root_cgroup.cpu_throttles = 0;
     g_root_cgroup.cpu_nr_bursts = 0;
@@ -1787,34 +1797,31 @@ u64 saturating_add_u64(u64 left, u64 right) {
     return left + right;
 }
 
-void accumulate_cgroup_cpu_locked(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts,
-                                  u64& burst_ticks) {
+void accumulate_bandwidth_locked(Cgroup& group, CgroupCpuStats& stats) {
     {
-        sync::IrqLockGuard guard(group->lock);
-        total_ticks = saturating_add_u64(total_ticks, group->cpu_total_ticks);
-        periods = saturating_add_u64(periods, group->cpu_periods);
-        throttles = saturating_add_u64(throttles, group->cpu_throttles);
-        nr_bursts = saturating_add_u64(nr_bursts, group->cpu_nr_bursts);
-        burst_ticks = saturating_add_u64(burst_ticks, group->cpu_burst_ticks_used);
+        sync::IrqLockGuard guard(group.lock);
+        stats.periods = saturating_add_u64(stats.periods, group.cpu_periods);
+        stats.throttles = saturating_add_u64(stats.throttles, group.cpu_throttles);
+        stats.bursts = saturating_add_u64(stats.bursts, group.cpu_nr_bursts);
+        stats.burst_ticks = saturating_add_u64(stats.burst_ticks, group.cpu_burst_ticks_used);
     }
-    for (auto* link = group->children.next; link != &group->children; link = link->next) {
+    for (auto* link = group.children.next; link != &group.children; link = link->next) {
         auto* const child = lib::container_of(link, &Cgroup::child_link);
-        accumulate_cgroup_cpu_locked(child, total_ticks, periods, throttles, nr_bursts, burst_ticks);
+        accumulate_bandwidth_locked(*child, stats);
     }
 }
 }  // namespace
 
-void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks) {
-    total_ticks = 0;
-    periods = 0;
-    throttles = 0;
-    nr_bursts = 0;
-    burst_ticks = 0;
-    if (!group) {
-        return;
+CgroupCpuStats cgroup_cpu_stats(Cgroup& group) {
+    CgroupCpuStats stats{};
+    {
+        sync::IrqLockGuard guard(group.lock);
+        stats.user_ticks = group.cpu_user_ticks;
+        stats.system_ticks = group.cpu_system_ticks;
     }
     sync::IrqLockGuard registry(g_ct_lock);
-    accumulate_cgroup_cpu_locked(group, total_ticks, periods, throttles, nr_bursts, burst_ticks);
+    accumulate_bandwidth_locked(group, stats);
+    return stats;
 }
 
 namespace {

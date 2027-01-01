@@ -102,6 +102,8 @@ extern "C" [[noreturn]] void kmain(u64 hartid, paddr_t dtb_pa, u64 boot_stack_to
     proc::ipc::init();
 #ifdef MINIOS_FS_SQLITE_FAULT_TEST_ENABLED
     tests::check_sqlite_fault_mount();
+#elif defined(MINIOS_FS_SQLITE_STRESS_TEST_ENABLED)
+    tests::check_sqlite_stress();
 #endif
     proc::syscall::install_user_binaries();
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

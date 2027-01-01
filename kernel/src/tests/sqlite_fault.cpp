@@ -84,8 +84,8 @@ i32 run_sqlite_task(const char* const* args, usize count) {
         proc::elf::linux_stack(*space, image, args[0], args, count, count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
     KASSERT(sp, "sqlite-fault initial stack");
     space->linux_abi = true;
-    auto* const child = sched::spawn_user_task("sqlite-fault", space, image.entry_pc, sp, args, count, auxv,
-                                               abi::MINIOS_ABI_EXEC_AUXV_WORDS);
+    auto* const child =
+        sched::spawn_user_task("sqlite", space, image.entry_pc, sp, args, count, auxv, abi::MINIOS_ABI_EXEC_AUXV_WORDS);
     KASSERT(child, "sqlite-fault user task");
     return sched::wait_pid(child->pid);
 }
@@ -112,6 +112,16 @@ void verify_previous_transaction(const Cursor& cursor) {
 }
 
 }  // namespace
+
+[[noreturn]] void check_sqlite_stress() {
+    KASSERT(drivers::virtio_blk::is_real_virtio(), "sqlite-stress requires a VirtIO disk");
+    constexpr const char* MINIOS_TEST_SQLITE_STRESS_ARGUMENTS[] = {"/sqlite", "stress"};
+    const auto code = run_sqlite_task(MINIOS_TEST_SQLITE_STRESS_ARGUMENTS,
+                                      sizeof(MINIOS_TEST_SQLITE_STRESS_ARGUMENTS) / sizeof(const char*));
+    lib::kprintf("[sqlite-stress] exit=%d\n", code);
+    KASSERT(code == 0, "sqlite-stress failed");
+    sbi::shutdown();
+}
 
 [[noreturn]] void check_sqlite_fault_mount() {
     KASSERT(drivers::virtio_blk::is_real_virtio(), "sqlite-fault needs a persistent VirtIO disk");

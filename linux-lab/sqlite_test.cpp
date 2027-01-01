@@ -1,9 +1,11 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/wait.h>
@@ -23,6 +25,20 @@ constexpr int32_t MINIOS_LAB_SQLITE_LOCK_LENGTH = 10;
 constexpr int32_t MINIOS_LAB_SQLITE_WRITER_COUNT = 3;
 constexpr int32_t MINIOS_LAB_SQLITE_ROWS_PER_WRITER = 8;
 constexpr int32_t MINIOS_LAB_SQLITE_TOTAL_ROWS = MINIOS_LAB_SQLITE_WRITER_COUNT * MINIOS_LAB_SQLITE_ROWS_PER_WRITER;
+constexpr int32_t MINIOS_LAB_SQLITE_STRESS_ROUNDS = 8192;
+constexpr int32_t MINIOS_LAB_SQLITE_STRESS_CHECKPOINT_INTERVAL = 32;
+constexpr int32_t MINIOS_LAB_SQLITE_STRESS_COMMITS_PER_ROUND = 2;
+constexpr int32_t MINIOS_LAB_SQLITE_STRESS_FINAL_VALUE =
+    MINIOS_LAB_SQLITE_STRESS_ROUNDS * MINIOS_LAB_SQLITE_STRESS_COMMITS_PER_ROUND;
+constexpr size_t MINIOS_LAB_SQLITE_STRESS_PIPE_ENDS = 2;
+constexpr int32_t MINIOS_LAB_SQLITE_STRESS_ARGUMENT_COUNT = 2;
+constexpr size_t MINIOS_LAB_SQLITE_STRESS_REPORT_BYTES = 96;
+constexpr uint64_t MINIOS_LAB_SQLITE_STRESS_US_PER_SECOND = 1000000;
+constexpr uint64_t MINIOS_LAB_SQLITE_STRESS_NS_PER_US = 1000;
+constexpr char MINIOS_LAB_SQLITE_STRESS_BEGIN_SQL[] = "BEGIN IMMEDIATE;";
+constexpr char MINIOS_LAB_SQLITE_STRESS_UPDATE_SQL[] = "UPDATE kv SET v=v+1 WHERE k=1;";
+constexpr char MINIOS_LAB_SQLITE_STRESS_COMMIT_SQL[] = "COMMIT;";
+static_assert(MINIOS_LAB_SQLITE_STRESS_ROUNDS % MINIOS_LAB_SQLITE_STRESS_CHECKPOINT_INTERVAL == 0);
 
 int32_t report(const char* line) {
     const auto size = strlen(line);
@@ -797,7 +813,7 @@ int32_t fault_commit(int32_t value) {
     _exit(0);
 }
 
-int32_t fault_verify(int32_t max_value, int32_t expected_value) {
+int32_t verify_database(int32_t max_value, int32_t expected_value, const char* prefix) {
     sqlite3* db = nullptr;
     if (sqlite3_open(MINIOS_LAB_SQLITE_FAULT_DB_PATH, &db) != SQLITE_OK) {
         return 20;
@@ -830,7 +846,7 @@ int32_t fault_verify(int32_t max_value, int32_t expected_value) {
             line[used++] = *text++;
         }
     };
-    append("[sqlite-fault] verify value=");
+    append(prefix);
     char digits[16]{};
     size_t count = 0;
     auto magnitude = value;
@@ -845,6 +861,175 @@ int32_t fault_verify(int32_t max_value, int32_t expected_value) {
     (void)write(STDOUT_FILENO, line, used);
     sqlite3_close(db);
     return 0;
+}
+
+// Each process opens its own connection after fork. Closing the pipes on an
+// error releases a peer waiting at either end of the transaction handshake.
+struct StressConnection {
+    sqlite3* db = nullptr;
+    StressConnection() = default;
+    StressConnection(const StressConnection&) = delete;
+    StressConnection& operator=(const StressConnection&) = delete;
+    ~StressConnection() {
+        if (this->db) {
+            sqlite3_close(this->db);
+        }
+    }
+
+    bool open() {
+        if (sqlite3_open(MINIOS_LAB_SQLITE_FAULT_DB_PATH, &this->db) != SQLITE_OK) {
+            return false;
+        }
+        if (!exec_sql(this->db, "PRAGMA busy_timeout=0; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;")) {
+            return false;
+        }
+        return query_text(this->db, "PRAGMA journal_mode;", "wal");
+    }
+
+    bool matches(int32_t expected) const {
+        int32_t observed = 0;
+        return query_int(this->db, "SELECT v FROM kv WHERE k=1;", observed) && observed == expected;
+    }
+};
+
+bool stress_expect(int32_t fd, char expected) {
+    char token = 0;
+    return read(fd, &token, 1) == 1 && token == expected;
+}
+
+bool stress_time_us(uint64_t& result) {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return false;
+    }
+    result = static_cast<uint64_t>(now.tv_sec) * MINIOS_LAB_SQLITE_STRESS_US_PER_SECOND +
+             static_cast<uint64_t>(now.tv_nsec) / MINIOS_LAB_SQLITE_STRESS_NS_PER_US;
+    return true;
+}
+
+bool stress_contender(int32_t commands, int32_t replies) {
+    static uint64_t waits_us[MINIOS_LAB_SQLITE_STRESS_ROUNDS]{};
+    StressConnection connection;
+    if (!connection.open() || !write_all(replies, "r", 1)) {
+        return false;
+    }
+    for (int32_t round = 0; round < MINIOS_LAB_SQLITE_STRESS_ROUNDS; ++round) {
+        const auto previous = round * MINIOS_LAB_SQLITE_STRESS_COMMITS_PER_ROUND;
+        if (!stress_expect(commands, 'g') || !connection.matches(previous)) {
+            return false;
+        }
+        uint64_t start_us = 0;
+        if (!stress_time_us(start_us)) {
+            return false;
+        }
+        // The holder cannot commit until this connection observes SQLITE_BUSY.
+        if (sqlite3_exec(connection.db, MINIOS_LAB_SQLITE_STRESS_BEGIN_SQL, nullptr, nullptr, nullptr) != SQLITE_BUSY) {
+            return false;
+        }
+        if (!write_all(replies, "b", 1)) {
+            return false;
+        }
+        if (exec_sql_retry(connection.db, MINIOS_LAB_SQLITE_STRESS_BEGIN_SQL) != SQLITE_OK) {
+            return false;
+        }
+        uint64_t acquired_us = 0;
+        if (!stress_time_us(acquired_us) || acquired_us < start_us) {
+            return false;
+        }
+        waits_us[round] = acquired_us - start_us;
+        if (!connection.matches(previous + 1) || !exec_sql(connection.db, MINIOS_LAB_SQLITE_STRESS_UPDATE_SQL)) {
+            return false;
+        }
+        if (!exec_sql(connection.db, MINIOS_LAB_SQLITE_STRESS_COMMIT_SQL) || !write_all(replies, "c", 1)) {
+            return false;
+        }
+    }
+    if (!stress_expect(commands, 'd')) {
+        return false;
+    }
+    // Serial output is deliberately outside every timed section.
+    for (int32_t round = 0; round < MINIOS_LAB_SQLITE_STRESS_ROUNDS; ++round) {
+        char line[MINIOS_LAB_SQLITE_STRESS_REPORT_BYTES]{};
+        sqlite3_snprintf(sizeof(line), line, "[sqlite-stress] round=%" PRId32 " acquire_us=%" PRIu64 "\n", round,
+                         waits_us[round]);
+        if (!write_all(STDOUT_FILENO, line, strlen(line))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool stress_holder(int32_t commands, int32_t replies) {
+    StressConnection connection;
+    if (!stress_expect(replies, 'r') || !connection.open()) {
+        return false;
+    }
+    for (int32_t round = 1; round <= MINIOS_LAB_SQLITE_STRESS_ROUNDS; ++round) {
+        if (!exec_sql(connection.db, MINIOS_LAB_SQLITE_STRESS_BEGIN_SQL) ||
+            !exec_sql(connection.db, MINIOS_LAB_SQLITE_STRESS_UPDATE_SQL)) {
+            return false;
+        }
+        if (!write_all(commands, "g", 1) || !stress_expect(replies, 'b')) {
+            return false;
+        }
+        if (!exec_sql(connection.db, MINIOS_LAB_SQLITE_STRESS_COMMIT_SQL) || !stress_expect(replies, 'c')) {
+            return false;
+        }
+        if (!connection.matches(round * MINIOS_LAB_SQLITE_STRESS_COMMITS_PER_ROUND)) {
+            return false;
+        }
+        if (round % MINIOS_LAB_SQLITE_STRESS_CHECKPOINT_INTERVAL == 0) {
+            int32_t pages = -1;
+            int32_t copied = -1;
+            const auto rc =
+                sqlite3_wal_checkpoint_v2(connection.db, "main", SQLITE_CHECKPOINT_TRUNCATE, &pages, &copied);
+            if (rc != SQLITE_OK) {
+                return false;
+            }
+            if (pages != 0 || copied != 0) {
+                return false;
+            }
+        }
+    }
+    return write_all(commands, "d", 1);
+}
+
+int32_t run_stress_mode() {
+    if (fault_init_database() != 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        return 1;
+    }
+    int32_t commands[MINIOS_LAB_SQLITE_STRESS_PIPE_ENDS]{};
+    int32_t replies[MINIOS_LAB_SQLITE_STRESS_PIPE_ENDS]{};
+    if (pipe(commands) != 0) {
+        return 1;
+    }
+    if (pipe(replies) != 0) {
+        close(commands[0]);
+        close(commands[1]);
+        return 1;
+    }
+    const auto child = fork();
+    if (child == 0) {
+        close(commands[1]);
+        close(replies[0]);
+        const auto ok = stress_contender(commands[0], replies[1]);
+        close(commands[0]);
+        close(replies[1]);
+        _exit(ok ? 0 : 1);
+    }
+    close(commands[0]);
+    close(replies[1]);
+    const auto ok = child > 0 && stress_holder(commands[1], replies[0]);
+    close(commands[1]);
+    close(replies[0]);
+    if (child < 0 || !wait_ok(child)) {
+        return 2;
+    }
+    if (!ok) {
+        return 3;
+    }
+    return verify_database(MINIOS_LAB_SQLITE_STRESS_FINAL_VALUE, MINIOS_LAB_SQLITE_STRESS_FINAL_VALUE,
+                           "[sqlite-stress] verify value=");
 }
 
 int32_t run_fault_mode(int32_t argc, char** argv) {
@@ -867,13 +1052,16 @@ int32_t run_fault_mode(int32_t argc, char** argv) {
         if (parse_fault_int(argv[3], max_value) != 0 || parse_fault_int(argv[4], expected_value) != 0) {
             return 31;
         }
-        return fault_verify(max_value, expected_value);
+        return verify_database(max_value, expected_value, "[sqlite-fault] verify value=");
     }
     return 32;
 }
 }  // namespace
 
 int main(int32_t argc, char** argv) {
+    if (argc == MINIOS_LAB_SQLITE_STRESS_ARGUMENT_COUNT && !strcmp(argv[1], "stress")) {
+        return run_stress_mode();
+    }
     if (argc >= 2 && !strcmp(argv[1], "fault")) {
         return run_fault_mode(argc, argv);
     }

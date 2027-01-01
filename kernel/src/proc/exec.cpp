@@ -583,6 +583,9 @@ public:
             const auto name_bytes = task.mm->linux_abi ? sched::MINIOS_SCHED_TASK_COMM_BYTES : sizeof(task.name);
             strncpy(task.name, path_basename(path), name_bytes - 1);
             memset(frame.regs, 0, sizeof(frame.regs));
+            // A stop in the new image must not expose the old exec arguments.
+            frame.original_a0 = 0;
+            frame.scause = 0;
             frame.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = this->image_.user_sp;
             frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = count;
             frame.regs[arch::MINIOS_ARCH_ECALL_SECOND_ARGUMENT] = this->image_.user_sp;

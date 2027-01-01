@@ -1,3 +1,4 @@
+#include <arch/csr.hpp>
 #include <arch/ecall.hpp>
 #include <arch/trap.hpp>
 #include <fs/keyring.hpp>
@@ -15,6 +16,43 @@
 namespace sched {
 i32 Task::oom_adjustment() const {
     return this->process ? this->process->oom_score_adj.load() : 0;
+}
+
+SyscallSnapshot Task::syscall_snapshot() const {
+    SyscallSnapshot result{};
+    sync::IrqLockGuard state(this->state_lock);
+    if (this != current()) {
+        if (this->on_cpu.load() || this->ptrace_busy) {
+            return result;
+        }
+        if (this->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+            result.running = false;
+            return result;
+        }
+        if (this->state != TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) {
+            return result;
+        }
+    }
+    // The switch-out publishes on_cpu=false after leaving the kernel
+    // stack. Switch-in and wakeup both require state_lock. Never expose
+    // an interrupted supervisor's registers, including nested interrupts.
+    const auto* const frame = this->active_frame;
+    if (!frame || (frame->sstatus & arch::MINIOS_ARCH_SSTATUS_SPP_MASK)) {
+        return result;
+    }
+    result.running = false;
+    result.instruction_pointer = frame->sepc;
+    result.stack_pointer = frame->regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER];
+    if (frame->scause == arch::MINIOS_ARCH_EXC_ECALL_USER_CODE) {
+        result.number = static_cast<i32>(frame->regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER]);
+        result.arguments[0] = frame->original_a0;
+        static_assert(arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT + MINIOS_SCHED_SYSCALL_ARGUMENT_COUNT - 1 ==
+                      arch::MINIOS_ARCH_ECALL_SIXTH_ARGUMENT);
+        for (usize i = 1; i < MINIOS_SCHED_SYSCALL_ARGUMENT_COUNT; ++i) {
+            result.arguments[i] = frame->regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT + i];
+        }
+    }
+    return result;
 }
 
 ResourceUsage Task::resource_usage() const {
@@ -3287,6 +3325,7 @@ extern "C" void ptrace_fork_return(arch::trap::TrapFrame* frame) {
     if (task->oom_killed.load()) {
         sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
     }
+    task->active_frame = nullptr;
 }
 
 namespace proc::ptrace {

@@ -1,4 +1,5 @@
 #include <arch/csr.hpp>
+#include <arch/ecall.hpp>
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
@@ -129,6 +130,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     arch::trap::TrapFrame* const previous_frame = dispatch_task ? dispatch_task->active_frame : nullptr;
     if (dispatch_task) {
         dispatch_task->active_frame = tf;
+    }
+    if (tf->scause == MINIOS_ARCH_EXC_ECALL_USER_CODE) {
+        tf->original_a0 = tf->regs[MINIOS_ARCH_ECALL_FIRST_ARGUMENT];
     }
 
     bool is_irq = (tf->scause & MINIOS_ARCH_SCAUSE_INTERRUPT_MASK) != 0;

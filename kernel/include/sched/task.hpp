@@ -140,6 +140,15 @@ struct ScheduleStats {
     }
 };
 
+constexpr usize MINIOS_SCHED_SYSCALL_ARGUMENT_COUNT = 6;
+struct SyscallSnapshot {
+    bool running = true;
+    i32 number = -1;
+    u64 arguments[MINIOS_SCHED_SYSCALL_ARGUMENT_COUNT]{};
+    u64 stack_pointer = 0;
+    u64 instruction_pointer = 0;
+};
+
 // One thread, a whole thread group, or the sum of waited-for children.
 struct ResourceUsage {
     u64 minor_faults = 0;
@@ -235,6 +244,10 @@ struct Task {
     // Borrow a live or unreaped task. O(1), takes state and I/O locks
     // separately; never locks an address space or allocates memory.
     [[nodiscard]] ResourceUsage resource_usage() const;
+    // Registry held after access checks, or unpublished task. O(1), no allocation. Only
+    // inspect an inactive remote stack under state_lock. Running tasks
+    // yield no register values; non-ecall traps report a negative number.
+    [[nodiscard]] SyscallSnapshot syscall_snapshot() const;
     u64 start_tick = 0;
     u64 wake_tick = 0;
     u64 psi_ready_since_us = 0;  // 进入运行队列时的单调时间，用于 CPU PSI some 统计。

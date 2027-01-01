@@ -14,7 +14,7 @@ namespace arch::trap {
 //   sepc        : offset 264 (33 * 8)
 //   stval       : offset 272 (34 * 8)
 //   scause      : offset 280 (35 * 8)
-// 第 20 课增加完整浮点寄存器组、控制字和对齐填充。
+// The final alignment word holds the original a0 on user ecalls.
 struct TrapFrame {
     u64 regs[MINIOS_ARCH_TRAP_REGISTER_COUNT];
     u64 sstatus;
@@ -23,7 +23,7 @@ struct TrapFrame {
     u64 scause;
     u64 fp[MINIOS_ARCH_TRAP_REGISTER_COUNT];
     u64 fcsr;
-    u64 padding;
+    u64 original_a0;
 };
 
 static_assert(sizeof(u64) == MINIOS_ARCH_TRAP_REGISTER_BYTES);

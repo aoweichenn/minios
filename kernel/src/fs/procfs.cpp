@@ -111,9 +111,11 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_CHILDREN_KIND = 88,
     MINIOS_FS_PROCFS_OOM_ADJ_KIND = 89,
     MINIOS_FS_PROCFS_PERSONALITY_KIND = 90,
+    MINIOS_FS_PROCFS_SYSCALL_KIND = 91,
 };
 
 constexpr char MINIOS_FS_PROCFS_PERSONALITY_NAME[] = "personality";
+constexpr char MINIOS_FS_PROCFS_SYSCALL_NAME[] = "syscall";
 constexpr u32 MINIOS_FS_PROCFS_OWNER_READ_MODE = 0400;
 constexpr char MINIOS_FS_PROCFS_OOM_LEGACY_NAME[] = "oom_adj";
 constexpr i32 MINIOS_FS_PROCFS_OOM_LEGACY_MAX = 15;
@@ -1079,7 +1081,31 @@ usize render_locks(char* tmp, usize capacity) {
     return used;
 }
 
+usize render_syscall(char* tmp, usize capacity, ProcTarget& query) {
+    constexpr char MINIOS_FS_PROCFS_SYSCALL_RUNNING[] = "running\n";
+    constexpr char MINIOS_FS_PROCFS_SYSCALL_TRAP_FORMAT[] = "%d 0x%lx 0x%lx\n";
+    constexpr char MINIOS_FS_PROCFS_SYSCALL_CALL_FORMAT[] = "%d 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx\n";
+    sched::SyscallSnapshot state{};
+    query.visit_trace([&](const sched::Task& task) { state = task.syscall_snapshot(); });
+    if (query.error || !query.found) {
+        return 0;
+    }
+    if (state.running) {
+        return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SYSCALL_RUNNING);
+    }
+    if (state.number < 0) {
+        return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SYSCALL_TRAP_FORMAT, state.number, state.stack_pointer,
+                              state.instruction_pointer);
+    }
+    const auto& [first, second, third, fourth, fifth, sixth] = state.arguments;
+    return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_SYSCALL_CALL_FORMAT, state.number, first, second, third,
+                          fourth, fifth, sixth, state.stack_pointer, state.instruction_pointer);
+}
+
 usize render_snapshot(ProcEntryKind kind, char* tmp, ProcTarget& query, u32 aux) {
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SYSCALL_KIND) {
+        return render_syscall(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, query);
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND) {
         constexpr char MINIOS_FS_PROCFS_PERSONALITY_FORMAT[] = "%08x\n";
         usize length = 0;
@@ -2118,7 +2144,9 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->fops = writable_proc_kind(kind) ? &MINIOS_FS_PROCFS_WRITABLE_FILE_OPS : &MINIOS_FS_PROCFS_FILE_OPS;
     const auto comm = kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
     const auto auxv = kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
-    const auto restricted = auxv || kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND;
+    const auto trace = kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND ||
+                       kind == ProcEntryKind::MINIOS_FS_PROCFS_SYSCALL_KIND;
+    const auto restricted = auxv || trace;
     if (comm) {
         ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
         ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;
@@ -3028,6 +3056,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
     } else if (strcmp(name, MINIOS_FS_PROCFS_PERSONALITY_NAME) == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND;
+    } else if (strcmp(name, MINIOS_FS_PROCFS_SYSCALL_NAME) == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_SYSCALL_KIND;
     } else if (strcmp(name, "timens_offsets") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
     } else if (strcmp(name, "cgroup") == 0) {
@@ -3128,6 +3158,7 @@ isize proc_pid_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize s
                                  "wchan",
                                  "auxv",
                                  MINIOS_FS_PROCFS_PERSONALITY_NAME,
+                                 MINIOS_FS_PROCFS_SYSCALL_NAME,
                                  "cwd",
                                  "root",
                                  "exe",

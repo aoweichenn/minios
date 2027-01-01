@@ -227,6 +227,8 @@ MiniFS 缓存页在每轮首次写脏时记录所属组。即使写入者已经�
 
 ### 进程与线程目录（待验证）
 
+`/proc/<pid>/syscall` 和线程目录的 `syscall` 按 `PTRACE_MODE_ATTACH_FSCREDS` 检查，模式 `0400`。正文是十进制调用号、六个 `0x` 十六进制参数、用户 SP 和 PC，空格分隔、换行结束。非系统调用陷阱只显示 `-1`、SP、PC。无法稳定取样时输出 `running` 和换行。短读沿用同一快照。
+
 `personality(92)` 取参数低 32 位，`0xffffffff` 只查询，其他值写入调用线程，返回原值。`/proc/<pid>/personality` 和 `/proc/<pid>/task/<tid>/personality` 输出八位小写十六进制数和换行。文件模式为 `0400`，生成快照时按 `PTRACE_MODE_ATTACH_FSCREDS` 检查，拒绝返回 `EPERM`；exec 提交期间返回 `EAGAIN`。`UNAME26` 使 `uname.release` 返回 `2.6.72-minios`。
 
 `prctl(PR_SET_MM, PR_SET_MM_AUXV, addr, len, 0)` 需要初始用户命名空间的 `CAP_SYS_RESOURCE`，权限不足返回 `EPERM`。长度为 0 时不访问地址，超过 528 字节或第五参数非零返回 `EINVAL`，复制失败返回 `EFAULT`。按字节覆盖前缀，保留其余内容，最后一对字固定为零。`PR_GET_AUXV` 仍返回 528，按缓冲区容量截断复制；`/proc/<pid>/auxv` 和 ELF `NT_AUXV` 只输出到首个 `AT_NULL`（含该项）。

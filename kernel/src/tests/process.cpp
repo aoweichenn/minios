@@ -1,7 +1,9 @@
 #include <arch/csr.hpp>
+#include <arch/ecall.hpp>
 #include <arch/trap.hpp>
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
@@ -228,7 +230,43 @@ void test_sparse_8mib() {
     mm::mm_destroy(space);
 }
 
+namespace {
+void check_syscall_snapshot() {
+    constexpr u64 MINIOS_PROC_TEST_SYSCALL_READ_NUMBER = 63;
+    constexpr u64 MINIOS_PROC_TEST_SYSCALL_ORIGINAL_FD = 17;
+    lib::ScopedOwner<sched::Task> task(new sched::Task());
+    KASSERT(task, "syscall snapshot task");
+    arch::trap::TrapFrame frame{};
+    frame.sepc = mm::MINIOS_MM_USER_SPACE_START;
+    frame.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = mm::MINIOS_MM_USER_STACK_TOP;
+    task->active_frame = &frame;
+    KASSERT(task->syscall_snapshot().running, "runnable stack was sampled");
+    task->state = sched::TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE;
+    task->on_cpu.store(true);
+    KASSERT(task->syscall_snapshot().running, "switching stack was sampled");
+    task->on_cpu.store(false);
+    frame.sstatus = arch::MINIOS_ARCH_SSTATUS_SPP_MASK;
+    const auto supervisor = task->syscall_snapshot();
+    KASSERT(supervisor.running && !supervisor.instruction_pointer, "supervisor register exposure");
+    frame.sstatus = 0;
+    frame.scause = arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE;
+    const auto fault = task->syscall_snapshot();
+    KASSERT(!fault.running && fault.number == -1, "non-syscall trap number");
+    KASSERT(fault.stack_pointer == mm::MINIOS_MM_USER_STACK_TOP && fault.instruction_pointer == frame.sepc,
+            "fault stack and instruction pointer");
+    frame.scause = arch::MINIOS_ARCH_EXC_ECALL_USER_CODE;
+    frame.regs[arch::MINIOS_ARCH_ECALL_NUMBER_REGISTER] = MINIOS_PROC_TEST_SYSCALL_READ_NUMBER;
+    frame.original_a0 = MINIOS_PROC_TEST_SYSCALL_ORIGINAL_FD;
+    frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = 1;
+    const auto blocked = task->syscall_snapshot();
+    KASSERT(blocked.number == MINIOS_PROC_TEST_SYSCALL_READ_NUMBER, "inactive syscall number");
+    KASSERT(blocked.arguments[0] == MINIOS_PROC_TEST_SYSCALL_ORIGINAL_FD, "syscall result replaced argument");
+    task->active_frame = nullptr;
+}
+}  // namespace
+
 void check_process() {
+    check_syscall_snapshot();
     test_sparse_8mib();
 #ifdef MINIOS_MM_VMA_BENCH_ENABLED
     test_vma_costs();

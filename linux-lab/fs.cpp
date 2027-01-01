@@ -12483,7 +12483,107 @@ int32_t procinfo_dumpable() {
     return 0;
 }
 
+constexpr auto MINIOS_LAB_FS_SYSCALL_VIEW_BYTES = 192U;
+constexpr auto MINIOS_LAB_FS_SYSCALL_PROBE_ARG4 = UINT64_C(0x1abcd);
+constexpr auto MINIOS_LAB_FS_SYSCALL_PROBE_ARG5 = UINT64_C(0x200000012);
+constexpr auto MINIOS_LAB_FS_SYSCALL_PROBE_ARG6 = UINT64_C(0xabcdef);
+constexpr char MINIOS_LAB_FS_SYSCALL_SELF_PATH[] = "/proc/thread-self/syscall";
+constexpr char MINIOS_LAB_FS_SYSCALL_PROC_SUFFIX[] = "/syscall";
+constexpr char MINIOS_LAB_FS_SYSCALL_RUNNING_LINE[] = "running\n";
+
+auto probe_read(decltype(STDIN_FILENO) fd, char* byte) {
+    return syscall(SYS_read, fd, byte, 1, MINIOS_LAB_FS_SYSCALL_PROBE_ARG4, MINIOS_LAB_FS_SYSCALL_PROBE_ARG5,
+                   MINIOS_LAB_FS_SYSCALL_PROBE_ARG6);
+}
+
+bool parse_syscall_register(char*& text, char separator, decltype(LabCloneArgs::flags)& word) {
+    constexpr char MINIOS_LAB_FS_SYSCALL_HEX_PREFIX[] = "0x";
+    constexpr auto MINIOS_LAB_FS_SYSCALL_HEX_DIGITS = 16U;
+    if (strncmp(text, MINIOS_LAB_FS_SYSCALL_HEX_PREFIX, sizeof(MINIOS_LAB_FS_SYSCALL_HEX_PREFIX) - 1)) {
+        return false;
+    }
+    text += sizeof(MINIOS_LAB_FS_SYSCALL_HEX_PREFIX) - 1;
+    auto* const end = strchr(text, separator);
+    if (!end || end - text > MINIOS_LAB_FS_SYSCALL_HEX_DIGITS) {
+        return false;
+    }
+    *end = 0;
+    const auto parsed = parse_status_hex(text, word);
+    text = end + 1;
+    return parsed;
+}
+
+bool matches_probe_read(char* text, decltype(STDIN_FILENO) fd, const char* byte) {
+    constexpr char MINIOS_LAB_FS_SYSCALL_READ_PREFIX[] = "63 ";
+    constexpr char MINIOS_LAB_FS_SYSCALL_SEPARATOR = ' ';
+    constexpr char MINIOS_LAB_FS_SYSCALL_END = '\n';
+    if (strncmp(text, MINIOS_LAB_FS_SYSCALL_READ_PREFIX, sizeof(MINIOS_LAB_FS_SYSCALL_READ_PREFIX) - 1)) {
+        return false;
+    }
+    text += sizeof(MINIOS_LAB_FS_SYSCALL_READ_PREFIX) - 1;
+    using Word = decltype(LabCloneArgs::flags);
+    const Word expected[] = {static_cast<Word>(fd),
+                             reinterpret_cast<Word>(byte),
+                             1,
+                             MINIOS_LAB_FS_SYSCALL_PROBE_ARG4,
+                             MINIOS_LAB_FS_SYSCALL_PROBE_ARG5,
+                             MINIOS_LAB_FS_SYSCALL_PROBE_ARG6};
+    for (const auto argument : expected) {
+        Word word = 0;
+        if (!parse_syscall_register(text, MINIOS_LAB_FS_SYSCALL_SEPARATOR, word) || word != argument) {
+            return false;
+        }
+    }
+    Word sp = 0;
+    Word pc = 0;
+    if (!parse_syscall_register(text, MINIOS_LAB_FS_SYSCALL_SEPARATOR, sp) ||
+        !parse_syscall_register(text, MINIOS_LAB_FS_SYSCALL_END, pc)) {
+        return false;
+    }
+    return !*text && (sp && pc);
+}
+
+bool syscall_view_self() {
+    const auto fd = open(MINIOS_LAB_FS_SYSCALL_SELF_PATH, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_SYSCALL_VIEW_BYTES]{};
+    const auto first = probe_read(fd, text);
+    const auto remaining = read(fd, text + 1, sizeof(text) - 1);
+    close(fd);
+    if (first != 1 || remaining <= 0) {
+        return false;
+    }
+    return matches_probe_read(text, fd, text);
+}
+
+bool syscall_view_blocked(pid_t child, decltype(STDIN_FILENO) fd, const char* byte) {
+    constexpr auto MINIOS_LAB_FS_SYSCALL_PATH_BYTES = 64U;
+    constexpr auto MINIOS_LAB_FS_SYSCALL_SAMPLE_ATTEMPTS = 128U;
+    char path[MINIOS_LAB_FS_SYSCALL_PATH_BYTES]{};
+    if (!format_pid_subpath(path, sizeof(path), child, MINIOS_LAB_FS_SYSCALL_PROC_SUFFIX)) {
+        return false;
+    }
+    for (auto i = 0U; i < MINIOS_LAB_FS_SYSCALL_SAMPLE_ATTEMPTS; ++i) {
+        char text[MINIOS_LAB_FS_SYSCALL_VIEW_BYTES]{};
+        decltype(sizeof(text)) length = 0;
+        if (!read_status_text(path, text, sizeof(text), length)) {
+            return false;
+        }
+        if (strcmp(text, MINIOS_LAB_FS_SYSCALL_RUNNING_LINE)) {
+            return matches_probe_read(text, fd, byte);
+        }
+        sched_yield();
+    }
+    return false;
+}
+
 int32_t procinfo_wchan() {
+    if (!syscall_view_self()) {
+        constexpr auto MINIOS_LAB_FS_SYSCALL_SELF_ERROR = 12;
+        return MINIOS_LAB_FS_SYSCALL_SELF_ERROR;
+    }
     char self_wchan[64]{};
     size_t self_length = 0;
     if (!read_status_text("/proc/self/wchan", self_wchan, sizeof(self_wchan), self_length)) {
@@ -12502,6 +12602,7 @@ int32_t procinfo_wchan() {
         close(ready[1]);
         return 3;
     }
+    char input = 0;
     const auto child = fork();
     if (child < 0) {
         close(ready[0]);
@@ -12517,9 +12618,7 @@ int32_t procinfo_wchan() {
         if (write(ready[1], &ready_byte, 1) != 1) {
             _exit(1);
         }
-        char input = 0;
-        (void)read(block[0], &input, 1);
-        _exit(0);
+        _exit(probe_read(block[0], &input) == 1 ? 0 : 1);
     }
     close(ready[1]);
     close(block[0]);
@@ -12547,6 +12646,7 @@ int32_t procinfo_wchan() {
         }
         wait_monotonic_ns(1000000);
     }
+    const auto sampled = observed && syscall_view_blocked(child, block[0], &input);
     const char wake_byte = 'w';
     const auto wrote = write(block[1], &wake_byte, 1);
     close(block[1]);
@@ -12561,6 +12661,10 @@ int32_t procinfo_wchan() {
     }
     if (!observed) {
         return 9;
+    }
+    if (!sampled) {
+        constexpr auto MINIOS_LAB_FS_SYSCALL_BLOCKED_ERROR = 13;
+        return MINIOS_LAB_FS_SYSCALL_BLOCKED_ERROR;
     }
     const auto length = strlen(wchan);
     if (length < 1) {

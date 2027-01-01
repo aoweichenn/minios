@@ -93,6 +93,8 @@ struct IpcShmSegment {
     u32 pending_attaches = 0;  // Pins the slot while shmat drops the namespace lock.
     IpcNamespace* owner = nullptr;
     usize attachments = 0;
+    userns::UserNamespace* locker_ns = nullptr;
+    u32 locker_uid = 0;
     fs::File* file = nullptr;
 
     // Borrow the segment under its IPC namespace lock. The status flags
@@ -108,6 +110,11 @@ struct IpcShmSegment {
     // Both take the IPC lock. Final close may destroy the bounded namespace.
     void open_mapping();
     void close_mapping(bool record_detach);
+    // After authorization, under owner->lock. Charge the real UID and all
+    // ancestor users in a bounded table. No allocation; failure preserves
+    // existing usage. Unlock returns the original charge regardless of caller.
+    [[nodiscard]] bool lock_memory(const sched::Process& caller, u64 limit_bytes);
+    void unlock_memory();
     // No allocation or I/O. Scans the segment's bounded tmpfs offsets.
     [[nodiscard]] usize resident_pages() const;
 };

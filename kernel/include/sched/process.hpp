@@ -185,6 +185,12 @@ private:
     u64 namespaces_[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};
 };
 
+constexpr u64 MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES = 8ULL << 20;
+struct MemoryLockLimits {
+    u64 soft_bytes = MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES;
+    u64 hard_bytes = MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES;
+};
+
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
 // 只在生成进程时分配，发送信号和通知父进程不分配。
 struct Process {
@@ -218,6 +224,14 @@ struct Process {
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
     lib::Atomic<u32> active_core_dumps{0};
+    // Readers snapshot the pair together, including fork and procfs. Never
+    // hold this lock while copying to user memory or entering IPC.
+    mutable sync::IrqSpinLock memlock_lock{};
+    MemoryLockLimits memlock{};
+    [[nodiscard]] MemoryLockLimits memory_lock_limits() const {
+        sync::IrqLockGuard guard(this->memlock_lock);
+        return this->memlock;
+    }
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};
     lib::Atomic<u64> cpu_ticks{0};

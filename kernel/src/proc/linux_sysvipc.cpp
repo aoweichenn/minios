@@ -1,5 +1,4 @@
 #include <arch/timer.hpp>
-#include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/new.hpp>
 #include <lib/string.hpp>
@@ -1323,6 +1322,8 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
     }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND ||
         normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_UNLOCK_COMMAND) {
+        const auto locking = normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND;
+        const auto limit = process.memory_lock_limits().soft_bytes;
         sync::IrqLockGuard guard(ns->lock);
         auto* const segment = find_shm_segment_locked(*ns, shmid);
         if (!segment) {
@@ -1330,9 +1331,17 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
         }
         const auto allowed = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK);
         if (!allowed) {
-            return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
+            if (process.euid != segment->uid && process.euid != segment->cuid) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
+            }
+            if (locking && !limit) {
+                return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
+            }
         }
-        fs::page_cache::set_shm_locked(*segment->file->inode, normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND);
+        if (locking) {
+            return segment->lock_memory(process, limit) ? 0 : MINIOS_PROC_LINUX_SYSVIPC_ENOMEM_CODE;
+        }
+        segment->unlock_memory();
         return 0;
     }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_STAT_COMMAND) {

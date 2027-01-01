@@ -278,7 +278,8 @@ i64 write_map(UserNamespace* target, const sched::Process& writer, MapKind kind,
 
 }  // namespace
 
-UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool parent_could_setfcap) {
+UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool parent_could_setfcap,
+                      u64 parent_memlock_bytes) {
     if (parent && parent->level >= 32) {
         return nullptr;
     }
@@ -295,6 +296,7 @@ UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool 
     }
     ns->owner_uid = owner_uid;
     ns->owner_gid = owner_gid;
+    ns->parent_memlock_bytes = parent_memlock_bytes;
     ns->parent_could_setfcap = parent_could_setfcap;
     ns->id = g_next_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     strncpy(ns->name, "user", sizeof(ns->name) - 1);

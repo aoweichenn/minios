@@ -1303,6 +1303,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
+                process.memlock = parent->memory_lock_limits();
                 if (!new_pid_namespace) {
                     process.child_pid_ns = parent->child_pid_ns;
                     proc::container::get_pid_ns(process.child_pid_ns);
@@ -1509,7 +1510,8 @@ u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
         }
         auto& process = *parent->process;
         const auto can_setfcap = (process.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
-        namespace_created = proc::userns::create(process.user_ns, process.euid, process.egid, can_setfcap);
+        namespace_created = proc::userns::create(process.user_ns, process.euid, process.egid, can_setfcap,
+                                                 process.memory_lock_limits().soft_bytes);
         if (!namespace_created) {
             detail::reap_child(child);
             return 0;

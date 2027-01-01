@@ -1,4 +1,5 @@
 #include <arch/timer.hpp>
+#include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
@@ -7,6 +8,109 @@
 #include <sched/sched.hpp>
 
 namespace proc {
+namespace {
+constexpr usize MINIOS_PROC_IPC_MEMLOCK_ACCOUNT_LIMIT = 128;
+struct LockAccount {
+    const userns::UserNamespace* ns = nullptr;
+    u32 uid = 0;
+    u64 bytes = 0;
+};
+
+sync::IrqSpinLock g_memlock_lock;
+LockAccount g_memlock_accounts[MINIOS_PROC_IPC_MEMLOCK_ACCOUNT_LIMIT]{};
+
+// Namespace identity is pinned by the charging segment, including parents.
+LockAccount* find_lock_account(const userns::UserNamespace* ns, u32 uid) {
+    LockAccount* empty = nullptr;
+    for (auto& account : g_memlock_accounts) {
+        if (!account.bytes) {
+            empty = &account;
+        } else if (account.ns == ns && account.uid == uid) {
+            return &account;
+        }
+    }
+    return empty;
+}
+
+void release_lock_accounts(const userns::UserNamespace* ns, u32 uid, u64 bytes, usize count) {
+    while (count) {
+        auto* const account = find_lock_account(ns, uid);
+        KASSERT(account && account->bytes >= bytes, "shared memory lock accounting underflow");
+        account->bytes -= bytes;
+        if (!account->bytes) {
+            *account = {};
+        }
+        if (!ns) {
+            break;
+        }
+        uid = ns->owner_uid;
+        ns = ns->parent;
+        --count;
+    }
+}
+
+bool charge_lock_accounts(const userns::UserNamespace* leaf, u32 real_uid, u64 bytes, u64 limit_bytes,
+                          bool privileged) {
+    const auto* ns = leaf;
+    auto uid = real_uid;
+    usize charged = 0;
+    sync::IrqLockGuard guard(g_memlock_lock);
+    for (;;) {
+        auto* const account = find_lock_account(ns, uid);
+        const auto fits = account && bytes <= UINT64_MAX - account->bytes;
+        const auto allowed = fits && (privileged || account->bytes + bytes <= limit_bytes);
+        if (!allowed) {
+            release_lock_accounts(leaf, real_uid, bytes, charged);
+            return false;
+        }
+        account->ns = ns;
+        account->uid = uid;
+        account->bytes += bytes;
+        ++charged;
+        if (!ns) {
+            return true;
+        }
+        limit_bytes = ns->parent_memlock_bytes;
+        uid = ns->owner_uid;
+        ns = ns->parent;
+    }
+}
+}  // namespace
+
+bool IpcShmSegment::lock_memory(const sched::Process& caller, u64 limit_bytes) {
+    auto& inode = *this->file->inode;
+    if (inode.shm_locked) {
+        return true;
+    }
+    const auto privileged = userns::capable(caller, nullptr, userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK);
+    const auto uid = caller.uid;
+    auto* const ns = caller.user_ns;
+    if (!charge_lock_accounts(ns, uid, this->mapping_bytes, limit_bytes, privileged)) {
+        return false;
+    }
+    this->locker_uid = uid;
+    this->locker_ns = ns;
+    userns::get(this->locker_ns);
+    fs::page_cache::set_shm_locked(inode, true);
+    return true;
+}
+
+void IpcShmSegment::unlock_memory() {
+    auto& inode = *this->file->inode;
+    if (!inode.shm_locked) {
+        return;
+    }
+    fs::page_cache::set_shm_locked(inode, false);
+    {
+        sync::IrqLockGuard guard(g_memlock_lock);
+        release_lock_accounts(this->locker_ns, this->locker_uid, this->mapping_bytes,
+                              MINIOS_PROC_IPC_MEMLOCK_ACCOUNT_LIMIT);
+    }
+    userns::put(this->locker_ns);
+    this->locker_ns = nullptr;
+    this->locker_uid = 0;
+}
+
 u32 IpcShmSegment::status_mode() const {
     constexpr u32 MINIOS_PROC_IPC_SHM_DEST_MODE = 01000;
     constexpr u32 MINIOS_PROC_IPC_SHM_LOCKED_MODE = 02000;
@@ -22,6 +126,7 @@ fs::File* IpcShmSegment::retire_locked() {
     if (this->attachments) {
         return nullptr;
     }
+    this->unlock_memory();
     auto* const retired = this->file;
     retired->inode->shm_owner = nullptr;
     *this = {};
@@ -109,6 +214,7 @@ void put(IpcNamespace* ns) {
     for (auto& segment : ns->shm_segments) {
         if (segment.used && segment.file) {
             KASSERT(!segment.attachments && !segment.pending_attaches, "destroying a pinned shared segment");
+            segment.unlock_memory();
             segment.file->inode->shm_owner = nullptr;
             fs::close(segment.file);
             segment.file = nullptr;

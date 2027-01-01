@@ -23624,6 +23624,97 @@ bool ipc_message_selection(decltype(STDIN_FILENO) queue) {
     return !msgrcv(queue, &out, 0, 0, IPC_NOWAIT) && out.type == first.type;
 }
 
+bool shm_inherited_limit(decltype(STDIN_FILENO) segment, const rlimit& expected) {
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        rlimit inherited{};
+        if (getrlimit(RLIMIT_MEMLOCK, &inherited) || inherited.rlim_cur != expected.rlim_cur) {
+            _exit(1);
+        }
+        if (shmctl(segment, SHM_LOCK, nullptr) != -1 || errno != ENOMEM) {
+            _exit(1);
+        }
+        const rlimit lowered{0, 0};
+        if (setrlimit(RLIMIT_MEMLOCK, &lowered)) {
+            _exit(1);
+        }
+        _exit(setrlimit(RLIMIT_MEMLOCK, &expected) == -1 && errno == EPERM ? 0 : 1);
+    }
+    auto status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    return WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+bool shm_lock_limits() {
+    constexpr auto MINIOS_LAB_FS_SHM_LOCK_PAGE_BYTES = 4096;
+    constexpr auto MINIOS_LAB_FS_SHM_LOCK_MODE = IPC_CREAT | 0600;
+    constexpr char MINIOS_LAB_FS_SHM_LOCK_LIMITS_PATH[] = "/proc/self/limits";
+    constexpr char MINIOS_LAB_FS_SHM_LOCK_LABEL[] = "Max locked memory";
+    constexpr auto MINIOS_LAB_FS_SHM_LOCK_LIMITS_BYTES = 2048;
+    constexpr auto MINIOS_LAB_FS_SHM_LOCK_FIELD_BYTES = 128;
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    rlimit original{};
+    if (!get_capabilities(caps) || getrlimit(RLIMIT_MEMLOCK, &original)) {
+        return false;
+    }
+    const auto first = shmget(IPC_PRIVATE, 1, MINIOS_LAB_FS_SHM_LOCK_MODE);
+    const auto second = shmget(IPC_PRIVATE, 1, MINIOS_LAB_FS_SHM_LOCK_MODE);
+    const auto oversized = shmget(IPC_PRIVATE, MINIOS_LAB_FS_SHM_LOCK_PAGE_BYTES + 1, MINIOS_LAB_FS_SHM_LOCK_MODE);
+    const auto missing = first < 0 || second < 0;
+    if (missing || oversized < 0) {
+        return false;
+    }
+    rlimit limit{0, original.rlim_max};
+    if (setrlimit(RLIMIT_MEMLOCK, &limit) || !set_effective_capabilities(0)) {
+        return false;
+    }
+    if (shmctl(first, SHM_LOCK, nullptr) != -1 || errno != EPERM) {
+        return false;
+    }
+    limit.rlim_cur = MINIOS_LAB_FS_SHM_LOCK_PAGE_BYTES;
+    if (setrlimit(RLIMIT_MEMLOCK, &limit)) {
+        return false;
+    }
+    char limits[MINIOS_LAB_FS_SHM_LOCK_LIMITS_BYTES]{};
+    char value[MINIOS_LAB_FS_SHM_LOCK_FIELD_BYTES]{};
+    decltype(sizeof(limits)) length = 0;
+    auto soft_limit = UINT64_C(0);
+    if (!read_status_text(MINIOS_LAB_FS_SHM_LOCK_LIMITS_PATH, limits, sizeof(limits), length) ||
+        !status_line(limits, MINIOS_LAB_FS_SHM_LOCK_LABEL, value, sizeof(value))) {
+        return false;
+    }
+    if (!parse_leading_numbers(value, &soft_limit, 1) || soft_limit != limit.rlim_cur) {
+        return false;
+    }
+    if (shmctl(oversized, SHM_LOCK, nullptr) != -1 || errno != ENOMEM) {
+        return false;
+    }
+    if (shmctl(first, SHM_LOCK, nullptr) || shmctl(first, SHM_LOCK, nullptr)) {
+        return false;
+    }
+    if (shmctl(second, SHM_LOCK, nullptr) != -1 || errno != ENOMEM) {
+        return false;
+    }
+    if (!shm_inherited_limit(second, limit)) {
+        return false;
+    }
+    if (shmctl(first, IPC_RMID, nullptr) || shmctl(second, SHM_LOCK, nullptr)) {
+        return false;
+    }
+    if (shmctl(second, SHM_UNLOCK, nullptr) || shmctl(second, SHM_UNLOCK, nullptr)) {
+        return false;
+    }
+    if (shmctl(second, IPC_RMID, nullptr) || shmctl(oversized, IPC_RMID, nullptr)) {
+        return false;
+    }
+    return set_effective_capabilities(caps[0].effective) && !setrlimit(RLIMIT_MEMLOCK, &original);
+}
+
 // Only used in a fresh IPC namespace. Mode zero requires CAP_IPC_OWNER
 // even for IPC_STAT by the creator. IPC_RMID checks ownership separately.
 bool ipc_permission_checks() {
@@ -23923,6 +24014,10 @@ int32_t ipc_namespace_child() {
     }
     if (!ipc_permission_checks()) {
         return MINIOS_LAB_FS_IPC_PERMISSION_FAILURE;
+    }
+    if (!shm_lock_limits()) {
+        constexpr auto MINIOS_LAB_FS_SHM_LOCK_LIMIT_ERROR = 58;
+        return MINIOS_LAB_FS_SHM_LOCK_LIMIT_ERROR;
     }
     if (running_minios() && !ipc_undo_capacity()) {
         constexpr auto MINIOS_LAB_FS_UNDO_CAPACITY_ERROR = 54;

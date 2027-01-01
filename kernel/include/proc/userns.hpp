@@ -49,6 +49,7 @@ struct UserNamespace {
     u64 id = 0;
     u32 owner_uid = 0;
     u32 owner_gid = 0;
+    u64 parent_memlock_bytes = 0;
     bool parent_could_setfcap = false;
     lib::Atomic<bool> setgroups_allowed{true};
     IdMap uid_map{};
@@ -56,7 +57,8 @@ struct UserNamespace {
 };
 
 // 创建并接管一个引用；parent 非空时也持有父命名空间引用。失败返回空。
-UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool parent_could_setfcap);
+UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool parent_could_setfcap,
+                      u64 parent_memlock_bytes);
 void get(UserNamespace* ns);
 void put(UserNamespace* ns);
 u64 id(const UserNamespace* ns);

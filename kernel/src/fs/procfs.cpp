@@ -347,6 +347,7 @@ struct StatusSearch {
     StatusInfo* info = nullptr;
     mm::MmStruct** space = nullptr;
     FdTable** files = nullptr;
+    sched::MemoryLockLimits* memlock = nullptr;
 };
 
 void find_status_task(sched::Task* task, void* raw) {
@@ -358,6 +359,9 @@ void find_status_task(sched::Task* task, void* raw) {
         return;
     }
     search.task = task;
+    if (search.memlock && task->process) {
+        *search.memlock = task->process->memory_lock_limits();
+    }
     if (search.files) {
         // Threads borrow their leader's table. Pin the owning pointer
         // before exit, unshare or exec can detach and drop its reference.
@@ -390,13 +394,13 @@ bool status_task_exists(u32 pid) {
 using AddressSpace = lib::ScopedOwner<mm::MmStruct, mm::mm_put>;
 using FileTable = lib::ScopedOwner<FdTable, fd_table_put>;
 
-FileTable pin_file_table(u32 pid) {
+FileTable pin_file_table(u32 pid, sched::MemoryLockLimits* memlock = nullptr) {
     const auto* const viewer = sched::current();
     if (!pid && viewer) {
         pid = viewer->visible_pid();
     }
     FdTable* files = nullptr;
-    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, nullptr, nullptr, &files};
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, nullptr, nullptr, &files, memlock};
     sched::for_each_task(find_status_task, &search);
     return FileTable(files);
 }
@@ -652,15 +656,26 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
 usize render_limits(char* tmp, usize capacity, u32 pid) {
     u64 soft = 0;
     u64 hard = 0;
-    const auto files = pin_file_table(pid);
+    sched::MemoryLockLimits memlock{0, 0};
+    const auto files = pin_file_table(pid, &memlock);
     if (files) {
         soft = files->limit();
         hard = FdTable::MINIOS_FS_FD_HARD_LIMIT;
     }
-    return lib::ksnprintf(tmp, capacity,
-                          "Limit                     Soft Limit           Hard Limit           Units\n"
-                          "Max open files            %-20lu %-20lu files\n",
-                          soft, hard);
+    constexpr usize MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES = 21;
+    constexpr char MINIOS_FS_PROCFS_LIMIT_FORMAT[] = "%lu";
+    constexpr char MINIOS_FS_PROCFS_LIMIT_UNLIMITED[] = "unlimited";
+    constexpr char MINIOS_FS_PROCFS_LIMIT_ROWS[] =
+        "Limit                     Soft Limit           Hard Limit           Units\n"
+        "Max open files            %-20lu %-20lu files\n"
+        "Max locked memory         %-20s %-20s bytes\n";
+    char locked_soft[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
+    char locked_hard[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
+    lib::ksnprintf(locked_soft, sizeof(locked_soft), MINIOS_FS_PROCFS_LIMIT_FORMAT, memlock.soft_bytes);
+    lib::ksnprintf(locked_hard, sizeof(locked_hard), MINIOS_FS_PROCFS_LIMIT_FORMAT, memlock.hard_bytes);
+    return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_LIMIT_ROWS, soft, hard,
+                          memlock.soft_bytes == UINT64_MAX ? MINIOS_FS_PROCFS_LIMIT_UNLIMITED : locked_soft,
+                          memlock.hard_bytes == UINT64_MAX ? MINIOS_FS_PROCFS_LIMIT_UNLIMITED : locked_hard);
 }
 
 char task_state_char(sched::TaskState state) {

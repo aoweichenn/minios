@@ -1168,10 +1168,10 @@ struct LabStatx {
     LabStatxTimestamp btime;
     LabStatxTimestamp ctime;
     LabStatxTimestamp mtime;
-    uint32_t device_major;
-    uint32_t device_minor;
     uint32_t rdevice_major;
     uint32_t rdevice_minor;
+    uint32_t device_major;
+    uint32_t device_minor;
     uint64_t reserved[14];
 };
 static_assert(sizeof(LabStatx) == 256);
@@ -24667,6 +24667,31 @@ bool nsfs_mount_delta(decltype(STDIN_FILENO) fd, const LabMountInfo& original) {
     return incremented && (nsfs_mount_info(fd, info) && !memcmp(&info, &original, sizeof(info)));
 }
 
+bool nsfs_pinned_mount(decltype(STDIN_FILENO) first, const LabMountInfo& expected) {
+    constexpr auto MINIOS_LAB_FS_NSFS_FD_PATH_BYTES = 96;
+    constexpr char MINIOS_LAB_FS_NSFS_FD_DIRECTORY[] = "/fd/";
+    char path[MINIOS_LAB_FS_NSFS_FD_PATH_BYTES]{};
+    if (!format_pid_fd_subpath(path, sizeof(path), getpid(), MINIOS_LAB_FS_NSFS_FD_DIRECTORY, first)) {
+        return false;
+    }
+    struct stat original{};
+    struct stat current{};
+    if (fstat(first, &original) || stat(MINIOS_LAB_FS_NSFS_MOUNT_PATH, &current)) {
+        return false;
+    }
+    if (original.st_ino == current.st_ino || original.st_dev != current.st_dev) {
+        return false;
+    }
+    const auto reopened = open(path, O_RDONLY);
+    if (reopened < 0) {
+        return false;
+    }
+    LabMountInfo info{};
+    const auto matched = nsfs_mount_info(reopened, info) && info.id == expected.id;
+    close(reopened);
+    return matched;
+}
+
 bool nsfs_mount_checks() {
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG)) {
         return false;
@@ -24685,6 +24710,9 @@ bool nsfs_mount_checks() {
         return false;
     }
     if (a.id >= b.id || a.mounts != b.mounts) {
+        return false;
+    }
+    if (!nsfs_pinned_mount(first, a)) {
         return false;
     }
     if (!nsfs_mount_delta(second, b) || !nsfs_mount_neighbors(first, a, b)) {
@@ -26838,6 +26866,112 @@ bool nsfs_link_matches(decltype(STDIN_FILENO) fd, const char* expected) {
     return readlink_text(path, link, sizeof(link)) && !strcmp(link, expected);
 }
 
+bool nsfs_statx_matches(decltype(STDIN_FILENO) fd, const char* path, const struct stat& expected) {
+    constexpr auto MINIOS_LAB_FS_NSFS_STATX_BASIC = 0x7ff;
+    constexpr auto MINIOS_LAB_FS_NSFS_STATX_EMPTY_PATH = 0x1000;
+    constexpr char MINIOS_LAB_FS_NSFS_EMPTY_NAME[] = "";
+    LabStatx by_path{};
+    LabStatx by_fd{};
+    if (syscall(SYS_statx, AT_FDCWD, path, 0, MINIOS_LAB_FS_NSFS_STATX_BASIC, &by_path)) {
+        return false;
+    }
+    if (syscall(SYS_statx, fd, MINIOS_LAB_FS_NSFS_EMPTY_NAME, MINIOS_LAB_FS_NSFS_STATX_EMPTY_PATH,
+                MINIOS_LAB_FS_NSFS_STATX_BASIC, &by_fd)) {
+        return false;
+    }
+    if (by_path.ino != expected.st_ino || by_fd.ino != expected.st_ino) {
+        return false;
+    }
+    if (by_path.device_major != by_fd.device_major || by_path.device_minor != by_fd.device_minor) {
+        return false;
+    }
+    return by_path.mode == expected.st_mode && by_fd.mode == expected.st_mode;
+}
+
+bool nsfs_fdinfo_matches(decltype(STDIN_FILENO) fd, decltype(LabStatx::ino) id) {
+    constexpr auto MINIOS_LAB_FS_NSFS_INFO_PATH_BYTES = 96;
+    constexpr auto MINIOS_LAB_FS_NSFS_INFO_TEXT_BYTES = 256;
+    constexpr char MINIOS_LAB_FS_NSFS_INFO_COMPONENT[] = "/fdinfo/";
+    constexpr char MINIOS_LAB_FS_NSFS_INFO_INODE[] = "ino:";
+    char path[MINIOS_LAB_FS_NSFS_INFO_PATH_BYTES]{};
+    char text[MINIOS_LAB_FS_NSFS_INFO_TEXT_BYTES]{};
+    decltype(sizeof(text)) size = 0;
+    if (!format_pid_fd_subpath(path, sizeof(path), getpid(), MINIOS_LAB_FS_NSFS_INFO_COMPONENT, fd)) {
+        return false;
+    }
+    return read_status_text(path, text, sizeof(text), size) &&
+           status_number_equals(text, MINIOS_LAB_FS_NSFS_INFO_INODE, id);
+}
+
+bool nsfs_inode_matches(decltype(STDIN_FILENO) fd, const char* path, const char* fd_path, const char* link) {
+    constexpr char MINIOS_LAB_FS_NSFS_ID_DELIMITER = '[';
+    const auto* const start = strchr(link, MINIOS_LAB_FS_NSFS_ID_DELIMITER);
+    decltype(LabStatx::ino) id = 0;
+    if (!start || !parse_leading_numbers(start + 1, &id, 1)) {
+        return false;
+    }
+    if (!nsfs_fdinfo_matches(fd, id)) {
+        return false;
+    }
+    struct stat symbolic{};
+    struct stat target{};
+    struct stat direct{};
+    struct stat indirect{};
+    if (lstat(path, &symbolic) || !S_ISLNK(symbolic.st_mode)) {
+        return false;
+    }
+    const auto nofollow = open(path, O_NOFOLLOW | O_RDONLY);
+    if (nofollow >= 0) {
+        close(nofollow);
+        return false;
+    }
+    if (errno != ELOOP) {
+        return false;
+    }
+    if (stat(path, &target) || !S_ISREG(target.st_mode)) {
+        return false;
+    }
+    if (target.st_ino != id || target.st_dev == symbolic.st_dev) {
+        return false;
+    }
+    if (fstat(fd, &direct) || stat(fd_path, &indirect)) {
+        return false;
+    }
+    if (direct.st_ino != id || indirect.st_ino != id) {
+        return false;
+    }
+    if (direct.st_dev != target.st_dev || indirect.st_dev != target.st_dev) {
+        return false;
+    }
+    const auto opened = open(path, O_RDONLY);
+    if (opened < 0) {
+        return false;
+    }
+    const auto same = !fstat(opened, &direct) && direct.st_ino == id;
+    const auto links = nsfs_link_matches(opened, link);
+    close(opened);
+    return same && (links && nsfs_statx_matches(fd, path, target));
+}
+
+bool nsfs_access_checks(const char* path) {
+    const auto child = fork();
+    if (child) {
+        return child > 0 && waited_child_ok(child);
+    }
+    if (!set_effective_capabilities(0)) {
+        _exit(1);
+    }
+    struct stat metadata{};
+    if (stat(path, &metadata) != -1 || errno != EACCES) {
+        _exit(1);
+    }
+    char first = 0;
+    if (readlink(path, &first, 1) != -1 || errno != EACCES) {
+        _exit(1);
+    }
+    _exit(open(path, O_RDONLY) == -1 && errno == EACCES ? 0 : 1);
+}
+
 bool nsfs_related(decltype(STDIN_FILENO) source, decltype(STDIN_FILENO) request, const char* expected,
                   decltype(LabCloneArgs::flags) type) {
     const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, source, request, 0));
@@ -27576,7 +27710,8 @@ int32_t run_pidfd_extended_checks() {
             close(static_cast<int32_t>(ns_self_fd));
             return 58;
         }
-        if (strcmp(expected, actual) != 0) {
+        if (strcmp(expected, actual) != 0 ||
+            !nsfs_inode_matches(static_cast<decltype(STDIN_FILENO)>(nsfd), entry.proc_path, fd_path, expected)) {
             close(static_cast<int32_t>(nsfd));
             close(static_cast<int32_t>(ns_self_fd));
             return 58;
@@ -27718,7 +27853,7 @@ int32_t run_pidfd_extended_checks() {
         (void)waitpid(uts_child, nullptr, 0);
         return 67;
     }
-    if (strcmp(child_uts_link, child_uts_fd_link) != 0) {
+    if (strcmp(child_uts_link, child_uts_fd_link) != 0 || !nsfs_access_checks(child_uts_path)) {
         close(static_cast<int32_t>(uts_nsfd));
         close(static_cast<int32_t>(uts_pidfd));
         kill(uts_child, SIGKILL);
@@ -27739,12 +27874,14 @@ int32_t run_pidfd_extended_checks() {
         (void)waitpid(uts_child, nullptr, 0);
         return 67;
     }
-    close(static_cast<int32_t>(uts_nsfd));
     const char release_byte = 1;
     (void)write(uts_release[1], &release_byte, 1);
     close(uts_release[1]);
     int32_t uts_status = 0;
-    if (waitpid(uts_child, &uts_status, 0) != uts_child) {
+    const auto waited = waitpid(uts_child, &uts_status, 0);
+    const auto pinned = nsfs_link_matches(static_cast<decltype(STDIN_FILENO)>(uts_nsfd), child_uts_link);
+    close(static_cast<decltype(STDIN_FILENO)>(uts_nsfd));
+    if (waited != uts_child || !pinned) {
         close(static_cast<int32_t>(uts_pidfd));
         return 68;
     }

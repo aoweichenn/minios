@@ -329,6 +329,8 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 ### 命名空间文件的 `ioctl`（待验证）
 
+`/proc/<pid>/ns/*` 是动态符号链接，`lstat` 和目录遍历显示链接，`O_NOFOLLOW` 返回 `ELOOP`。跟随时解析为只读 nsfs 普通文件，`st_ino` 与链接方括号内的编号一致。通过 pidfd、关联查询和 `/proc/<pid>/fd/<n>` 取得同一空间时，`stat`、`fstat` 和 `statx` 报告相同设备号与 inode。`statx` 按 Linux 顺序填写 `stx_rdev_*` 和 `stx_dev_*`。
+
 `/proc/<pid>/ns` 链接中的动态编号由八类命名空间共同分配，同一类型内允许跳号。`pid_for_children` 和 `time_for_children` 指向当前空间时与对应主入口共用编号。
 
 `NS_GET_MNTNS_ID` 写出 64 位挂载命名空间编号。`NS_MNT_GET_INFO` 返回 16 字节的 `mnt_ns_info`（32 位大小、32 位非根挂载数、64 位编号）。`NS_MNT_GET_NEXT` 和 `NS_MNT_GET_PREV` 按编号方向选择有管理权限的空间，返回带 `FD_CLOEXEC` 的新文件并可选地写出同一结构，抵达边界返回 `ENOENT`。三种结构请求均按命令中编码的长度处理，少于 16 字节返回 `EINVAL`，更长时只写前 16 字节。

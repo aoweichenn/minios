@@ -18,6 +18,9 @@ namespace proc::userns {
 struct UserNamespace;
 }
 namespace proc {
+namespace container {
+struct CloneNamespaces;
+}
 struct MountNamespace;
 struct PidNamespace;
 struct UtsNamespace;
@@ -219,6 +222,10 @@ struct InodeOps {
     Inode* (*symlink)(Inode* dir, const char* name, const char* target, FileError& error) = nullptr;
     // 读取符号链接目标，返回写入 out 的字节数（不含终止零），失败返回负值。
     isize (*readlink)(Inode* inode, char* out, usize capacity) = nullptr;
+    // Optional magic link. Under the path read guard, return a text length
+    // as for readlink, a negative errno, or zero with one owned regular
+    // inode in target. May allocate, must not sleep or access user memory.
+    isize (*resolve_link)(Inode& link, char* out, usize capacity, Inode*& target) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
     // Optional additional permission for a caller with a backend-specific
@@ -300,6 +307,7 @@ struct OverlayCreateOptions {
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
+    u32 device_minor = 1;                 // Linux stat reports major zero for virtual devices.
     const char* mount_options = nullptr;  // Immutable static text for mountinfo, without a leading comma.
     // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
     proc::userns::UserNamespace* user_ns = nullptr;
@@ -427,6 +435,9 @@ struct Dentry {
     lib::Atomic<u32> pins{0};        // 路径句柄和缓存的子目录项各占一个。
     Superblock* owner_sb = nullptr;  // 发布后固定，独立于可被替换的 inode。
     lib::Atomic<u64> namespace_version{0};
+    // Uncached terminal magic-link targets own one external inode reference.
+    // Immutable after publication, freed by the last DentryRef.
+    bool transient = false;
     bool mount_root = false;
     bool mount_root_permanent = false;
     u32 mount_pin_count = 0;
@@ -807,22 +818,10 @@ enum class NamespaceFileKind : u8 {
 [[nodiscard]] File* create_user_namespace_file(proc::userns::UserNamespace* ns);
 [[nodiscard]] File* create_pid_namespace_file(proc::PidNamespace* ns);
 [[nodiscard]] File* create_mount_namespace_file(proc::MountNamespace& ns);
-// 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
-[[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
-// 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_pid_namespace_from_file(File& file, proc::PidNamespace*& ns);
-// 识别由 /proc/<pid>/ns/mnt 打开的挂载命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_mnt_namespace_from_file(File& file, proc::MountNamespace*& ns);
-// 识别由 /proc/<pid>/ns/uts 打开的 UTS 命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_uts_namespace_from_file(File& file, proc::UtsNamespace*& ns);
-// 识别由 /proc/<pid>/ns/ipc 打开的 IPC 命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_ipc_namespace_from_file(File& file, proc::IpcNamespace*& ns);
-// 识别由 /proc/<pid>/ns/net 打开的网络命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_net_namespace_from_file(File& file, proc::NetworkNamespace*& ns);
-// 识别由 /proc/<pid>/ns/time 或 time_for_children 打开的时间命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_time_namespace_from_file(File& file, proc::TimeNamespace*& ns);
-// 识别由 /proc/<pid>/ns/cgroup 打开的 cgroup 命名空间描述符；根命名空间返回其哨兵对象。
-[[nodiscard]] bool proc_cgroup_namespace_from_file(File& file, proc::CgroupNamespace*& ns);
+// Borrow one selection while the caller pins the file. A null result means
+// an unrelated file, an empty selection the initial user namespace. O(1),
+// immutable after publication, no allocation or locking.
+[[nodiscard]] const proc::container::CloneNamespaces* namespace_from_file(const File& file);
 // 识别 cgroup2 目录 fd 并返回其所属 cgroup；借用指针，调用者持有文件引用。
 [[nodiscard]] bool cgroup_from_file(File& file, proc::Cgroup*& group);
 // CPU 0 timer callback, IRQ-safe. Scans a bounded set of armed descriptions

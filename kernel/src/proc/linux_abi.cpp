@@ -682,12 +682,16 @@ i64 get_cpu(vaddr_t cpu_out, vaddr_t node_out) {
     return 0;
 }
 
+u32 stat_device_minor(const fs::Inode& inode) {
+    return inode.sb ? inode.sb->device_minor : 1;
+}
+
 i64 describe(fs::Inode* inode, vaddr_t dst) {
     if (!inode) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     Stat data{};
-    data.device = 1;
+    data.device = stat_device_minor(*inode);
     data.ino = inode->ino;
     data.links = inode->nlink;
     data.mode = inode_mode(inode->type) | (inode->mode & fs::MINIOS_FS_PERMISSION_MODE_MASK);
@@ -1698,10 +1702,10 @@ struct Statx {
     StatxTimestamp btime;
     StatxTimestamp ctime;
     StatxTimestamp mtime;
-    u32 device_major;
-    u32 device_minor;
     u32 rdevice_major;
     u32 rdevice_minor;
+    u32 device_major;
+    u32 device_minor;
     u64 reserved[14];
 };
 static_assert(sizeof(Statx) == 256);
@@ -1804,7 +1808,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
             data.size = size;
             data.blocks =
                 size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
-            data.device_minor = 1;
+            data.device_minor = stat_device_minor(*file->inode);
             fill_statx_times(data, *file->inode);
             fill_statx_attributes(data, *file->inode);
             return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -1836,7 +1840,7 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
     data.size = size;
     data.blocks =
         size / MINIOS_PROC_LINUX_STATX_BLOCK_BYTES + (size % MINIOS_PROC_LINUX_STATX_BLOCK_BYTES != 0 ? 1 : 0);
-    data.device_minor = 1;
+    data.device_minor = stat_device_minor(*inode);
     fill_statx_times(data, *inode);
     fill_statx_attributes(data, *inode);
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;

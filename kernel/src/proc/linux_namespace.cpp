@@ -175,31 +175,33 @@ i64 translate_pid(const sched::Task& caller, const PidNamespace* ns, u64 request
 }  // namespace
 
 u64 borrow_namespace(fs::File& file, container::CloneNamespaces& ns) {
-    if (fs::proc_user_namespace_from_file(file, ns.user_ns)) {
-        return MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG;
+    const auto* const selected = fs::namespace_from_file(file);
+    if (!selected) {
+        return 0;
     }
-    if (fs::proc_pid_namespace_from_file(file, ns.pid_ns)) {
+    ns = *selected;
+    if (ns.pid_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG;
     }
-    if (fs::proc_mnt_namespace_from_file(file, ns.mnt_ns)) {
+    if (ns.mnt_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWNS_FLAG;
     }
-    if (fs::proc_uts_namespace_from_file(file, ns.uts_ns)) {
+    if (ns.uts_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWUTS_FLAG;
     }
-    if (fs::proc_ipc_namespace_from_file(file, ns.ipc_ns)) {
+    if (ns.ipc_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWIPC_FLAG;
     }
-    if (fs::proc_net_namespace_from_file(file, ns.net_ns)) {
+    if (ns.net_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG;
     }
-    if (fs::proc_time_namespace_from_file(file, ns.time_ns)) {
+    if (ns.time_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG;
     }
-    if (fs::proc_cgroup_namespace_from_file(file, ns.cgroup_ns)) {
+    if (ns.cgroup_ns) {
         return MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
     }
-    return 0;
+    return MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG;
 }
 
 i64 namespace_ioctl(fs::File* file, u64 request, u64 argument) {

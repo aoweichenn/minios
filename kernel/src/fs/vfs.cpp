@@ -1987,7 +1987,12 @@ DentryRef& DentryRef::operator=(DentryRef other) {
 
 DentryRef::~DentryRef() {
     if (this->entry_) {
-        this->entry_->pins.fetch_sub(1);
+        const auto transient = this->entry_->transient;
+        const auto previous = this->entry_->pins.fetch_sub(1);
+        if (transient && previous == 1) {
+            inode_put_ref(this->entry_->inode.load());
+            delete this->entry_;
+        }
     }
 }
 
@@ -2758,12 +2763,16 @@ void release_inode_ref(Inode* inode) {
     if (previous != 1) {
         return;
     }
-    if (inode->nlink != 0) {
-        return;
-    }
     if (inode->anonymous) {
         page_cache::discard_inode(inode);
-        delete inode;
+        if (inode->iops && inode->iops->destroy) {
+            inode->iops->destroy(inode);
+        } else {
+            delete inode;
+        }
+        return;
+    }
+    if (inode->nlink != 0) {
         return;
     }
     sync::rcu::synchronize();
@@ -5694,6 +5703,31 @@ bool mount(const char* mountpoint, Superblock* sb) {
     return true;
 }
 
+namespace {
+Inode* pin_entry(const DentryRef& entry);
+
+void free_path_text(char* text) {
+    delete[] text;
+}
+
+DentryRef terminal_link(Inode* target, bool terminal, FileError& error) {
+    lib::ScopedOwner<Inode, inode_put_ref> owned(target);
+    if (!terminal || target->type != InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        error = FileError::MINIOS_FS_ERROR_NOT_DIRECTORY_CODE;
+        return nullptr;
+    }
+    auto* const entry = new Dentry();
+    if (!entry) {
+        error = FileError::MINIOS_FS_ERROR_MEMORY_CODE;
+        return nullptr;
+    }
+    entry->transient = true;
+    entry->owner_sb = target->sb;
+    entry->inode.store(owned.release());
+    return DentryRef(entry);
+}
+}  // namespace
+
 DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_negative, FileError& error,
                             PathText& logical_path) {
     using enum FileError;
@@ -5778,7 +5812,11 @@ DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_nega
             delete[] owned;
             return nullptr;
         }
-        const auto* const node = child->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        // Revalidation can replace a dynamic link while another CPU walks
+        // it. Use the same pinned inode for the type check and resolution.
+        const auto dynamic = child->owner_sb && child->owner_sb->lookup_revalidate;
+        lib::ScopedOwner<Inode, inode_put_ref> pin(dynamic ? pin_entry(child) : nullptr);
+        auto* const node = dynamic ? pin.get() : child->inode.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
         if (!node) {
             if (last && !trailing) {
                 delete[] owned;
@@ -5808,14 +5846,22 @@ DentryRef walk_path_tracked(const char* path, bool follow_final, bool allow_nega
                 delete[] owned;
                 return nullptr;
             }
-            lib::ScopedOwner<char> target_owner(target);
+            lib::ScopedOwner<char, free_path_text> target_owner(target);
             if (!node->iops || !node->iops->readlink) {
                 error = MINIOS_FS_ERROR_UNSUPPORTED_CODE;
                 delete[] owned;
                 return nullptr;
             }
+            Inode* direct = nullptr;
+            constexpr usize MINIOS_FS_VFS_LINK_TARGET_LIMIT = abi::MINIOS_ABI_FILE_PATH_BYTES - 1;
             const auto target_len =
-                node->iops->readlink(child->inode.load(), target, abi::MINIOS_ABI_FILE_PATH_BYTES - 1);
+                node->iops->resolve_link
+                    ? node->iops->resolve_link(*node, target, MINIOS_FS_VFS_LINK_TARGET_LIMIT, direct)
+                    : node->iops->readlink(node, target, MINIOS_FS_VFS_LINK_TARGET_LIMIT);
+            if (direct) {
+                delete[] owned;
+                return terminal_link(direct, last && !trailing, error);
+            }
             if (target_len <= 0 || static_cast<usize>(target_len) >= abi::MINIOS_ABI_FILE_PATH_BYTES) {
                 error = target_len < 0 ? static_cast<FileError>(target_len) : MINIOS_FS_ERROR_MISSING_CODE;
                 delete[] owned;

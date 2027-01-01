@@ -5609,6 +5609,12 @@ usize list_task_mounts(const sched::Task* task, char* buf, usize cap, bool detai
         const auto written = lib::ksnprintf(buf + pos, cap - pos, "%lu %lu 0:1 %s %s %s - %s none %s", i + 1, parent_id,
                                             entry.fs_root, entry.path, options, entry.sb->fs_type, options);
         pos += written < cap - pos ? written : cap - pos - 1;
+        if (entry.sb->mount_options) {
+            constexpr char MINIOS_FS_MOUNT_INFO_OPTIONS_FORMAT[] = ",%s";
+            const auto added =
+                lib::ksnprintf(buf + pos, cap - pos, MINIOS_FS_MOUNT_INFO_OPTIONS_FORMAT, entry.sb->mount_options);
+            pos += added < cap - pos ? added : cap - pos - 1;
+        }
         if (strcmp(entry.sb->fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) {
             const auto flags = proc::container::cgroup_mount_flags();
             for (const auto& option : MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE) {

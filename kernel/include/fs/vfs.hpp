@@ -291,6 +291,7 @@ struct OverlayCreateOptions {
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
+    const char* mount_options = nullptr;  // Immutable static text for mountinfo, without a leading comma.
     // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
     proc::userns::UserNamespace* user_ns = nullptr;
     bool private_mount = false;      // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。

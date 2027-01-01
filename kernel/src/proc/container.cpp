@@ -32,6 +32,10 @@ constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR = 100ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_TICKS =
     arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_OVERAGE_LIMIT = 1ULL << 21;
+constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES = 64ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_DIVISOR = 100ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_TICKS =
+    arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_DIVISOR;
 
 u64 pressure_add_saturating(u64 left, u64 right) {
     return right > UINT64_MAX - left ? UINT64_MAX : left + right;
@@ -158,6 +162,42 @@ void note_swap_high_charge_locked(Cgroup& group, u64 pages) {
     }
     task->swap_high_over_pages += batch;
 }
+
+void note_memory_high_charge_locked(Cgroup& group, u64 pages) {
+    if (!pages) {
+        return;
+    }
+    auto* const task = sched::current();
+    if (!task) {
+        return;
+    }
+    if (!task->process || !task->mm) {
+        return;
+    }
+    if (task->allocation_group != &group || arch::current_cpu().irq_depth != 0) {
+        return;
+    }
+    const auto batch = pages > MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES
+                           ? pages
+                           : MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES;
+    if (task->memory_high_over_pages > UINT64_MAX - batch) {
+        task->memory_high_over_pages = UINT64_MAX;
+        return;
+    }
+    task->memory_high_over_pages += batch;
+}
+
+void propagate_memory_event_ancestors(Cgroup* group, bool high, bool max) {
+    for (auto* cursor = group ? group->parent : nullptr; cursor; cursor = cursor->parent) {
+        sync::IrqLockGuard guard(cursor->lock);
+        if (high) {
+            ++cursor->memory_high_events;
+        }
+        if (max) {
+            ++cursor->memory_max_events;
+        }
+    }
+}
 }  // namespace
 
 static u64 pages_for(u64 bytes) {
@@ -165,30 +205,53 @@ static u64 pages_for(u64 bytes) {
 }
 
 bool Cgroup::charge_kernel(u64 bytes) {
-    sync::IrqLockGuard guard(this->lock);
-    if (bytes > UINT64_MAX - this->kernel_bytes) {
-        ++this->memory_oom_rejects;
+    bool rejected = false;
+    bool high_exceeded = false;
+    {
+        sync::IrqLockGuard guard(this->lock);
+        if (bytes > UINT64_MAX - this->kernel_bytes) {
+            ++this->memory_oom_rejects;
+            ++this->memory_max_events;
+            rejected = true;
+        } else {
+            const auto next = this->kernel_bytes + bytes;
+            const auto pages = pages_for(next) - pages_for(this->kernel_bytes);
+            const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
+            if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
+                ++this->memory_oom_rejects;
+                ++this->memory_max_events;
+                rejected = true;
+            } else {
+                this->kernel_bytes = next;
+                this->memory_current_pages += pages;
+                if (this->memory_current_pages > this->memory_peak_pages) {
+                    this->memory_peak_pages = this->memory_current_pages;
+                }
+                if (this->memory_current_pages > this->memory_peak_local_pages) {
+                    this->memory_peak_local_pages = this->memory_current_pages;
+                }
+                if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
+                    note_swap_high_charge_locked(*this, pages);
+                }
+                if (pages && this->memory_high_set) {
+                    if (this->memory_current_pages > this->memory_high_pages) {
+                        ++this->memory_high_events;
+                        ++this->memory_high_events_local;
+                        note_memory_high_charge_locked(*this, pages);
+                        high_exceeded = true;
+                    }
+                }
+                this->refs.fetch_add(1);
+            }
+        }
+    }
+    if (rejected) {
+        propagate_memory_event_ancestors(this, false, true);
         return false;
     }
-    const auto next = this->kernel_bytes + bytes;
-    const auto pages = pages_for(next) - pages_for(this->kernel_bytes);
-    const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
-    if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
-        ++this->memory_oom_rejects;
-        return false;
+    if (high_exceeded) {
+        propagate_memory_event_ancestors(this, true, false);
     }
-    this->kernel_bytes = next;
-    this->memory_current_pages += pages;
-    if (this->memory_current_pages > this->memory_peak_pages) {
-        this->memory_peak_pages = this->memory_current_pages;
-    }
-    if (this->memory_current_pages > this->memory_peak_local_pages) {
-        this->memory_peak_local_pages = this->memory_current_pages;
-    }
-    if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
-        note_swap_high_charge_locked(*this, pages);
-    }
-    this->refs.fetch_add(1);
     return true;
 }
 
@@ -204,21 +267,42 @@ void Cgroup::release_kernel(u64 bytes) {
 }
 
 bool Cgroup::try_charge_memory(u64 pages) {
-    sync::IrqLockGuard g(this->lock);
-    const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
-    if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
-        ++this->memory_oom_rejects;
+    bool rejected = false;
+    bool high_exceeded = false;
+    {
+        sync::IrqLockGuard g(this->lock);
+        const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
+        if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
+            ++this->memory_oom_rejects;
+            ++this->memory_max_events;
+            rejected = true;
+        } else {
+            this->memory_current_pages += pages;
+            if (this->memory_current_pages > this->memory_peak_pages) {
+                this->memory_peak_pages = this->memory_current_pages;
+            }
+            if (this->memory_current_pages > this->memory_peak_local_pages) {
+                this->memory_peak_local_pages = this->memory_current_pages;
+            }
+            if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
+                note_swap_high_charge_locked(*this, pages);
+            }
+            if (pages && this->memory_high_set) {
+                if (this->memory_current_pages > this->memory_high_pages) {
+                    ++this->memory_high_events;
+                    ++this->memory_high_events_local;
+                    note_memory_high_charge_locked(*this, pages);
+                    high_exceeded = true;
+                }
+            }
+        }
+    }
+    if (rejected) {
+        propagate_memory_event_ancestors(this, false, true);
         return false;
     }
-    this->memory_current_pages += pages;
-    if (this->memory_current_pages > this->memory_peak_pages) {
-        this->memory_peak_pages = this->memory_current_pages;
-    }
-    if (this->memory_current_pages > this->memory_peak_local_pages) {
-        this->memory_peak_local_pages = this->memory_current_pages;
-    }
-    if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
-        note_swap_high_charge_locked(*this, pages);
+    if (high_exceeded) {
+        propagate_memory_event_ancestors(this, true, false);
     }
     return true;
 }
@@ -413,11 +497,19 @@ void init() {
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_peak_local_pages = 0;
     g_root_cgroup.memory_peak_watchers.init();
+    g_root_cgroup.memory_high_set = false;
+    g_root_cgroup.memory_high_pages = 0;
+    g_root_cgroup.memory_high_events = 0;
+    g_root_cgroup.memory_high_events_local = 0;
+    g_root_cgroup.memory_max_events = 0;
     g_root_cgroup.memory_oom_rejects = 0;
     g_root_cgroup.memory_oom_group = false;
     g_root_cgroup.memory_oom_events = 0;
     g_root_cgroup.memory_oom_kills = 0;
     g_root_cgroup.memory_oom_group_kills = 0;
+    g_root_cgroup.memory_oom_events_local = 0;
+    g_root_cgroup.memory_oom_kills_local = 0;
+    g_root_cgroup.memory_oom_group_kills_local = 0;
     const auto pressure_now = arch::timer::microseconds();
     reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
@@ -556,6 +648,7 @@ namespace {
 void note_oom_events(Cgroup* group, bool group_kill, u64 kills) {
     auto* cursor = group ? group : &g_root_cgroup;
     usize depth = 0;
+    bool local = true;
     while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
         {
             sync::IrqLockGuard guard(cursor->lock);
@@ -564,7 +657,15 @@ void note_oom_events(Cgroup* group, bool group_kill, u64 kills) {
                 ++cursor->memory_oom_group_kills;
             }
             cursor->memory_oom_kills = pressure_add_saturating(cursor->memory_oom_kills, kills);
+            if (local) {
+                ++cursor->memory_oom_events_local;
+                if (group_kill) {
+                    ++cursor->memory_oom_group_kills_local;
+                }
+                cursor->memory_oom_kills_local = pressure_add_saturating(cursor->memory_oom_kills_local, kills);
+            }
         }
+        local = false;
         if (cursor == &g_root_cgroup) {
             break;
         }
@@ -1400,6 +1501,22 @@ bool cgroup_is_kill_active(const Cgroup* group) {
         if (cursor->kill_active.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
             return true;
         }
+    }
+    return false;
+}
+
+bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor) {
+    if (!ancestor) {
+        return true;
+    }
+    const Cgroup* cursor = group ? group : &g_root_cgroup;
+    usize depth = 0;
+    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        if (cursor == ancestor) {
+            return true;
+        }
+        cursor = cursor->parent;
+        ++depth;
     }
     return false;
 }
@@ -2829,6 +2946,78 @@ void throttle_swap_high(sched::Task& task) {
             sched::schedule_sleep_until(deadline);
         }
         sched::finish_wait(task.process->changes, &entry);
+    }
+}
+
+u64 memory_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages) {
+    return swap_high_delay_ticks(usage_pages, high_pages, charged_pages);
+}
+
+u64 take_memory_high_delay_ticks(sched::Task& task) {
+    const auto pending = task.memory_high_over_pages;
+    task.memory_high_over_pages = 0;
+    if (!pending) {
+        return 0;
+    }
+    auto max_ticks = 0ULL;
+    auto* cursor = task.allocation_group ? task.allocation_group : task.cgroup;
+    if (!cursor) {
+        cursor = &g_root_cgroup;
+    }
+    usize depth = 0;
+    while (cursor && cursor != &g_root_cgroup) {
+        if (depth++ == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+            break;
+        }
+        u64 ticks = 0;
+        {
+            sync::IrqLockGuard guard(cursor->lock);
+            if (cursor->memory_high_set && cursor->memory_current_pages > cursor->memory_high_pages) {
+                ticks = memory_high_delay_ticks(cursor->memory_current_pages, cursor->memory_high_pages, pending);
+            }
+        }
+        if (ticks > max_ticks) {
+            max_ticks = ticks;
+        }
+        cursor = cursor->parent;
+    }
+    return max_ticks;
+}
+
+void throttle_memory_high(sched::Task& task) {
+    const auto delay = take_memory_high_delay_ticks(task);
+    if (delay <= MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_TICKS) {
+        return;
+    }
+    if (!task.process || task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    if (task.group_leader().group_exit.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) !=
+        sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+        return;
+    }
+    const auto started_us = arch::timer::microseconds();
+    const auto deadline = arch::timer::ticks() + delay;
+    while (arch::timer::ticks() < deadline) {
+        if (task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+            return;
+        }
+        const auto group_exit = task.group_leader().group_exit.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+        if (group_exit != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+            return;
+        }
+        sched::WaitEntry entry{};
+        sched::prepare_to_wait(task.process->changes, &entry);
+        if (!task.io_canceled.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) &&
+            arch::timer::ticks() < deadline) {
+            sched::schedule_sleep_until(deadline);
+        }
+        sched::finish_wait(task.process->changes, &entry);
+    }
+    const auto finished_us = arch::timer::microseconds();
+    auto* const group = task.allocation_group ? task.allocation_group : task.cgroup;
+    if (group && finished_us > started_us) {
+        cgroup_note_memory_pressure(group, finished_us - started_us, finished_us - started_us);
     }
 }
 

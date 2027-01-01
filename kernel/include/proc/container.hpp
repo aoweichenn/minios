@@ -170,11 +170,20 @@ struct Cgroup {
     // 已写入重置的 memory.peak 打开文件描述符链表，受 lock 保护。
     lib::ListHead memory_peak_watchers{};
     u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
+    bool memory_high_set = false;
+    u64 memory_high_pages = 0;
+    u64 memory_high_events = 0;
+    u64 memory_high_events_local = 0;
+    u64 memory_max_events = 0;
+    // memory_oom_rejects 是 memory.events.local 的 max 计数，其他组级事件保留本地与祖先累计值。
     u64 memory_oom_rejects = 0;
     bool memory_oom_group = false;
     u64 memory_oom_events = 0;
     u64 memory_oom_kills = 0;
     u64 memory_oom_group_kills = 0;
+    u64 memory_oom_events_local = 0;
+    u64 memory_oom_kills_local = 0;
+    u64 memory_oom_group_kills_local = 0;
     CgroupPressure cpu_pressure{};
     CgroupPressure memory_pressure{};
     bool memory_swap_max_set = false;
@@ -306,6 +315,7 @@ u32 cgroup_available_controllers(const Cgroup* group);
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable);
 bool cgroup_is_frozen(const Cgroup* group);
 bool cgroup_is_kill_active(const Cgroup* group);
+bool cgroup_is_descendant(const Cgroup* group, const Cgroup* ancestor);
 usize cgroup_descendant_count(Cgroup* group);
 // 汇总 group 及其全部后代的 CPU 累计 ticks、周期数、限流与 burst 统计；任意组件溢出时饱和到 UINT64_MAX。
 void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks);
@@ -407,6 +417,10 @@ void set_cgroup_nsdelegate(bool enabled);
 [[nodiscard]] u64 take_swap_high_delay_ticks(sched::Task& task);
 // 在返回用户态路径按 memory.swap.high 限流可被终止信号打断地睡眠。
 void throttle_swap_high(sched::Task& task);
+// 计算内存用量超过 memory.high 时的限流 tick 数、消费当前任务待限流批次并限流。
+[[nodiscard]] u64 memory_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);
+[[nodiscard]] u64 take_memory_high_delay_ticks(sched::Task& task);
+void throttle_memory_high(sched::Task& task);
 
 }  // namespace container
 }  // namespace proc

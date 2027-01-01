@@ -18160,6 +18160,10 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mou
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/parent/child/memory.oom.group";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/cpu.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/memory.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH[] = "/tmp/abi/cgroup-mount/parent/child/memory.high";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM[] = "/tmp/abi/cgroup-mount/parent/child/memory.reclaim";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL[] =
+    "/tmp/abi/cgroup-mount/parent/child/memory.events.local";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount/parent/child/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_CURRENT[] = "/tmp/abi/cgroup-mount/parent/child/memory.current";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
@@ -18202,6 +18206,15 @@ constexpr uint64_t MINIOS_LAB_FS_CGROUP_OOM_MAX_SLACK_BYTES = 32ULL * 4096ULL;
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_FAULT = 'F';
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_EXIT = 'X';
 constexpr uint64_t MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_BUSY_MS = 250;
+constexpr size_t MINIOS_LAB_FS_CGROUP_RECLAIM_MAP_BYTES = 512 * 4096;
+constexpr size_t MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES = 128;
+constexpr size_t MINIOS_LAB_FS_CGROUP_RECLAIM_EXTRA_PAGES = 16;
+constexpr uint64_t MINIOS_LAB_FS_CGROUP_RECLAIM_HIGH_SLACK_PAGES = 15;
+constexpr uint64_t MINIOS_LAB_FS_CGROUP_RECLAIM_TARGET_PAGES = 32;
+constexpr char MINIOS_LAB_FS_CGROUP_RECLAIM_READY = 'R';
+constexpr char MINIOS_LAB_FS_CGROUP_RECLAIM_CMD_FAULT = 'F';
+constexpr char MINIOS_LAB_FS_CGROUP_RECLAIM_CMD_EXIT = 'X';
+constexpr char MINIOS_LAB_FS_CGROUP_RECLAIM_ACK = 'A';
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_STAT[] = "/tmp/abi/cgroup-mount/cgroup.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_GROUP[] = "/tmp/abi/cgroup-mount/statgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_A[] = "/tmp/abi/cgroup-mount/statgroup/a";
@@ -18267,6 +18280,24 @@ constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CPU_PRESSURE[] =
     "/tmp/abi/cgroup-mount/thread-root/threaded/cpu.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE[] =
     "/tmp/abi/cgroup-mount/thread-root/threaded/memory.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_HIGH[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/memory.high";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_RECLAIM[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/memory.reclaim";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_EVENTS_LOCAL[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/memory.events.local";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_DIR[] = "/tmp/abi/cgroup-mount/memctl";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-mount/memctl/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD[] = "/tmp/abi/cgroup-mount/memctl/leaf";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_PROCS[] = "/tmp/abi/cgroup-mount/memctl/leaf/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.current";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_HIGH[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.high";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_RECLAIM[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.reclaim";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_EVENTS[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.events";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_EVENTS_LOCAL[] =
+    "/tmp/abi/cgroup-mount/memctl/leaf/memory.events.local";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS[] = "/tmp/abi/cgroup-mount/memctl/memory.events";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS_LOCAL[] = "/tmp/abi/cgroup-mount/memctl/memory.events.local";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_DIR[] = "/tmp/abi/cgroup-mount/oomgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_PROCS[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/oomgroup/memory.max";
@@ -26927,6 +26958,255 @@ int32_t run_cgroup_cpu_pressure_checks() {
     return result;
 }
 
+int32_t cgroup_reclaim_helper_process(int32_t argc, char** argv) {
+    if (argc != 4) {
+        return 1;
+    }
+    uint64_t ready_fd = 0;
+    uint64_t command_fd = 0;
+    if (!parse_u64_token(argv[2], strlen(argv[2]), ready_fd) ||
+        !parse_u64_token(argv[3], strlen(argv[3]), command_fd)) {
+        return 2;
+    }
+    auto* const mapping = mmap(nullptr, MINIOS_LAB_FS_CGROUP_RECLAIM_MAP_BYTES, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return 3;
+    }
+    auto* const bytes = static_cast<volatile uint8_t*>(mapping);
+    for (size_t page = 0; page < MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES; ++page) {
+        bytes[page * MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES] = static_cast<uint8_t>(page);
+    }
+    const char ready = MINIOS_LAB_FS_CGROUP_RECLAIM_READY;
+    if (!write_all_fd(static_cast<int32_t>(ready_fd), &ready, 1)) {
+        return 4;
+    }
+    for (;;) {
+        char command = 0;
+        if (!read_exact_fd(static_cast<int32_t>(command_fd), &command, 1)) {
+            return 5;
+        }
+        if (command == MINIOS_LAB_FS_CGROUP_RECLAIM_CMD_EXIT) {
+            return 0;
+        }
+        if (command != MINIOS_LAB_FS_CGROUP_RECLAIM_CMD_FAULT) {
+            return 6;
+        }
+        for (size_t offset = MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES;
+             offset < MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES + MINIOS_LAB_FS_CGROUP_RECLAIM_EXTRA_PAGES; ++offset) {
+            bytes[offset * MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES] = static_cast<uint8_t>(offset);
+        }
+        const char ack = MINIOS_LAB_FS_CGROUP_RECLAIM_ACK;
+        if (!write_all_fd(static_cast<int32_t>(ready_fd), &ack, 1)) {
+            return 7;
+        }
+    }
+}
+
+int32_t run_cgroup_high_reclaim_checks() {
+    if (!running_minios()) {
+        return 0;
+    }
+    int32_t result = 0;
+    int32_t gate[2] = {-1, -1};
+    int32_t ready[2] = {-1, -1};
+    int32_t command[2] = {-1, -1};
+    int32_t child = 0;
+    do {
+        if (mkdir(MINIOS_LAB_FS_CGROUP_MEMCTL_DIR, 0755) != 0) {
+            result = 1;
+            break;
+        }
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_MEMCTL_SUBTREE_CONTROL, "+memory\n")) {
+            result = 2;
+            break;
+        }
+        if (mkdir(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD, 0755) != 0) {
+            result = 3;
+            break;
+        }
+        if (pipe(gate) != 0) {
+            result = 4;
+            break;
+        }
+        if (pipe(ready) != 0) {
+            result = 4;
+            break;
+        }
+        if (pipe(command) != 0) {
+            result = 4;
+            break;
+        }
+        child = static_cast<int32_t>(fork());
+        if (child < 0) {
+            result = 5;
+            break;
+        }
+        if (!child) {
+            close(gate[1]);
+            close(ready[0]);
+            close(command[1]);
+            char start = 0;
+            if (!read_exact_fd(gate[0], &start, 1)) {
+                _exit(20);
+            }
+            close(gate[0]);
+            char ready_text[16]{};
+            char command_text[16]{};
+            if (!format_decimal(ready_text, sizeof(ready_text), static_cast<uint32_t>(ready[1])) ||
+                !format_decimal(command_text, sizeof(command_text), static_cast<uint32_t>(command[0]))) {
+                _exit(21);
+            }
+            const char* const args[] = {"/musl", "cgroup-reclaim-helper", ready_text, command_text, nullptr};
+            const char* const env[] = {"PATH=/", nullptr};
+            execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(env));
+            _exit(22);
+        }
+        close(gate[0]);
+        gate[0] = -1;
+        close(ready[1]);
+        ready[1] = -1;
+        close(command[0]);
+        command[0] = -1;
+        if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_PROCS, static_cast<uint32_t>(child))) {
+            result = 6;
+            break;
+        }
+        const char start = 1;
+        if (!write_all_fd(gate[1], &start, 1)) {
+            result = 7;
+            break;
+        }
+        close(gate[1]);
+        gate[1] = -1;
+        char byte = 0;
+        if (!read_exact_fd(ready[0], &byte, 1) || byte != MINIOS_LAB_FS_CGROUP_RECLAIM_READY) {
+            result = 8;
+            break;
+        }
+        uint64_t current = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT, current) || !current) {
+            result = 9;
+            break;
+        }
+        const auto high_bytes =
+            (current / MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES + MINIOS_LAB_FS_CGROUP_RECLAIM_HIGH_SLACK_PAGES) *
+            MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES;
+        if (!cgroup_write_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_HIGH, high_bytes)) {
+            result = 10;
+            break;
+        }
+        uint64_t configured_high = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_HIGH, configured_high) ||
+            configured_high != high_bytes) {
+            result = 11;
+            break;
+        }
+        const char fault_command = MINIOS_LAB_FS_CGROUP_RECLAIM_CMD_FAULT;
+        if (!write_all_fd(command[1], &fault_command, 1)) {
+            result = 12;
+            break;
+        }
+        if (!read_exact_fd(ready[0], &byte, 1) || byte != MINIOS_LAB_FS_CGROUP_RECLAIM_ACK) {
+            result = 13;
+            break;
+        }
+        uint64_t child_high_events = 0;
+        uint64_t child_local_high_events = 0;
+        uint64_t parent_high_events = 0;
+        uint64_t parent_local_high_events = 0;
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_EVENTS, "high", child_high_events)) {
+            result = 14;
+            break;
+        }
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_EVENTS_LOCAL, "high", child_local_high_events)) {
+            result = 14;
+            break;
+        }
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS, "high", parent_high_events)) {
+            result = 14;
+            break;
+        }
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS_LOCAL, "high", parent_local_high_events)) {
+            result = 14;
+            break;
+        }
+        if (!child_high_events || child_local_high_events != child_high_events) {
+            result = 15;
+            break;
+        }
+        if (parent_high_events != child_high_events || parent_local_high_events != 0) {
+            result = 16;
+            break;
+        }
+        uint64_t before_reclaim = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT, before_reclaim)) {
+            result = 17;
+            break;
+        }
+        const auto target_bytes = MINIOS_LAB_FS_CGROUP_RECLAIM_TARGET_PAGES * MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES;
+        if (!cgroup_write_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_RECLAIM, target_bytes)) {
+            result = 18;
+            break;
+        }
+        uint64_t after_reclaim = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT, after_reclaim)) {
+            result = 19;
+            break;
+        }
+        if (before_reclaim <= after_reclaim || before_reclaim - after_reclaim < target_bytes) {
+            result = 20;
+            break;
+        }
+        if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_RECLAIM, "16M\n", EAGAIN)) {
+            result = 21;
+            break;
+        }
+        close(command[1]);
+        command[1] = -1;
+        if (kill(static_cast<pid_t>(child), SIGKILL) != 0) {
+            result = 22;
+            break;
+        }
+        int32_t status = 0;
+        if (waitpid(static_cast<pid_t>(child), &status, 0) != static_cast<pid_t>(child)) {
+            result = 23;
+            break;
+        }
+        child = 0;
+        if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            result = 24;
+            break;
+        }
+    } while (false);
+    if (gate[0] >= 0) {
+        close(gate[0]);
+    }
+    if (gate[1] >= 0) {
+        close(gate[1]);
+    }
+    if (ready[0] >= 0) {
+        close(ready[0]);
+    }
+    if (ready[1] >= 0) {
+        close(ready[1]);
+    }
+    if (command[0] >= 0) {
+        close(command[0]);
+    }
+    if (command[1] >= 0) {
+        close(command[1]);
+    }
+    if (child > 0) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+    }
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD);
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_MEMCTL_DIR);
+    return result;
+}
+
 volatile int32_t g_lab_cgroup_thread_tid = 0;
 volatile int32_t g_lab_cgroup_thread_stop = 0;
 
@@ -27164,6 +27444,15 @@ int32_t run_cgroup_threaded_mode() {
         return 11;
     }
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE)) {
+        return 11;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_HIGH)) {
+        return 11;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_RECLAIM)) {
+        return 11;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_EVENTS_LOCAL)) {
         return 11;
     }
     if (running_minios() && cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CPU_PRESSURE)) {
@@ -27762,6 +28051,83 @@ int32_t cgroup_mount_child() {
     if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "0\n",
                                   MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "0\n")) {
         return 245;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "max\n")) {
+        return 230;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "bogus\n", EINVAL)) {
+        return 230;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "-1\n", EINVAL)) {
+        return 230;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "max extra\n", EINVAL)) {
+        return 231;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "4096 extra\n", EINVAL)) {
+        return 231;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "0\n", MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH,
+                                  "0\n")) {
+        return 232;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "4096\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "4096\n")) {
+        return 232;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "1k\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "0\n")) {
+        return 232;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "4097\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "4096\n")) {
+        return 232;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "max\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH, "max\n")) {
+        return 232;
+    }
+    if (!cgroup_read_error(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, EINVAL)) {
+        return 233;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "bogus\n", EINVAL)) {
+        return 233;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "-1\n", EINVAL)) {
+        return 233;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "4096 extra\n", EINVAL)) {
+        return 233;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "0\n")) {
+        return 234;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "1k\n")) {
+        return 234;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "4096\n", EAGAIN)) {
+        return 235;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_RECLAIM, "1M\n", EAGAIN)) {
+        return 235;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "low 0")) {
+        return 236;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "high 0")) {
+        return 236;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "max 0")) {
+        return 236;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "oom 0")) {
+        return 236;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "oom_kill 0")) {
+        return 236;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS_LOCAL, "oom_group_kill 0")) {
+        return 236;
     }
     if (running_minios()) {
         uint64_t pressure_some = 0;
@@ -28413,9 +28779,13 @@ int32_t cgroup_mount_child() {
     if (cpu_pressure_result != 0) {
         return 250 + cpu_pressure_result;
     }
+    const auto high_reclaim_result = run_cgroup_high_reclaim_checks();
+    if (high_reclaim_result != 0) {
+        return 260 + high_reclaim_result;
+    }
     const auto oom_group_result = run_cgroup_oom_group_checks();
     if (oom_group_result != 0) {
-        return 270 + oom_group_result;
+        return 280 + oom_group_result;
     }
     if (mkdir(MINIOS_LAB_FS_CGROUP_GROUP_A, 0755) != 0) {
         return 22;
@@ -37268,6 +37638,9 @@ int32_t run(int32_t argc, char** argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "cgroup-oom-helper")) {
         return cgroup_oom_helper_process(argc, argv);
+    }
+    if (argc == 4 && !strcmp(argv[1], "cgroup-reclaim-helper")) {
+        return cgroup_reclaim_helper_process(argc, argv);
     }
     if (argc >= 2 && !strcmp(argv[1], "procmarker")) {
         return procmarker();

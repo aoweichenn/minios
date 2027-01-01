@@ -120,6 +120,8 @@ usize shrink_inactive_list(usize target_reclaim = 16);
 
 // Combined reclaim entry point (shrinks Page Cache + Active/Inactive LRU)
 usize reclaim_pages(usize target_pages);
+// 仅回收计费归属为 group 或其子树页面的缓存与匿名页，最多 target_pages 页。
+usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages);
 
 // Watermark check: returns true if free pages < wmark_low
 bool below_low_watermark();

@@ -5,6 +5,9 @@
 #include <lib/types.hpp>
 #include <sync/spinlock.hpp>
 
+namespace proc {
+struct Cgroup;
+}
 namespace fs {
 
 struct Inode;
@@ -81,6 +84,8 @@ void discard_inode(Inode* inode);
 // Shrink cache to <= target_pages by evicting least-recently-used pages
 // (writing back dirty ones)
 usize shrink_lru(usize target_pages);
+// 仅回收计费归属为 group 或其子树的缓存页，最多回收 target_pages 页。
+usize shrink_lru_for_group(proc::Cgroup* group, usize target_pages);
 
 // Sequential readahead prefetch (Topic A4): pre-populate up to `nr_pages`
 // ahead of current sequential read position without blocking on already-cached

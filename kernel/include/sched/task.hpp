@@ -152,7 +152,8 @@ struct Task {
     u32 pid_by_level[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};  // 0 为全局 PID，1.. 为本级祖先命名空间 PID。
     u32 backing_path_depth = 0;
     u64 throttle_until = 0;
-    // 触发 memory.swap.high 后累计的待限流计费页数，在返回用户态路径消费。
+    // 触发 memory.high/memory.swap.high 后累计的待限流计费页数，在返回用户态路径消费。
+    u64 memory_high_over_pages = 0;
     u64 swap_high_over_pages = 0;
     u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }
     u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }

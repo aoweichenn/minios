@@ -253,6 +253,68 @@ __attribute__((noinline)) void check_cgroup_swap_high_throttle(mm::MmStruct& spa
     delete high_group;
 }
 
+__attribute__((noinline)) void check_cgroup_memory_high_throttle(mm::MmStruct& space) {
+    constexpr u64 MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_SMALL = 177;
+    constexpr u64 MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_CLAMP = 200;
+    constexpr u64 MINIOS_TESTS_RECLAIM_MEMORY_HIGH_LIMIT_PAGES = 6;
+    constexpr u64 MINIOS_TESTS_RECLAIM_MEMORY_HIGH_USAGE_PAGES = 7;
+    constexpr u64 MINIOS_TESTS_RECLAIM_MEMORY_HIGH_BATCH_PAGES = 64;
+    KASSERT(proc::container::memory_high_delay_ticks(6, 6, 1) == 0, "memory high equal limit produced delay");
+    KASSERT(proc::container::memory_high_delay_ticks(7, 6, MINIOS_TESTS_RECLAIM_MEMORY_HIGH_BATCH_PAGES) ==
+                MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_SMALL,
+            "memory high batch delay mismatch");
+    KASSERT(proc::container::memory_high_delay_ticks(2, 1, 128) == MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_CLAMP,
+            "memory high delay not clamped");
+    auto* const task = new sched::Task();
+    auto* const process = new sched::Process();
+    auto* const group = new proc::Cgroup();
+    KASSERT(task, "memory high task fixture");
+    KASSERT(process, "memory high process fixture");
+    KASSERT(group, "memory high group fixture");
+    task->process = process;
+    task->cgroup = group;
+    task->allocation_group = group;
+    task->memory_high_over_pages = MINIOS_TESTS_RECLAIM_MEMORY_HIGH_BATCH_PAGES;
+    group->memory_high_set = true;
+    group->memory_high_pages = MINIOS_TESTS_RECLAIM_MEMORY_HIGH_LIMIT_PAGES;
+    group->memory_current_pages = MINIOS_TESTS_RECLAIM_MEMORY_HIGH_USAGE_PAGES;
+    KASSERT(proc::container::take_memory_high_delay_ticks(*task) == MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_SMALL,
+            "memory high pending delay mismatch");
+    KASSERT(task->memory_high_over_pages == 0, "memory high pending overage not consumed");
+    auto* const current_task = sched::current();
+    auto* const saved_process = current_task->process;
+    auto* const saved_cgroup = current_task->cgroup;
+    auto* const saved_allocation_group = current_task->allocation_group;
+    auto* const saved_mm = current_task->mm;
+    group->memory_current_pages = MINIOS_TESTS_RECLAIM_MEMORY_HIGH_LIMIT_PAGES;
+    group->memory_high_events = 0;
+    group->memory_high_events_local = 0;
+    {
+        arch::IrqGuard guard;
+        current_task->process = process;
+        current_task->cgroup = group;
+        current_task->allocation_group = group;
+        current_task->mm = &space;
+        current_task->memory_high_over_pages = 0;
+        KASSERT(group->try_charge_memory(1), "memory high throttle charge failed");
+        KASSERT(group->memory_high_events == 1, "memory high throttle event missing");
+        KASSERT(group->memory_high_events_local == 1, "memory high local throttle event missing");
+        KASSERT(current_task->memory_high_over_pages == MINIOS_TESTS_RECLAIM_MEMORY_HIGH_BATCH_PAGES,
+                "memory high throttle pending batch not armed");
+        KASSERT(proc::container::take_memory_high_delay_ticks(*current_task) ==
+                    MINIOS_TESTS_RECLAIM_MEMORY_HIGH_DELAY_SMALL,
+                "memory high armed overage delay mismatch");
+        current_task->process = saved_process;
+        current_task->cgroup = saved_cgroup;
+        current_task->allocation_group = saved_allocation_group;
+        current_task->mm = saved_mm;
+        current_task->memory_high_over_pages = 0;
+    }
+    delete group;
+    delete process;
+    delete task;
+}
+
 void check_cgroup_swap_limit() {
     constexpr char MINIOS_TESTS_RECLAIM_SWAP_GROUP_NAME[] = "swap-limit";
     constexpr u8 MINIOS_TESTS_RECLAIM_SWAP_PATTERN = 0xA5;
@@ -304,6 +366,7 @@ void check_cgroup_swap_limit() {
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
     check_cgroup_swap_high_throttle(*space);
+    check_cgroup_memory_high_throttle(*space);
     const auto* const restored_ptr = reinterpret_cast<const u8*>(still_resident);
     (void)restored_ptr;
     paddr_t restored_pa = 0;

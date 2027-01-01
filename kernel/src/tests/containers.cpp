@@ -1,3 +1,4 @@
+#include <arch/timer.hpp>
 #include <arch/trap.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
@@ -177,18 +178,123 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     pressure->memory_oom_group = true;
     KASSERT(proc::container::cgroup_handle_oom(*victim), "cgroup OOM group policy not selected");
     KASSERT(pressure->memory_oom_group_kills == 1, "cgroup OOM group kill count mismatch");
+    KASSERT(pressure->memory_oom_group_kills_local == 1, "cgroup OOM local group kill count mismatch");
     KASSERT(pressure->memory_oom_events == 1, "cgroup OOM group event count mismatch");
+    KASSERT(pressure->memory_oom_events_local == 1, "cgroup OOM local event count mismatch");
     KASSERT(pressure->memory_oom_kills >= 1, "cgroup OOM group victim count mismatch");
     KASSERT(victim->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER), "cgroup OOM victim not marked");
     pressure->memory_oom_group = false;
     single->allocation_group = pressure;
     KASSERT(!proc::container::cgroup_handle_oom(*single), "cgroup OOM group policy leaked");
     KASSERT(pressure->memory_oom_group_kills == 1, "cgroup single OOM group kill changed");
+    KASSERT(pressure->memory_oom_group_kills_local == 1, "cgroup single OOM local group kill changed");
     KASSERT(pressure->memory_oom_events == 2, "cgroup single OOM event count mismatch");
+    KASSERT(pressure->memory_oom_events_local == 2, "cgroup single OOM local event count mismatch");
     KASSERT(pressure->memory_oom_kills >= 2, "cgroup single OOM victim count mismatch");
+    KASSERT(pressure->memory_oom_kills_local >= 2, "cgroup single OOM local victim count mismatch");
+    constexpr u64 MINIOS_TESTS_CONTAINERS_HIGH_USAGE_PAGES = 4;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_HIGH_LIMIT_PAGES = 2;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_HIGH_MAX_PAGES = 4;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_HIGH_DELAY_MIN_TICKS = 1;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_HIGH_DELAY_MAX_TICKS = 2 * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    auto* const parent = new Cgroup();
+    auto* const child = new Cgroup();
+    KASSERT(parent, "cgroup high parent fixture");
+    KASSERT(child, "cgroup high child fixture");
+    child->parent = parent;
+    child->memory_high_set = true;
+    child->memory_high_pages = MINIOS_TESTS_CONTAINERS_HIGH_LIMIT_PAGES;
+    child->memory_max_pages = MINIOS_TESTS_CONTAINERS_HIGH_MAX_PAGES;
+    KASSERT(child->try_charge_memory(2), "cgroup high base charge failed");
+    KASSERT(child->memory_high_events == 0, "cgroup high event fired below limit");
+    KASSERT(child->try_charge_memory(1), "cgroup high overage charge failed");
+    KASSERT(child->memory_high_events == 1, "cgroup high event not counted");
+    KASSERT(child->memory_high_events_local == 1, "cgroup local high event not counted");
+    KASSERT(parent->memory_high_events == 1, "cgroup high event not propagated");
+    KASSERT(parent->memory_high_events_local == 0, "cgroup parent local high event changed");
+    KASSERT(child->try_charge_memory(1), "cgroup high second overage charge failed");
+    KASSERT(child->memory_high_events == 2, "cgroup second high event not counted");
+    KASSERT(parent->memory_high_events == 2, "cgroup second high event not propagated");
+    KASSERT(!child->try_charge_memory(1), "cgroup max charge limit not enforced");
+    KASSERT(child->memory_oom_rejects == 1, "cgroup local max event not counted");
+    KASSERT(child->memory_max_events == 1, "cgroup max event not counted");
+    KASSERT(parent->memory_max_events == 1, "cgroup max event not propagated");
+    KASSERT(parent->memory_oom_rejects == 0, "cgroup parent local max event changed");
+    KASSERT(proc::container::cgroup_is_descendant(child, parent), "cgroup descendant check failed");
+    KASSERT(!proc::container::cgroup_is_descendant(parent, child), "cgroup reverse descendant should fail");
+    const auto delay = proc::container::memory_high_delay_ticks(MINIOS_TESTS_CONTAINERS_HIGH_USAGE_PAGES,
+                                                                MINIOS_TESTS_CONTAINERS_HIGH_LIMIT_PAGES, 1);
+    KASSERT(delay >= MINIOS_TESTS_CONTAINERS_HIGH_DELAY_MIN_TICKS, "cgroup high delay unexpectedly zero");
+    KASSERT(delay <= MINIOS_TESTS_CONTAINERS_HIGH_DELAY_MAX_TICKS, "cgroup high delay out of range");
+    delete child;
+    delete parent;
     delete single;
     delete victim;
     delete pressure;
+}
+
+__attribute__((noinline)) void check_cgroup_controls() {
+    auto* const clock = new Cgroup();
+    KASSERT(clock, "cgroup clock fixture");
+    clock->cpu_quota_ticks = 2;
+    const auto tick = clock->charge_tick(1);
+    const auto delay = clock->charge_tick(2);
+    const auto refreshed = clock->charge_tick(clock->cpu_period_ticks);
+    KASSERT(!tick && delay == clock->cpu_period_ticks - 2, "CPU throttling");
+    KASSERT(!refreshed && clock->cpu_used_ticks == 1, "CPU period reset");
+    delete clock;
+
+    auto* const group = new Cgroup();
+    KASSERT(group, "cgroup accounting fixture");
+    group->memory_max_pages = UINT64_MAX;
+    const auto initial = group->try_charge_memory(1);
+    KASSERT(initial, "配额首笔记账失败");
+    const auto overflow = group->try_charge_memory(UINT64_MAX);
+    KASSERT(!overflow && group->memory_current_pages == 1, "配额加法回绕");
+    group->cpu_quota_ticks = UINT64_MAX;
+    const auto allowed = group->account_cpu(1);
+    const auto throttled = !group->account_cpu(UINT64_MAX);
+    KASSERT(allowed && throttled, "CPU 用量回绕");
+    delete group;
+
+    auto* const burst = new Cgroup();
+    KASSERT(burst, "cgroup burst fixture");
+    burst->cpu_quota_ticks = 4;
+    burst->cpu_period_ticks = 10;
+    burst->cpu_burst_ticks = 2;
+    KASSERT(!burst->charge_tick(1), "burst 首周期未计费");
+    KASSERT(!burst->charge_tick(10), "burst 周期重置未累计额度");
+    KASSERT(!burst->charge_tick(11), "burst 基础额度提前限流");
+    KASSERT(!burst->charge_tick(12), "burst 基础额度提前限流");
+    KASSERT(!burst->charge_tick(13), "burst 基础额度提前限流");
+    KASSERT(!burst->charge_tick(14), "burst 额外额度未生效");
+    const auto burst_delay = burst->charge_tick(15);
+    KASSERT(burst_delay == 5, "burst 限流延迟错误");
+    KASSERT(burst->cpu_nr_bursts == 1, "burst 周期计数错误");
+    KASSERT(burst->cpu_burst_ticks_used == 2, "burst 用量统计错误");
+    delete burst;
+
+    auto* const cpu_ctl = new Cgroup();
+    KASSERT(cpu_ctl, "cgroup cpu control fixture");
+    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 0) == -34, "cpu.weight 下界未拒绝");
+    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 500) == 0, "cpu.weight 写入失败");
+    KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 500, "cpu.weight 回读错误");
+    KASSERT(cgroup_cpu_weight_nice_value(cpu_ctl) == -7, "cpu.weight nice 映射错误");
+    KASSERT(cgroup_set_cpu_weight_nice(cpu_ctl, -20) == 0, "cpu.weight.nice 写入失败");
+    KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 8668, "cpu.weight.nice 映射错误");
+    KASSERT(cgroup_set_cpu_idle(cpu_ctl, 1) == 0, "cpu.idle 写入失败");
+    KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 1, "cpu.idle 权重显示错误");
+    KASSERT(cgroup_cpu_weight_nice_value(cpu_ctl) == 19, "cpu.idle nice 显示错误");
+    KASSERT(cgroup_set_cpu_weight(cpu_ctl, 50) == -22, "idle 组仍接受权重写入");
+    KASSERT(cgroup_set_cpu_idle(cpu_ctl, 0) == 0, "退出 idle 失败");
+    KASSERT(cgroup_cpu_weight_value(cpu_ctl) == 100, "退出 idle 未恢复默认权重");
+    cgroup_set_cpu_limits(cpu_ctl, true, 50000, 100000, 0);
+    KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50001) == -22, "burst 超过配额未拒绝");
+    KASSERT(cgroup_set_cpu_burst(cpu_ctl, 50000) == 0, "burst 写入失败");
+    KASSERT(cpu_ctl->cpu_burst_us == 50000, "burst 回读错误");
+    cgroup_set_cpu_uclamp(cpu_ctl, true, 1234);
+    KASSERT(cpu_ctl->cpu_uclamp_min_percent == 1234, "uclamp 写入失败");
+    delete cpu_ctl;
 }
 
 void check_memory_limit() {
@@ -227,62 +333,10 @@ void check_containers() {
     const auto result = sched::wait_pid(family->pid);
     KASSERT(result == 0 && group_count() == 1, "family lifetime");
     lib::kprintf("[container] private mounts and kernel memory charges: PASS\n");
-    Cgroup clock{};
-    clock.cpu_quota_ticks = 2;
-    const auto tick = clock.charge_tick(1);
-    const auto delay = clock.charge_tick(2);
-    const auto refreshed = clock.charge_tick(clock.cpu_period_ticks);
-    KASSERT(!tick && delay == clock.cpu_period_ticks - 2, "CPU throttling");
-    KASSERT(!refreshed && clock.cpu_used_ticks == 1, "CPU period reset");
+    check_cgroup_controls();
     const auto mem = run_container_demo("qa-mem", 0, 20, true);
     const auto cpu = run_container_demo("qa-cpu", 16, 0, true);
     KASSERT(mem && cpu, "unlimited cgroup rejected");
-    Cgroup group{};
-    group.memory_max_pages = UINT64_MAX;
-    const auto initial = group.try_charge_memory(1);
-    KASSERT(initial, "配额首笔记账失败");
-    const auto overflow = group.try_charge_memory(UINT64_MAX);
-    KASSERT(!overflow && group.memory_current_pages == 1, "配额加法回绕");
-    group.cpu_quota_ticks = UINT64_MAX;
-    const auto allowed = group.account_cpu(1);
-    const auto throttled = !group.account_cpu(UINT64_MAX);
-    KASSERT(allowed && throttled, "CPU 用量回绕");
-
-    Cgroup burst{};
-    burst.cpu_quota_ticks = 4;
-    burst.cpu_period_ticks = 10;
-    burst.cpu_burst_ticks = 2;
-    KASSERT(!burst.charge_tick(1), "burst 首周期未计费");
-    KASSERT(!burst.charge_tick(10), "burst 周期重置未累计额度");
-    KASSERT(!burst.charge_tick(11), "burst 基础额度提前限流");
-    KASSERT(!burst.charge_tick(12), "burst 基础额度提前限流");
-    KASSERT(!burst.charge_tick(13), "burst 基础额度提前限流");
-    KASSERT(!burst.charge_tick(14), "burst 额外额度未生效");
-    const auto burst_delay = burst.charge_tick(15);
-    KASSERT(burst_delay == 5, "burst 限流延迟错误");
-    KASSERT(burst.cpu_nr_bursts == 1, "burst 周期计数错误");
-    KASSERT(burst.cpu_burst_ticks_used == 2, "burst 用量统计错误");
-
-    Cgroup cpu_ctl{};
-    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 0) == -34, "cpu.weight 下界未拒绝");
-    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 500) == 0, "cpu.weight 写入失败");
-    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 500, "cpu.weight 回读错误");
-    KASSERT(cgroup_cpu_weight_nice_value(&cpu_ctl) == -7, "cpu.weight nice 映射错误");
-    KASSERT(cgroup_set_cpu_weight_nice(&cpu_ctl, -20) == 0, "cpu.weight.nice 写入失败");
-    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 8668, "cpu.weight.nice 映射错误");
-    KASSERT(cgroup_set_cpu_idle(&cpu_ctl, 1) == 0, "cpu.idle 写入失败");
-    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 1, "cpu.idle 权重显示错误");
-    KASSERT(cgroup_cpu_weight_nice_value(&cpu_ctl) == 19, "cpu.idle nice 显示错误");
-    KASSERT(cgroup_set_cpu_weight(&cpu_ctl, 50) == -22, "idle 组仍接受权重写入");
-    KASSERT(cgroup_set_cpu_idle(&cpu_ctl, 0) == 0, "退出 idle 失败");
-    KASSERT(cgroup_cpu_weight_value(&cpu_ctl) == 100, "退出 idle 未恢复默认权重");
-    cgroup_set_cpu_limits(&cpu_ctl, true, 50000, 100000, 0);
-    KASSERT(cgroup_set_cpu_burst(&cpu_ctl, 50001) == -22, "burst 超过配额未拒绝");
-    KASSERT(cgroup_set_cpu_burst(&cpu_ctl, 50000) == 0, "burst 写入失败");
-    KASSERT(cpu_ctl.cpu_burst_us == 50000, "burst 回读错误");
-    cgroup_set_cpu_uclamp(&cpu_ctl, true, 1234);
-    KASSERT(cpu_ctl.cpu_uclamp_min_percent == 1234, "uclamp 写入失败");
-
     bool ok = run_container_demo("ct-init", /*mem_limit_pages=*/16,
                                  /*cpu_quota_ticks=*/20, /*verbose=*/true);
     KASSERT(group_count() == 1, "容器退出后应仅保留根组");

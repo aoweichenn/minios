@@ -98,6 +98,7 @@ lib::Atomic<u64> g_file_mmap_faults{0};
 lib::Atomic<u64> g_mprotect_calls{0};
 
 constexpr usize MINIOS_MM_RECLAIM_BATCH_PAGES = 32;
+constexpr usize MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES = ~static_cast<usize>(0);
 sched::WaitQueueHead g_reclaim_wait;
 lib::Atomic<bool> g_reclaim_requested{false};
 lib::Atomic<u64> g_background_pages{0};
@@ -490,7 +491,29 @@ void note_swap_in() {
     g_swap_ins.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
-static usize age_pages(usize max_scan, bool revisit) {
+bool page_in_cgroup_subtree_locked(TrackedPage* tp, const proc::Cgroup* group) {
+    if (!group) {
+        return true;
+    }
+    bool any = false;
+    for (auto* rcur = tp->rmap_list.next; rcur != &tp->rmap_list; rcur = rcur->next) {
+        const auto* const entry = lib::container_of(rcur, &RmapEntry::page_link);
+        if (!entry->mm) {
+            return false;
+        }
+        const auto* const mm_group = entry->mm->group;
+        if (!mm_group) {
+            return false;
+        }
+        if (!proc::container::cgroup_is_descendant(mm_group, group)) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
+static usize age_pages(usize max_scan, bool revisit, proc::Cgroup* group = nullptr) {
     if (!g_initialized) {
         return 0;
     }
@@ -507,6 +530,9 @@ static usize age_pages(usize max_scan, bool revisit) {
         cursor = revisit ? cursor->next : cursor->prev;
         TrackedPage* tp = lib::container_of(tail, &TrackedPage::lru_link);
         ++scanned;
+        if (group && !page_in_cgroup_subtree_locked(tp, group)) {
+            continue;
+        }
 
         bool accessed = false;
         bool busy = false;
@@ -598,7 +624,7 @@ static proc::Cgroup* swap_owner_group(TrackedPage* tp, MmStruct* owner) {
     return nullptr;
 }
 
-static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
+static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::Cgroup* group = nullptr) {
     if (!g_initialized || target_reclaim == 0) {
         return 0;
     }
@@ -615,6 +641,11 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner) {
         ++iters;
         lib::ListHead* tail = g_inactive_lru.prev;
         TrackedPage* tp = lib::container_of(tail, &TrackedPage::lru_link);
+        if (group && !page_in_cgroup_subtree_locked(tp, group)) {
+            tp->lru_link.unlink();
+            g_inactive_lru.push_front(&tp->lru_link);
+            continue;
+        }
 
         // 自动换出仅限本次缺页线程独占的匿名页，不复制别的 CPU 正在写的内容。
         if (owner && !exclusive_owner(tp, owner)) {
@@ -782,6 +813,27 @@ usize reclaim_pages(usize target_pages) {
         // 首轮清访问位的页移到了表头，第二轮从表头复查同一批页。
         age_pages(target_pages * 2, pass != 0);
         reclaimed += shrink_cold(target_pages - reclaimed, task->mm);
+    }
+    return reclaimed;
+}
+
+usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages) {
+    if (!g_initialized) {
+        return 0;
+    }
+    if (!group) {
+        return 0;
+    }
+    if (!target_pages) {
+        return 0;
+    }
+    auto reclaimed = fs::page_cache::shrink_lru_for_group(group, target_pages);
+    if (reclaimed >= target_pages) {
+        return reclaimed;
+    }
+    for (usize pass = 0; pass < 2 && reclaimed < target_pages; ++pass) {
+        age_pages(MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES, pass != 0, group);
+        reclaimed += shrink_cold(target_pages - reclaimed, nullptr, group);
     }
     return reclaimed;
 }

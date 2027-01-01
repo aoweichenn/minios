@@ -481,6 +481,100 @@ usize shrink_lru(usize target_pages) {
     return evicted;
 }
 
+namespace {
+bool cached_page_in_cgroup(const CachedPage* page, const proc::Cgroup* group) {
+    if (!page || !group) {
+        return false;
+    }
+    const auto* const descriptor = mm::buddy::pa_to_page(page->data_pa);
+    if (!descriptor) {
+        return false;
+    }
+    if (!(descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK)) {
+        return false;
+    }
+    const auto* const owner = descriptor->slab.owner;
+    if (!owner) {
+        return false;
+    }
+    return proc::container::cgroup_is_descendant(owner, group);
+}
+}  // namespace
+
+usize shrink_lru_for_group(proc::Cgroup* group, usize target_pages) {
+    if (!group || !target_pages) {
+        return 0;
+    }
+    usize evicted = 0;
+    usize attempts = 0;
+    usize max_attempts = 0;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        max_attempts = g_cached_pages * 2 + 1;
+    }
+    while (evicted < target_pages && attempts < max_attempts) {
+        ++attempts;
+        CachedPage* page = nullptr;
+        {
+            sync::IrqLockGuard guard(g_pc_lock);
+            for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
+                auto* const candidate = lib::container_of(link, &CachedPage::lru_link);
+                if (!cached_page_in_cgroup(candidate, group)) {
+                    continue;
+                }
+                if (mm::buddy::pa_to_page(candidate->data_pa)->refcount.load() > 1) {
+                    continue;
+                }
+                if (candidate->refcount != 0) {
+                    continue;
+                }
+                if (!pin_cached_inode(candidate->inode)) {
+                    continue;
+                }
+                page = candidate;
+                ++page->refcount;
+                break;
+            }
+        }
+        if (!page) {
+            break;
+        }
+        const auto ok = writeback_page_unlocked(page);
+        bool page_evicted = false;
+        {
+            sync::IrqLockGuard guard(g_pc_lock);
+            const auto unmapped = mm::buddy::pa_to_page(page->data_pa)->refcount.load() == 1;
+            const auto exclusive = unmapped && page->refcount == 1;
+            const auto clean = !page->invalidated && !page->dirty;
+            if (exclusive) {
+                if (ok && clean) {
+                    erase_page_locked(*page->inode, *page);
+                    page->lru_link.unlink();
+                    page->inode_link.unlink();
+                    page->invalidated = true;
+                    --g_cached_pages;
+                    ++g_evictions;
+                    page_evicted = true;
+                } else if (!page->lru_link.empty()) {
+                    // 本轮无法回收的页移到表头，继续尝试其他候选。
+                    page->lru_link.unlink();
+                    g_lru_list.push_front(&page->lru_link);
+                }
+            } else if (!page->invalidated && !page->lru_link.empty()) {
+                page->lru_link.unlink();
+                g_lru_list.push_front(&page->lru_link);
+            }
+        }
+        auto* const inode = page->inode;
+        release_page(page);
+        inode_put_ref(inode);
+        if (page_evicted) {
+            ++evicted;
+        }
+    }
+    return evicted;
+}
+
 usize readahead(Inode* inode, u64 start_page, usize nr_pages) {
     if (!inode || !inode->iops) {
         return 0;

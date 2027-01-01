@@ -42,6 +42,39 @@ u64 pressure_add_saturating(u64 left, u64 right) {
     return right > UINT64_MAX - left ? UINT64_MAX : left + right;
 }
 
+// floor(claim * min(budget, total) / total). Used for protection shares
+// and the fractional part of large I/O reservations.
+u64 capped_share(u64 claim, u64 total, u64 budget) {
+    if (total <= budget || !claim) {
+        return claim;
+    }
+    if (budget <= UINT64_MAX / claim) {
+        return claim * budget / total;
+    }
+    // Exact floor(claim * budget / total) without a 128-bit division runtime.
+    constexpr usize MINIOS_PROC_CONTAINER_SHARE_PRODUCT_BITS = sizeof(u64) * __CHAR_BIT__;
+    u64 quotient = 0;
+    u64 remainder = 0;
+    for (auto bit = MINIOS_PROC_CONTAINER_SHARE_PRODUCT_BITS; bit; --bit) {
+        quotient <<= 1;
+        if (remainder >= total - remainder) {
+            remainder -= total - remainder;
+            ++quotient;
+        } else {
+            remainder += remainder;
+        }
+        if ((claim >> (bit - 1)) & 1) {
+            if (remainder >= total - budget) {
+                remainder -= total - budget;
+                ++quotient;
+            } else {
+                remainder += budget;
+            }
+        }
+    }
+    return quotient;
+}
+
 u64 pressure_mul_q31(u64 left, u64 right) {
     return (left * right) >> MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS;
 }
@@ -269,6 +302,60 @@ bool Cgroup::charge_kernel(u64 bytes) {
         propagate_memory_event_ancestors(this, true, false);
     }
     return true;
+}
+
+void IoUsage::add(bool write, u64 bytes, u64 operations) {
+    auto& volume = write ? this->write_bytes : this->read_bytes;
+    auto& count = write ? this->writes : this->reads;
+    volume = pressure_add_saturating(volume, bytes);
+    count = pressure_add_saturating(count, operations);
+}
+
+void IoLimiter::configure(const IoLimits& limits) {
+    if (this->limits_ == limits) {
+        return;
+    }
+    this->limits_ = limits;
+    ++this->generation_;
+    this->read_bytes_until_us_ = 0;
+    this->write_bytes_until_us_ = 0;
+    this->reads_until_us_ = 0;
+    this->writes_until_us_ = 0;
+}
+
+u64 IoLimiter::reserve(const IoUsage& usage, u64 now_us) {
+    u64 deadline = 0;
+    const auto reserve_one = [&](u64 units, u64 per_second, u64& until_us) {
+        if (!units || !per_second) {
+            return;
+        }
+        constexpr u64 MINIOS_PROC_CONTAINER_IO_US_PER_SECOND = 1'000'000;
+        const auto whole = units / per_second;
+        const auto remainder = units % per_second;
+        u64 duration_us = UINT64_MAX;
+        if (whole <= UINT64_MAX / MINIOS_PROC_CONTAINER_IO_US_PER_SECOND) {
+            const auto seconds_us = whole * MINIOS_PROC_CONTAINER_IO_US_PER_SECOND;
+            u64 fraction_us = 0;
+            if (remainder <= UINT64_MAX / MINIOS_PROC_CONTAINER_IO_US_PER_SECOND) {
+                const auto fraction = remainder * MINIOS_PROC_CONTAINER_IO_US_PER_SECOND;
+                fraction_us = fraction / per_second + (fraction % per_second != 0);
+            } else {
+                // ceil(scale * r / d) = scale - floor(scale * (d - r) / d).
+                fraction_us = MINIOS_PROC_CONTAINER_IO_US_PER_SECOND -
+                              capped_share(per_second - remainder, per_second, MINIOS_PROC_CONTAINER_IO_US_PER_SECOND);
+            }
+            duration_us = pressure_add_saturating(seconds_us, fraction_us);
+        }
+        until_us = pressure_add_saturating(until_us > now_us ? until_us : now_us, duration_us);
+        if (deadline < until_us) {
+            deadline = until_us;
+        }
+    };
+    reserve_one(usage.read_bytes, this->limits_.rbps, this->read_bytes_until_us_);
+    reserve_one(usage.write_bytes, this->limits_.wbps, this->write_bytes_until_us_);
+    reserve_one(usage.reads, this->limits_.riops, this->reads_until_us_);
+    reserve_one(usage.writes, this->limits_.wiops, this->writes_until_us_);
+    return deadline;
 }
 
 void Cgroup::release_kernel(u64 bytes) {
@@ -499,9 +586,13 @@ lib::Atomic<u64> g_cgroup_hierarchy_version{1};
 lib::Atomic<u64> g_next_cgroup_id{2};
 lib::Atomic<u32> g_cgroup_mount_flags{0};
 
-void note_block_wait(u64 elapsed_us) {
+void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us,
+                  const drivers::virtio_blk::Completion* transfer);
+
+void note_block_completion(const drivers::virtio_blk::Completion& sample) {
     if (auto* const task = sched::current()) {
-        cgroup_note_pressure(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, elapsed_us, elapsed_us);
+        account_task(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, sample.elapsed_us,
+                     sample.elapsed_us, &sample);
     }
 }
 
@@ -538,6 +629,7 @@ void init() {
     g_root_cgroup.memory_oom_group_kills_local = 0;
     const auto pressure_now = arch::timer::microseconds();
     g_root_cgroup.pressure_enabled = true;
+    g_root_cgroup.io_usage = {};
     reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.io_pressure, pressure_now);
@@ -619,20 +711,24 @@ void init() {
 
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
-    drivers::virtio_blk::set_wait_observer(note_block_wait);
+    drivers::virtio_blk::set_completion_observer(note_block_completion);
 }
 
-void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us) {
-    if (!some_us && !full_us) {
-        return;
-    }
+namespace {
+void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us,
+                  const drivers::virtio_blk::Completion* transfer) {
     // Migration drops the old reference only after publishing the new pointer.
     // Take one group lock at a time and never take the registry or device lock here.
-    sync::IrqLockGuard membership(task.psi_membership_lock);
+    sync::IrqLockGuard membership(task.cgroup_membership_lock);
     auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
+    bool limited = false;
     usize depth = 0;
     while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
         sync::IrqLockGuard guard(cursor->lock);
+        if (transfer && transfer->operations) {
+            cursor->io_usage.add(transfer->write, transfer->bytes, transfer->operations);
+            limited = limited || cursor->io_limiter.limits().active();
+        }
         if (cursor->pressure_enabled) {
             const auto some_only =
                 resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE && cursor->pids_current != 1;
@@ -643,6 +739,16 @@ void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some
         }
         cursor = cursor->parent;
         ++depth;
+    }
+    if (limited && task.process) {
+        task.pending_io.add(transfer->write, transfer->bytes, transfer->operations);
+    }
+}
+}  // namespace
+
+void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us) {
+    if (some_us || full_us) {
+        account_task(task, resource, some_us, full_us, nullptr);
     }
 }
 
@@ -1622,47 +1728,16 @@ MemoryDemand memory_demand(const Cgroup& group, u64 pages) {
              pages < group.memory_low_pages ? pages : group.memory_low_pages}};
 }
 
-u64 protected_share(u64 claim, u64 total, u64 budget) {
-    if (total <= budget || !claim) {
-        return claim;
-    }
-    if (budget <= UINT64_MAX / claim) {
-        return claim * budget / total;
-    }
-    // Exact floor(claim * budget / total) without a 128-bit division runtime.
-    constexpr usize MINIOS_PROC_CONTAINER_PROTECTION_SHARE_BITS = sizeof(u64) * __CHAR_BIT__;
-    u64 quotient = 0;
-    u64 remainder = 0;
-    for (auto bit = MINIOS_PROC_CONTAINER_PROTECTION_SHARE_BITS; bit; --bit) {
-        quotient <<= 1;
-        if (remainder >= total - remainder) {
-            remainder -= total - remainder;
-            ++quotient;
-        } else {
-            remainder += remainder;
-        }
-        if ((claim >> (bit - 1)) & 1) {
-            if (remainder >= total - budget) {
-                remainder -= total - budget;
-                ++quotient;
-            } else {
-                remainder += budget;
-            }
-        }
-    }
-    return quotient;
-}
-
 u64 distribute_budget(const MemoryLevel& level, u64 MemoryBudget::* field, u64 budget, bool recursive) {
     const auto claim = level.child.claim.*field;
     const auto total = level.total.*field;
     if (budget <= total || !recursive) {
-        return protected_share(claim, total, budget);
+        return capped_share(claim, total, budget);
     }
     // Only the part of each subtree above its own guarantee competes for
     // unused protection. Crediting the whole usage would count claims twice.
     const auto unprotected = level.child.usage_pages - claim;
-    return claim + protected_share(unprotected, level.parent_pages - total, budget - total);
+    return claim + capped_share(unprotected, level.parent_pages - total, budget - total);
 }
 
 // Walk up once to collect utilized claims, then distribute from the first
@@ -2301,6 +2376,14 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
         sync::IrqLockGuard guard(group->lock);
         group->subtree_controls = (current | to_enable) & ~to_disable;
     }
+    if ((to_enable | to_disable) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT) {
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto* const child = lib::container_of(link, &Cgroup::child_link);
+            sync::IrqLockGuard guard(child->lock);
+            child->io_limiter.configure({});
+            child->io_usage = {};
+        }
+    }
     // Both positive and negative lookups on every mount depend on delegation.
     g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return 0;
@@ -2804,13 +2887,13 @@ void detach(sched::Task& task) {
     if (task.cgroup) {
         auto* const previous = task.cgroup;
         {
-            sync::IrqLockGuard guard(previous->lock);
-            --previous->nr_tasks;
+            sync::IrqLockGuard membership(task.cgroup_membership_lock);
+            task.cgroup = nullptr;
         }
         pids_uncharge_hierarchy(previous);
         {
-            sync::IrqLockGuard membership(task.psi_membership_lock);
-            task.cgroup = nullptr;
+            sync::IrqLockGuard guard(previous->lock);
+            --previous->nr_tasks;
         }
         destroy_cgroup(previous);
     }
@@ -2934,19 +3017,20 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         sync::IrqLockGuard guard(target->lock);
         ++target->nr_tasks;
     }
+    {
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        task.cgroup = target == &g_root_cgroup ? nullptr : target;
+        task.allocation_group = allocation;
+    }
+    refresh_task_weight_locked(task);
+    pids_transfer(old, target);
+    // Keep the old parent chain linked until the final accounting walk.
     if (old != &g_root_cgroup) {
         sync::IrqLockGuard guard(old->lock);
         if (old->nr_tasks) {
             --old->nr_tasks;
         }
     }
-    {
-        sync::IrqLockGuard membership(task.psi_membership_lock);
-        task.cgroup = target == &g_root_cgroup ? nullptr : target;
-        task.allocation_group = allocation;
-    }
-    refresh_task_weight_locked(task);
-    pids_transfer(old, target);
     destroy_cgroup(old);
     sched::wake_cgroup_freeze_waiters();
 }
@@ -3172,6 +3256,77 @@ u64 take_swap_high_delay_ticks(sched::Task& task) {
         cursor = cursor->parent;
     }
     return max_ticks;
+}
+
+void throttle_io(sched::Task& task) {
+    if (!task.pending_io.reads && !task.pending_io.writes) {
+        return;
+    }
+    // No borrowed group pointers survive a sleep. Keep this batch's position
+    // in each ancestor's queue; later arrivals cannot extend its deadline.
+    struct Reservation {
+        u64 id;
+        u64 generation;
+        u64 until_us;
+    };
+    Reservation plan[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
+    const auto started_us = arch::timer::microseconds();
+    {
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        auto* group = task.cgroup;
+        for (auto& slot : plan) {
+            if (!group || group == &g_root_cgroup) {
+                break;
+            }
+            sync::IrqLockGuard guard(group->lock);
+            auto& limiter = group->io_limiter;
+            slot = {group->id, limiter.generation(), limiter.reserve(task.pending_io, started_us)};
+            group = group->parent;
+        }
+        task.pending_io = {};
+    }
+    constexpr u64 MINIOS_PROC_CONTAINER_IO_TICK_US =
+        arch::timer::MINIOS_ARCH_TIMER_MICROSECONDS_PER_SECOND / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    constexpr u64 MINIOS_PROC_CONTAINER_IO_RECHECK_TICKS = arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / 10;
+    bool slept = false;
+    while (task.process && !task.io_canceled.load()) {
+        if (task.group_leader().group_exit.load() != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS) {
+            break;
+        }
+        u64 deadline = 0;
+        {
+            sync::IrqLockGuard membership(task.cgroup_membership_lock);
+            auto* group = task.cgroup;
+            for (const auto& slot : plan) {
+                if (!group || group->id != slot.id) {
+                    break;
+                }
+                sync::IrqLockGuard guard(group->lock);
+                if (slot.until_us > deadline && group->io_limiter.generation() == slot.generation) {
+                    deadline = slot.until_us;
+                }
+                group = group->parent;
+            }
+        }
+        const auto now_us = arch::timer::microseconds();
+        const auto ticks = deadline > now_us ? (deadline - now_us) / MINIOS_PROC_CONTAINER_IO_TICK_US : 0;
+        if (!ticks) {
+            break;
+        }
+        const auto chunk =
+            ticks < MINIOS_PROC_CONTAINER_IO_RECHECK_TICKS ? ticks : MINIOS_PROC_CONTAINER_IO_RECHECK_TICKS;
+        sched::WaitEntry entry{};
+        sched::prepare_to_wait(task.process->changes, &entry);
+        if (!task.io_canceled.load()) {
+            sched::schedule_sleep_until(arch::timer::ticks() + chunk);
+            slept = true;
+        }
+        sched::finish_wait(task.process->changes, &entry);
+    }
+    if (slept) {
+        const auto elapsed_us = arch::timer::microseconds() - started_us;
+        cgroup_note_pressure(task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, elapsed_us, elapsed_us);
+    }
 }
 
 void throttle_swap_high(sched::Task& task) {

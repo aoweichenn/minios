@@ -4,6 +4,7 @@
 #include <lib/list.hpp>
 #include <lib/types.hpp>
 #include <mm/page.hpp>
+#include <proc/io_control.hpp>
 #include <proc/seccomp.hpp>
 #include <sync/spinlock.hpp>
 
@@ -155,6 +156,7 @@ struct Task {
     // 触发 memory.high/memory.swap.high 后累计的待限流计费页数，在返回用户态路径消费。
     u64 memory_high_over_pages = 0;
     u64 swap_high_over_pages = 0;
+    proc::IoUsage pending_io{};  // Current task only; consumed before returning to user space.
     u32 visible_pid() const { return this->pid_ns ? this->ns_pid : this->pid; }
     u32 visible_ppid() const { return this->pid_ns ? this->ns_ppid : this->ppid; }
     proc::MountNamespace* mnt_ns = nullptr;
@@ -164,8 +166,8 @@ struct Task {
     proc::TimeNamespace* time_ns = nullptr;
     proc::TimeNamespace* time_for_children_ns = nullptr;
     proc::CgroupNamespace* cgroup_ns = nullptr;
-    // Serializes PSI sampling against migration and release of the task's group reference.
-    sync::IrqSpinLock psi_membership_lock{};
+    // Serializes pressure and block accounting against migration and release of the group reference.
+    sync::IrqSpinLock cgroup_membership_lock{};
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

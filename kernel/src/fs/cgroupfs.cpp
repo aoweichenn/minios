@@ -1,3 +1,4 @@
+#include <drivers/virtio_blk.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
@@ -59,6 +60,8 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_MEMORY_MIN_KIND = 40,
     MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND = 41,
     MINIOS_FS_CGROUPFS_PRESSURE_KIND = 42,
+    MINIOS_FS_CGROUPFS_IO_STAT_KIND = 43,
+    MINIOS_FS_CGROUPFS_IO_MAX_KIND = 44,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -71,6 +74,9 @@ constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_TWO_DIGIT_LIMIT = 10;
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT = 10000;
 constexpr u64 MINIOS_FS_CGROUPFS_PRESSURE_HUNDREDTHS_DIVISOR = 100;
 constexpr u32 MINIOS_FS_CGROUPFS_PRESSURE_TWO_DIGIT_LIMIT = 10;
+// MiniFS is backed by a single disk. Use the same dev_t reported by statx.
+constexpr char MINIOS_FS_CGROUPFS_IO_DEVICE_TEXT[] = "0:1";
+constexpr char MINIOS_FS_CGROUPFS_IO_MAX_TEXT[] = "max";
 constexpr u32 MINIOS_FS_CGROUPFS_RECLAIM_KIB_SHIFT = 10;
 constexpr u32 MINIOS_FS_CGROUPFS_RECLAIM_MIB_SHIFT = 20;
 constexpr u32 MINIOS_FS_CGROUPFS_RECLAIM_GIB_SHIFT = 30;
@@ -226,6 +232,14 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND;
         return true;
     }
+    if (strcmp(name, "io.stat") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND;
+        return true;
+    }
+    if (strcmp(name, "io.max") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND;
+        return true;
+    }
     if (strcmp(name, "cgroup.pressure") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND;
         return true;
@@ -327,6 +341,11 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
 
 bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
+            return true;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
@@ -374,6 +393,7 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
 
 bool cgroup_kind_root_hidden(CgroupFileKind kind) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
@@ -441,6 +461,9 @@ bool is_memory_threshold(CgroupFileKind kind) {
 }
 
 bool cgroup_file_is_writable(CgroupFileKind kind) {
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
+        return true;
+    }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {
         return true;
     }
@@ -559,58 +582,86 @@ void render_pid_list(const CgroupFileData& data, CgroupOutput& out, bool threads
     }
 }
 
-void render_subtree_control(proc::Cgroup* group, CgroupOutput& out) {
-    u32 controls = 0;
-    {
-        sync::IrqLockGuard guard(group->lock);
-        controls = group->subtree_controls;
-    }
+struct Controller {
+    const char* name;
+    u32 bit;
+};
+constexpr Controller MINIOS_FS_CGROUPFS_CONTROLLER_TABLE[] = {
+    {"cpu", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT},
+    {"io", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT},
+    {"memory", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT},
+    {"pids", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT},
+};
+
+void render_controllers(u32 controls, CgroupOutput& out) {
     bool any = false;
-    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
-        out.append_text("cpu");
-        any = true;
-    }
-    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT) {
-        if (any) {
-            out.append_text(" ");
+    for (const auto& controller : MINIOS_FS_CGROUPFS_CONTROLLER_TABLE) {
+        if (!(controls & controller.bit)) {
+            continue;
         }
-        out.append_text("memory");
-        any = true;
-    }
-    if (controls & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
         if (any) {
-            out.append_text(" ");
+            out.append_char(' ');
         }
-        out.append_text("pids");
+        out.append_text(controller.name);
         any = true;
     }
-    (void)any;
-    out.append_text("\n");
+    out.append_char('\n');
 }
 
-void render_controllers(proc::Cgroup* group, CgroupOutput& out) {
-    const auto available = proc::container::cgroup_available_controllers(group);
-    bool any = false;
-    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
-        out.append_text("cpu");
-        any = true;
+void render_io_stat(proc::Cgroup& group, CgroupOutput& out) {
+    proc::IoUsage usage{};
+    {
+        sync::IrqLockGuard guard(group.lock);
+        usage = group.io_usage;
     }
-    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT) {
-        if (any) {
-            out.append_text(" ");
+    if (!usage.reads && !usage.writes) {
+        return;
+    }
+    out.append_text(MINIOS_FS_CGROUPFS_IO_DEVICE_TEXT);
+    out.append_text(" rbytes=");
+    out.append_u64(usage.read_bytes);
+    out.append_text(" wbytes=");
+    out.append_u64(usage.write_bytes);
+    out.append_text(" rios=");
+    out.append_u64(usage.reads);
+    out.append_text(" wios=");
+    out.append_u64(usage.writes);
+    out.append_text(" dbytes=0 dios=0\n");
+}
+
+struct IoField {
+    const char* name;
+    u64 proc::IoLimits::* rate;
+    u64 unlimited;
+};
+constexpr IoField MINIOS_FS_CGROUPFS_IO_FIELDS[] = {
+    {"rbps", &proc::IoLimits::rbps, UINT64_MAX},
+    {"wbps", &proc::IoLimits::wbps, UINT64_MAX},
+    {"riops", &proc::IoLimits::riops, UINT32_MAX},
+    {"wiops", &proc::IoLimits::wiops, UINT32_MAX},
+};
+
+void render_io_max(proc::Cgroup& group, CgroupOutput& out) {
+    proc::IoLimits limits{};
+    {
+        sync::IrqLockGuard guard(group.lock);
+        limits = group.io_limiter.limits();
+    }
+    if (!limits.active()) {
+        return;
+    }
+    out.append_text(MINIOS_FS_CGROUPFS_IO_DEVICE_TEXT);
+    for (const auto& field : MINIOS_FS_CGROUPFS_IO_FIELDS) {
+        out.append_char(' ');
+        out.append_text(field.name);
+        out.append_char('=');
+        if (const auto rate = limits.*field.rate) {
+            out.append_u64(rate);
+        } else {
+            out.append_text(MINIOS_FS_CGROUPFS_IO_MAX_TEXT);
         }
-        out.append_text("memory");
-        any = true;
     }
-    if (available & proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
-        if (any) {
-            out.append_text(" ");
-        }
-        out.append_text("pids");
-        any = true;
-    }
-    (void)any;
-    out.append_text("\n");
+    out.append_char('\n');
 }
 
 void render_memory_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
@@ -1039,11 +1090,20 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CONTROLLERS_KIND: {
-            render_controllers(group, out);
+            render_controllers(proc::container::cgroup_available_controllers(group), out);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_SUBTREE_CONTROL_KIND: {
-            render_subtree_control(group, out);
+            sync::IrqLockGuard guard(group->lock);
+            render_controllers(group->subtree_controls, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND: {
+            render_io_stat(*group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
+            render_io_max(*group, out);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND: {
@@ -1449,6 +1509,8 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cpu.pressure",
                                  "memory.pressure",
                                  "io.pressure",
+                                 "io.stat",
+                                 "io.max",
                                  "cgroup.pressure",
                                  "memory.peak",
                                  "cpu.max",
@@ -1637,6 +1699,79 @@ bool parse_cgroup_u64(const char* text, usize length, usize& position, u64& out)
     return true;
 }
 
+FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
+    usize pos = 0;
+    u64 major = 0;
+    u64 minor = 0;
+    if (!parse_cgroup_u64(text, length, pos, major) || pos >= length) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (text[pos] != ':' || pos + 1 >= length) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    ++pos;
+    if (is_cgroup_space(text[pos]) || !parse_cgroup_u64(text, length, pos, minor)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (pos == length || !is_cgroup_space(text[pos])) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (major != 0 || minor != 1) {
+        return MINIOS_FS_ERROR_NO_DEVICE_CODE;
+    }
+    if (!drivers::virtio_blk::is_real_virtio()) {
+        return MINIOS_FS_ERROR_NO_DEVICE_CODE;
+    }
+    // Zero is invalid input, so it can represent an omitted field. Merge
+    // under the group lock only after validating the complete update.
+    proc::IoLimits update{};
+    while (skip_cgroup_space(text, length, pos)) {
+        const auto start = pos;
+        while (pos < length && !is_cgroup_space(text[pos])) {
+            ++pos;
+        }
+        const IoField* field = nullptr;
+        for (const auto& candidate : MINIOS_FS_CGROUPFS_IO_FIELDS) {
+            const auto size = strlen(candidate.name);
+            if (pos - start <= size || text[start + size] != '=') {
+                continue;
+            }
+            if (!memcmp(text + start, candidate.name, size)) {
+                field = &candidate;
+                break;
+            }
+        }
+        if (!field) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        auto value_pos = start + strlen(field->name) + 1;
+        u64 value = 0;
+        constexpr usize MINIOS_FS_CGROUPFS_IO_MAX_LENGTH = sizeof(MINIOS_FS_CGROUPFS_IO_MAX_TEXT) - 1;
+        if (pos - value_pos == MINIOS_FS_CGROUPFS_IO_MAX_LENGTH &&
+            !memcmp(text + value_pos, MINIOS_FS_CGROUPFS_IO_MAX_TEXT, MINIOS_FS_CGROUPFS_IO_MAX_LENGTH)) {
+            value = field->unlimited;
+        } else if (!parse_cgroup_u64(text, pos, value_pos, value) || value_pos != pos) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        if (!value) {
+            return MINIOS_FS_ERROR_RANGE_CODE;
+        }
+        if (value == 1) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        update.*field->rate = value;
+    }
+    sync::IrqLockGuard guard(group.lock);
+    auto limits = group.io_limiter.limits();
+    for (const auto& field : MINIOS_FS_CGROUPFS_IO_FIELDS) {
+        if (const auto value = update.*field.rate) {
+            limits.*field.rate = value >= field.unlimited ? 0 : value;
+        }
+    }
+    group.io_limiter.configure(limits);
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 bool parse_cgroup_type_threaded(const char* text, usize length) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
@@ -1696,13 +1831,13 @@ bool parse_subtree_control(const char* text, usize length, u32& enable, u32& dis
         }
         const auto token_length = position - start;
         u32 bit = 0;
-        if (token_length == 3 && strncmp(text + start, "cpu", 3) == 0) {
-            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
-        } else if (token_length == 6 && strncmp(text + start, "memory", 6) == 0) {
-            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
-        } else if (token_length == 4 && strncmp(text + start, "pids", 4) == 0) {
-            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
-        } else {
+        for (const auto& controller : MINIOS_FS_CGROUPFS_CONTROLLER_TABLE) {
+            if (token_length == strlen(controller.name) && !memcmp(text + start, controller.name, token_length)) {
+                bit = controller.bit;
+                break;
+            }
+        }
+        if (!bit) {
             return false;
         }
         if (sign == '+') {
@@ -2269,6 +2404,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         const auto changed = proc::container::cgroup_update_subtree_control(data->group, enable, disable);
         if (changed < 0) {
             return static_cast<isize>(changed);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
+        const auto result = update_io_max(*data->group, text, length);
+        if (result != MINIOS_FS_ERROR_NONE_CODE) {
+            return static_cast<isize>(result);
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         u64 pages = 0;

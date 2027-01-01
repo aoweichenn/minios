@@ -18172,6 +18172,13 @@ constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_PRESSURE[] = "/tmp/abi/cgroup-moun
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/cgroup.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/io.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PRESSURE[] = "/tmp/abi/cgroup-mount/cgroup.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT[] = "/tmp/abi/cgroup-mount/io.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX[] = "/tmp/abi/cgroup-mount/io.max";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_STAT[] = "/tmp/abi/cgroup-mount/parent/io.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_MAX[] = "/tmp/abi/cgroup-mount/parent/io.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT[] = "/tmp/abi/cgroup-mount/parent/child/io.stat";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX[] = "/tmp/abi/cgroup-mount/parent/child/io.max";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_IO_STAT[] = "/tmp/abi/cgroup-mount/thread-root/threaded/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH[] = "/tmp/abi/cgroup-mount/parent/child/memory.high";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_LOW[] = "/tmp/abi/cgroup-mount/parent/child/memory.low";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MIN[] = "/tmp/abi/cgroup-mount/parent/child/memory.min";
@@ -27087,6 +27094,129 @@ bool cgroup_sync_minifs() {
     return waited_child_ok(child);
 }
 
+bool cgroup_io_empty(const char* path) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    char byte = 0;
+    const auto length = read(fd, &byte, 1);
+    close(fd);
+    return length == 0;
+}
+
+bool cgroup_io_delegation_checks() {
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX) ||
+        cgroup_path_missing(MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT)) {
+        return false;
+    }
+    if (!cgroup_io_empty(MINIOS_LAB_FS_CGROUP_PARENT_IO_MAX) ||
+        !cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+io\n")) {
+        return false;
+    }
+    if (!cgroup_io_empty(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT) || !cgroup_io_empty(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX, "bad\n", EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX, "999:999 wbps=4096\n", ENODEV)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "-io\n")) {
+        return false;
+    }
+    return cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT) &&
+           cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_IO_MAX);
+}
+
+bool cgroup_io_limit_checks() {
+    constexpr char MINIOS_LAB_FS_CGROUP_IO_CONFIG[] = "0:1 rbps=4096 wbps=131072 riops=12 wiops=32\n";
+    constexpr char MINIOS_LAB_FS_CGROUP_IO_PARTIAL[] = "0:1 rbps=max wbps=131072 riops=max wiops=32\n";
+    constexpr char MINIOS_LAB_FS_CGROUP_IO_RESET[] = "0:1 rbps=max wbps=max riops=max wiops=max\n";
+    const auto* const path = MINIOS_LAB_FS_CGROUP_PARENT_IO_MAX;
+    if (!write_text_to_path(path, MINIOS_LAB_FS_CGROUP_IO_CONFIG) ||
+        !cgroup_file_matches(path, MINIOS_LAB_FS_CGROUP_IO_CONFIG)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "0:1 wbps=2048 bad=10", EINVAL) ||
+        !cgroup_file_matches(path, MINIOS_LAB_FS_CGROUP_IO_CONFIG)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(path, "0:1 riops=0", ERANGE) ||
+        !write_text_to_path_errno(path, "0:1 wbps=1", EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path(path, "0:1 rbps=max riops=4294967295\n") ||
+        !cgroup_file_matches(path, MINIOS_LAB_FS_CGROUP_IO_PARTIAL)) {
+        return false;
+    }
+    if (!write_text_to_path(path, MINIOS_LAB_FS_CGROUP_IO_RESET) || !cgroup_io_empty(path)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+io\n")) {
+        return false;
+    }
+    if (!write_text_to_path(path, "0:1 wiops=512\n")) {
+        return false;
+    }
+    timespec start{};
+    timespec finish{};
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0 || !cgroup_sync_minifs()) {
+        return false;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &finish) != 0) {
+        return false;
+    }
+    if (!write_text_to_path(path, MINIOS_LAB_FS_CGROUP_IO_RESET)) {
+        return false;
+    }
+    constexpr size_t MINIOS_LAB_FS_CGROUP_IO_STAT_BYTES = 256;
+    char stats[MINIOS_LAB_FS_CGROUP_IO_STAT_BYTES]{};
+    char parent[MINIOS_LAB_FS_CGROUP_IO_STAT_BYTES]{};
+    size_t length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT, stats, sizeof(stats), length)) {
+        return false;
+    }
+    if (!read_status_text(MINIOS_LAB_FS_CGROUP_PARENT_IO_STAT, parent, sizeof(parent), length) ||
+        strcmp(stats, parent)) {
+        return false;
+    }
+    if (!strstr(stats, "0:1 rbytes=") || !strstr(stats, " dbytes=0 dios=0\n")) {
+        return false;
+    }
+    const auto* const bytes = strstr(stats, " wbytes=");
+    const auto* const ops = strstr(stats, " wios=");
+    if (!bytes || !ops) {
+        return false;
+    }
+    constexpr uint64_t MINIOS_LAB_FS_CGROUP_IO_BLOCK_BYTES = 4096;
+    const auto read_number = [](const char* key, uint64_t& value) {
+        const auto* const first = strchr(key, '=') + 1;
+        const auto* const end = strchr(first, ' ');
+        return end && parse_u64_token(first, static_cast<size_t>(end - first), value);
+    };
+    uint64_t writes = 0;
+    uint64_t written = 0;
+    if (!read_number(ops, writes) || !read_number(bytes, written)) {
+        return false;
+    }
+    if (!writes || written != writes * MINIOS_LAB_FS_CGROUP_IO_BLOCK_BYTES) {
+        return false;
+    }
+    constexpr int64_t MINIOS_LAB_FS_CGROUP_IO_US_PER_SECOND = 1000000;
+    constexpr int64_t MINIOS_LAB_FS_CGROUP_IO_NS_PER_US = 1000;
+    constexpr uint64_t MINIOS_LAB_FS_CGROUP_IO_WRITES_PER_SECOND = 512;
+    constexpr uint64_t MINIOS_LAB_FS_CGROUP_IO_TICK_US = 10000;
+    const auto elapsed_us = (finish.tv_sec - start.tv_sec) * MINIOS_LAB_FS_CGROUP_IO_US_PER_SECOND +
+                            (finish.tv_nsec - start.tv_nsec) / MINIOS_LAB_FS_CGROUP_IO_NS_PER_US;
+    const auto minimum_us = writes * MINIOS_LAB_FS_CGROUP_IO_US_PER_SECOND / MINIOS_LAB_FS_CGROUP_IO_WRITES_PER_SECOND;
+    return elapsed_us >= 0 && static_cast<uint64_t>(elapsed_us) + MINIOS_LAB_FS_CGROUP_IO_TICK_US >= minimum_us;
+}
+
 // The reference image has PSI disabled. Use fresh groups without delegated
 // controllers so that a resource file accidentally tied to a controller fails.
 int32_t check_cgroup_io_pressure() {
@@ -27162,7 +27292,7 @@ int32_t check_cgroup_io_pressure() {
     return 0;
 }
 
-int32_t run_cgroup_io_pressure_checks() {
+int32_t run_cgroup_io_checks(bool pressure) {
     if (!running_minios()) {
         return 0;
     }
@@ -27173,7 +27303,7 @@ int32_t run_cgroup_io_pressure_checks() {
         (void)rmdir(MINIOS_LAB_FS_CGROUP_PARENT);
         return 19;
     }
-    const auto result = check_cgroup_io_pressure();
+    const auto result = pressure ? check_cgroup_io_pressure() : (cgroup_io_limit_checks() ? 0 : 21);
     const auto removed = rmdir(MINIOS_LAB_FS_CGROUP_CHILD) == 0;
     if (rmdir(MINIOS_LAB_FS_CGROUP_PARENT) != 0 || !removed) {
         return 20;
@@ -27874,6 +28004,9 @@ int32_t run_cgroup_threaded_mode() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX)) {
         return 11;
     }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_IO_STAT)) {
+        return 11;
+    }
     if (running_minios() && cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE)) {
         return 11;
     }
@@ -28197,7 +28330,7 @@ int32_t cgroup_mount_child() {
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT, "usage_usec ")) {
         return 80;
     }
-    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids\n")) {
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids +io\n")) {
         return 60;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "cpu")) {
@@ -28235,6 +28368,9 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_LOW) ||
         !cgroup_path_missing(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MIN)) {
+        return 63;
+    }
+    if (!cgroup_io_delegation_checks()) {
         return 63;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids\n")) {
@@ -29230,9 +29366,13 @@ int32_t cgroup_mount_child() {
     if (rmdir(MINIOS_LAB_FS_CGROUP_OUTSIDE) != 0) {
         return 21;
     }
-    const auto io_pressure_result = run_cgroup_io_pressure_checks();
+    const auto io_pressure_result = run_cgroup_io_checks(true);
     if (io_pressure_result != 0) {
         return 300 + io_pressure_result;
+    }
+    const auto io_limit_result = run_cgroup_io_checks(false);
+    if (io_limit_result != 0) {
+        return 300 + io_limit_result;
     }
     const auto cpu_pressure_result = run_cgroup_cpu_pressure_checks();
     if (cpu_pressure_result != 0) {

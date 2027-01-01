@@ -151,6 +151,51 @@ void check_kernel_charges(void*) {
     KASSERT(!group->memory_current_pages, "failed allocation left a charge");
 }
 
+__attribute__((noinline)) void check_io_limits() {
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_BYTES = 4096;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_READ_BPS = 8192;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_WRITE_BPS = 16384;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_READ_IOPS = 4;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_WRITE_IOPS = 2;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_START_US = 111;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_HALF_SECOND_US = 500000;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_WIDE_RATE = UINT64_MAX - 1;
+    constexpr IoLimits MINIOS_TESTS_CONTAINERS_IO_LIMITS{MINIOS_TESTS_CONTAINERS_IO_READ_BPS,
+                                                         MINIOS_TESTS_CONTAINERS_IO_WRITE_BPS,
+                                                         MINIOS_TESTS_CONTAINERS_IO_READ_IOPS,
+                                                         MINIOS_TESTS_CONTAINERS_IO_WRITE_IOPS};
+    IoUsage read{};
+    read.add(false, MINIOS_TESTS_CONTAINERS_IO_BYTES, 1);
+    IoUsage write{};
+    write.add(true, MINIOS_TESTS_CONTAINERS_IO_BYTES, 1);
+    IoLimiter limiter{};
+    KASSERT(!limiter.reserve(read, MINIOS_TESTS_CONTAINERS_IO_START_US), "io: default rate limited");
+    limiter.configure(MINIOS_TESTS_CONTAINERS_IO_LIMITS);
+    const auto first = limiter.reserve(read, MINIOS_TESTS_CONTAINERS_IO_START_US);
+    KASSERT(first == MINIOS_TESTS_CONTAINERS_IO_START_US + MINIOS_TESTS_CONTAINERS_IO_HALF_SECOND_US,
+            "io: read bandwidth");
+    KASSERT(limiter.reserve(write, MINIOS_TESTS_CONTAINERS_IO_START_US) == first, "io: independent write iops");
+    const auto version = limiter.generation();
+    limiter.configure(MINIOS_TESTS_CONTAINERS_IO_LIMITS);
+    KASSERT(limiter.generation() == version, "io: identical write cancelled reservations");
+    KASSERT(limiter.reserve(read, MINIOS_TESTS_CONTAINERS_IO_START_US) ==
+                first + MINIOS_TESTS_CONTAINERS_IO_HALF_SECOND_US,
+            "io: competing readers bypassed shared rate");
+    limiter.configure({.rbps = MINIOS_TESTS_CONTAINERS_IO_WIDE_RATE});
+    KASSERT(limiter.generation() != version, "io: stale reservation after rate change");
+    read.read_bytes = MINIOS_TESTS_CONTAINERS_IO_WIDE_RATE >> 1;
+    KASSERT(limiter.reserve(read, 0) == MINIOS_TESTS_CONTAINERS_IO_HALF_SECOND_US, "io: duration overflow");
+    limiter.configure({.wbps = MINIOS_TESTS_CONTAINERS_IO_WRITE_BPS, .riops = MINIOS_TESTS_CONTAINERS_IO_READ_IOPS});
+    const auto quarter = MINIOS_TESTS_CONTAINERS_IO_HALF_SECOND_US >> 1;
+    KASSERT(limiter.reserve(write, 0) == quarter, "io: write bandwidth");
+    KASSERT(limiter.reserve(read, 0) == quarter, "io: read iops");
+    KASSERT(limiter.reserve(write, UINT64_MAX - 1) == UINT64_MAX, "io: deadline wrapped");
+    write.add(true, UINT64_MAX, UINT64_MAX);
+    KASSERT(write.write_bytes == UINT64_MAX && write.writes == UINT64_MAX, "io: stats wrapped");
+    limiter.configure({});
+    KASSERT(!limiter.reserve(write, 0), "io: max retained debt");
+}
+
 __attribute__((noinline)) void check_pressure_switch() {
     using enum PressureResource;
     constexpr u64 MINIOS_TESTS_CONTAINERS_IO_STALL_US = 715;
@@ -451,6 +496,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_io_limits();
     check_pressure_switch();
     check_cgroup_pressure_and_oom();
     check_cgroup_memory_protection();

@@ -2523,6 +2523,7 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
                 return false;
             }
         }
+        proc::container::throttle_io(task);
         proc::container::throttle_swap_high(task);
         if (task.io_canceled.load()) {
             return false;

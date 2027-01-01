@@ -3,6 +3,7 @@
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
+#include <proc/io_control.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs {
@@ -52,10 +53,12 @@ constexpr usize MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT = 16;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT = 1U << 2;
-constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT |
-                                                               MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
-                                                               MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
-constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL = MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT = 1U << 3;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED =
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT |
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL =
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG = 1U << 2;
@@ -203,6 +206,8 @@ struct Cgroup {
     CgroupPressure cpu_pressure{};
     CgroupPressure memory_pressure{};
     CgroupPressure io_pressure{};
+    IoUsage io_usage{};
+    IoLimiter io_limiter{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
@@ -465,6 +470,9 @@ void throttle_swap_high(sched::Task& task);
 [[nodiscard]] u64 memory_high_delay_ticks(u64 usage_pages, u64 high_pages, u64 charged_pages);
 [[nodiscard]] u64 take_memory_high_delay_ticks(sched::Task& task);
 void throttle_memory_high(sched::Task& task);
+// Current task only, at the return-to-user boundary with no device or filesystem
+// locks held. Reserve once per ancestor; stop on exit, migration or limit change.
+void throttle_io(sched::Task& task);
 
 }  // namespace container
 }  // namespace proc

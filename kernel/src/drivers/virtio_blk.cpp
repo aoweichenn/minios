@@ -98,17 +98,18 @@ struct VirtioBlkReq {
 };
 
 sync::IrqSpinLock g_blk_lock;
-lib::Atomic<WaitObserver> g_wait_observer{nullptr};
+lib::Atomic<CompletionObserver> g_completion_observer{nullptr};
 
 // A flush may submit several requests. Accumulate only time spent waiting
 // for the device, including failed completions, and publish outside g_blk_lock.
 struct DeviceWait {
     u64 cycles = 0;
+    Completion sample{};
     ~DeviceWait() {
-        const auto elapsed_us = this->cycles / arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_PER_MICROSECOND;
-        if (elapsed_us) {
-            if (const auto observer = g_wait_observer.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-                observer(elapsed_us);
+        this->sample.elapsed_us = this->cycles / arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_PER_MICROSECOND;
+        if (this->sample.elapsed_us || this->sample.operations) {
+            if (const auto observer = g_completion_observer.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+                observer(this->sample);
             }
         }
     }
@@ -279,6 +280,11 @@ bool do_virtio_io(DeviceWait& wait, u64 block_no, u32 type, BlockBuffers buffers
 
     if (*g_req_status != 0) {
         return false;
+    }
+    if (type != MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE) {
+        wait.sample.write = is_write;
+        wait.sample.bytes += length;
+        ++wait.sample.operations;
     }
     if (type == MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE) {
         memcpy(buffers.destination, g_dma_buf, length);
@@ -705,8 +711,8 @@ void fail_read_once(u32 nth) {
     g_read_countdown = nth;
 }
 
-void set_wait_observer(WaitObserver observer) {
-    g_wait_observer.store(observer, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+void set_completion_observer(CompletionObserver observer) {
+    g_completion_observer.store(observer, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
 bool read_block(u64 block_no, void* buf) {

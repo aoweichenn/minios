@@ -188,6 +188,11 @@ class CryptoTests(unittest.TestCase):
             expected.extend(output[:count])
             key = hmac.digest(key, value + b"\x00", "sha256")
             value = hmac.digest(key, value, "sha256")
+        entropy = bytes(reversed(seed))
+        for prefix in (b"\x00", b"\x01"):
+            key = hmac.digest(key, value + prefix + entropy, "sha256")
+            value = hmac.digest(key, value, "sha256")
+        expected.extend(hmac.digest(key, value, "sha256"))
         source = r"""
 #include <assert.h>
 #include <lib/hmac_drbg.hpp>
@@ -203,6 +208,7 @@ int main() {
     lib::HmacDrbg generator{};
     u8 result[lib::HmacDrbg::MINIOS_LIB_DRBG_OUTPUT_LIMIT + 1]{};
     assert(!generator.generate(result, 1) && result[0] == 0);
+    assert(!generator.reseed(seed));
     generator.instantiate(seed);
     assert(!generator.generate(nullptr, 1));
     assert(!generator.generate(result, sizeof(result)));
@@ -213,7 +219,16 @@ int main() {
         assert(memcmp(result, MINIOS_TEST_DRBG_EXPECTED + offset, count) == 0);
         offset += count;
     }
+    u8 entropy[sizeof(seed)]{};
+    for (usize i = 0; i < sizeof(seed); ++i) {
+        entropy[i] = seed[sizeof(seed) - i - 1];
+    }
+    const auto final_bytes = sizeof(MINIOS_TEST_DRBG_EXPECTED) - offset;
+    assert(generator.reseed(entropy));
+    assert(generator.generate(result, final_bytes));
+    assert(memcmp(result, MINIOS_TEST_DRBG_EXPECTED + offset, final_bytes) == 0);
     generator.clear();
+    assert(!generator.reseed(entropy));
     assert(!generator.generate(result, 1));
     generator.instantiate(seed);
     assert(generator.generate(result, 1) && result[0] == MINIOS_TEST_DRBG_EXPECTED[0]);
@@ -221,6 +236,56 @@ int main() {
 """
         run_cpp(source.replace("EXPECTED_BYTES", ",".join(map(str, expected))),
                 "kernel/src/lib/hash.cpp", "kernel/src/lib/crypto.cpp", "kernel/src/lib/hmac_drbg.cpp")
+
+    def test_entropy_refresh_timing_and_dma_ownership(self):
+        run_cpp(r"""
+#include <assert.h>
+#include <drivers/detail/random.hpp>
+
+int main() {
+    using namespace drivers::random::detail;
+    using enum EntropyAction;
+    constexpr u64 MINIOS_TEST_ENTROPY_INTERVAL_TICKS = 6000;
+    constexpr u64 MINIOS_TEST_ENTROPY_TIMEOUT_TICKS = 100;
+    constexpr u32 MINIOS_TEST_ENTROPY_PARTIAL_BYTES = 17;
+    Seed seed{};
+    SeedHistory history{};
+    assert(!history.accept(seed));
+    seed[0] = 1;
+    assert(history.accept(seed));
+    assert(!history.accept(seed));
+    seed[1] = 1;
+    assert(history.accept(seed));
+
+    Refresh refresh{MINIOS_TEST_ENTROPY_INTERVAL_TICKS, MINIOS_TEST_ENTROPY_TIMEOUT_TICKS};
+    auto now = MINIOS_TEST_ENTROPY_INTERVAL_TICKS;
+    assert(refresh.poll(now - 1) == MINIOS_DRIVERS_RNG_ACTION_IDLE);
+    assert(refresh.poll(now) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(refresh.pending() && refresh.offset() == 0);
+    assert(refresh.complete(++now, MINIOS_TEST_ENTROPY_PARTIAL_BYTES) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(refresh.offset() == MINIOS_TEST_ENTROPY_PARTIAL_BYTES);
+    assert(refresh.complete(++now, sizeof(seed) - refresh.offset()) == MINIOS_DRIVERS_RNG_ACTION_RESEED);
+    assert(!refresh.pending());
+    now += MINIOS_TEST_ENTROPY_INTERVAL_TICKS;
+    assert(refresh.poll(now) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(refresh.complete(now + 1, 1) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    now += MINIOS_TEST_ENTROPY_TIMEOUT_TICKS;
+    assert(refresh.poll(now) == MINIOS_DRIVERS_RNG_ACTION_IDLE && refresh.pending());
+    assert(refresh.complete(now, sizeof(seed) - 1) == MINIOS_DRIVERS_RNG_ACTION_DISCARD);
+    assert(!refresh.pending());
+    now += MINIOS_TEST_ENTROPY_INTERVAL_TICKS;
+    assert(refresh.poll(now) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(refresh.offset() == 0);
+    assert(refresh.complete(now, sizeof(seed) + 1) == MINIOS_DRIVERS_RNG_ACTION_STOP);
+    assert(refresh.poll(now + MINIOS_TEST_ENTROPY_INTERVAL_TICKS) == MINIOS_DRIVERS_RNG_ACTION_IDLE);
+
+    Refresh wrap{MINIOS_TEST_ENTROPY_INTERVAL_TICKS, MINIOS_TEST_ENTROPY_TIMEOUT_TICKS};
+    assert(wrap.poll(UINT64_MAX) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(wrap.complete(0, sizeof(seed)) == MINIOS_DRIVERS_RNG_ACTION_RESEED);
+    assert(wrap.poll(MINIOS_TEST_ENTROPY_INTERVAL_TICKS) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT);
+    assert(wrap.complete(MINIOS_TEST_ENTROPY_INTERVAL_TICKS, 0) == MINIOS_DRIVERS_RNG_ACTION_STOP);
+}
+""", "kernel/src/lib/hash.cpp")
 
     def test_known_answers(self):
         run_cpp(MINIOS_TEST_CRYPTO_KNOWN_ANSWER_SOURCE, "kernel/src/lib/hash.cpp", "kernel/src/lib/crypto.cpp")

@@ -5,6 +5,7 @@
 #include <arch/percpu.hpp>
 #include <arch/smp.hpp>
 #include <arch/timer.hpp>
+#include <drivers/random.hpp>
 #include <fs/keyring.hpp>
 #include <fs/output.hpp>
 #include <fs/vfs.hpp>
@@ -2237,6 +2238,7 @@ void on_timer_tick() {
     // 2. Account vruntime & trigger preemption if slice expired
     arch::PerCpu& pcpu = arch::current_cpu();
     if (pcpu.cpu_index == 0) {
+        drivers::random::tick(now_ticks);
         fs::cgroup_pressure_tick();
     }
     Task* cur = static_cast<Task*>(pcpu.current_task);

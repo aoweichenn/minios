@@ -1,5 +1,6 @@
 #include <arch/address.hpp>
 #include <arch/timer.hpp>
+#include <drivers/detail/random.hpp>
 #include <drivers/random.hpp>
 #include <drivers/virtio.hpp>
 #include <lib/hmac_drbg.hpp>
@@ -38,6 +39,9 @@ constexpr u16 MINIOS_DRIVERS_RNG_WRITE_FLAG = 2;
 constexpr u16 MINIOS_DRIVERS_RNG_NO_INTERRUPT_FLAG = 1;
 constexpr usize MINIOS_DRIVERS_RNG_QUEUE_ENTRIES = 8;
 constexpr u64 MINIOS_DRIVERS_RNG_TIMEOUT_CYCLES = arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_HZ;
+constexpr u64 MINIOS_DRIVERS_RNG_REFRESH_SECONDS = 60;
+constexpr u64 MINIOS_DRIVERS_RNG_REFRESH_TICKS =
+    MINIOS_DRIVERS_RNG_REFRESH_SECONDS * arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
 
 struct Descriptor {
     u64 address;
@@ -57,12 +61,17 @@ struct Queue {
     alignas(mm::MINIOS_MM_PAGE_SIZE_BYTES) u16 used_flags = 0;
     volatile u16 used_index = 0;
     volatile Completion used[MINIOS_DRIVERS_RNG_QUEUE_ENTRIES]{};
-    u8 seed[lib::HmacDrbg::MINIOS_LIB_DRBG_SEED_BYTES]{};
+    detail::Seed seed{};
 };
 static_assert(__builtin_offsetof(Queue, used_flags) == mm::MINIOS_MM_PAGE_SIZE_BYTES);
 static_assert(sizeof(Queue) == mm::MINIOS_MM_PAGE_SIZE_BYTES * 2);
 // Never return this storage to the allocator, including on a reset timeout.
 constinit Queue g_queue{};
+// Boot CPU until scheduler initialization, then exclusively CPU 0's tick.
+constinit detail::SeedHistory g_history{};
+constinit detail::Refresh g_refresh{MINIOS_DRIVERS_RNG_REFRESH_TICKS, arch::timer::MINIOS_ARCH_TIMER_TICK_HZ};
+constinit paddr_t g_device_base = 0;
+// Shared with all callers of fill(), serialized by g_lock after boot.
 constinit lib::HmacDrbg g_generator{};
 constinit sync::IrqSpinLock g_lock;
 
@@ -109,6 +118,31 @@ bool configure(Registers reg, u32 version) {
     return true;
 }
 
+void submit(Registers reg, usize offset) {
+    const auto remaining = sizeof(g_queue.seed) - offset;
+    const auto previous = g_queue.available_index;
+    const auto slot = previous % MINIOS_DRIVERS_RNG_QUEUE_ENTRIES;
+    g_queue.descriptors[0] = {arch::physical_address(g_queue.seed + offset), static_cast<u32>(remaining),
+                              MINIOS_DRIVERS_RNG_WRITE_FLAG, 0};
+    g_queue.available[slot] = 0;
+    arch::fence_iorw_iorw();
+    g_queue.available_index = static_cast<u16>(previous + 1);
+    arch::fence_iorw_iorw();
+    reg(MINIOS_DRIVERS_RNG_NOTIFY_OFFSET) = 0;
+}
+
+// Called only after observing a used index change. Zero indicates a
+// protocol failure. Never index the used ring with an untrusted value.
+u32 completion_bytes(Registers reg, u16 previous) {
+    arch::fence_iorw_iorw();
+    reg(MINIOS_DRIVERS_RNG_INTERRUPT_ACK_OFFSET) = reg(MINIOS_DRIVERS_RNG_INTERRUPT_STATUS_OFFSET);
+    const auto slot = previous % MINIOS_DRIVERS_RNG_QUEUE_ENTRIES;
+    if (g_queue.used_index != g_queue.available_index || g_queue.used[slot].id != 0) {
+        return 0;
+    }
+    return g_queue.used[slot].length;
+}
+
 bool receive_seed(Registers reg) {
     const auto started = arch::read_time();
     usize done = 0;
@@ -119,26 +153,14 @@ bool receive_seed(Registers reg) {
         }
         const auto remaining = sizeof(g_queue.seed) - done;
         const auto previous = g_queue.available_index;
-        const auto slot = previous % MINIOS_DRIVERS_RNG_QUEUE_ENTRIES;
-        g_queue.descriptors[0] = {arch::physical_address(g_queue.seed + done), static_cast<u32>(remaining),
-                                  MINIOS_DRIVERS_RNG_WRITE_FLAG, 0};
-        g_queue.available[slot] = 0;
-        arch::fence_iorw_iorw();
-        g_queue.available_index = previous + 1;
-        arch::fence_iorw_iorw();
-        reg(MINIOS_DRIVERS_RNG_NOTIFY_OFFSET) = 0;
+        submit(reg, done);
         const auto completed =
             virtio::wait_used(g_queue.used_index, previous, MINIOS_DRIVERS_RNG_TIMEOUT_CYCLES - elapsed,
                               arch::read_time, arch::cpu_relax);
         if (!completed) {
             return false;
         }
-        arch::fence_iorw_iorw();
-        reg(MINIOS_DRIVERS_RNG_INTERRUPT_ACK_OFFSET) = reg(MINIOS_DRIVERS_RNG_INTERRUPT_STATUS_OFFSET);
-        if (g_queue.used_index != g_queue.available_index || g_queue.used[slot].id != 0) {
-            return false;
-        }
-        const auto received = g_queue.used[slot].length;
+        const auto received = completion_bytes(reg, previous);
         if (!received || received > remaining) {
             return false;
         }
@@ -162,25 +184,53 @@ bool init() {
         }
         const auto configured = configure(reg, version);
         const auto received = configured && receive_seed(reg);
-        const auto stopped =
-            virtio::reset_device(reg(MINIOS_DRIVERS_RNG_STATUS_OFFSET), MINIOS_DRIVERS_RNG_TIMEOUT_CYCLES);
-        if (!stopped) {
+        if (!received || !g_history.accept(g_queue.seed)) {
+            if (virtio::reset_device(reg(MINIOS_DRIVERS_RNG_STATUS_OFFSET), MINIOS_DRIVERS_RNG_TIMEOUT_CYCLES)) {
+                lib::erase_bytes(g_queue.seed, sizeof(g_queue.seed));
+            }
             return false;
         }
-        // Reject a stuck source. This only detects a trivial device failure;
-        // entropy quality remains a property of the configured host backend.
-        u8 difference = 0;
-        for (const auto byte : g_queue.seed) {
-            difference |= static_cast<u8>(byte ^ g_queue.seed[0]);
-        }
-        const auto usable = received && difference != 0;
-        if (usable) {
-            g_generator.instantiate(g_queue.seed);
-        }
+        g_generator.instantiate(g_queue.seed);
         lib::erase_bytes(g_queue.seed, sizeof(g_queue.seed));
-        return usable;
+        g_device_base = base;
+        return true;
     }
     return false;
+}
+
+void tick(u64 now_ticks) {
+    using enum detail::EntropyAction;
+    if (!g_device_base) {
+        return;
+    }
+    const Registers reg{g_device_base};
+    if (!g_refresh.pending()) {
+        if (g_refresh.poll(now_ticks) == MINIOS_DRIVERS_RNG_ACTION_SUBMIT) {
+            submit(reg, g_refresh.offset());
+        }
+        return;
+    }
+    const auto previous = static_cast<u16>(g_queue.available_index - 1);
+    if (g_queue.used_index == previous) {
+        return;
+    }
+    const auto action = g_refresh.complete(now_ticks, completion_bytes(reg, previous));
+    if (action == MINIOS_DRIVERS_RNG_ACTION_STOP) {
+        // Do not reuse storage after a malformed completion.
+        g_device_base = 0;
+        return;
+    }
+    if (action == MINIOS_DRIVERS_RNG_ACTION_SUBMIT) {
+        submit(reg, g_refresh.offset());
+        return;
+    }
+    if (action == MINIOS_DRIVERS_RNG_ACTION_RESEED && g_history.accept(g_queue.seed)) {
+        sync::IrqLockGuard guard(g_lock);
+        if (!g_generator.reseed(g_queue.seed)) {
+            g_device_base = 0;
+        }
+    }
+    lib::erase_bytes(g_queue.seed, sizeof(g_queue.seed));
 }
 
 bool fill(u8* out, usize bytes) {

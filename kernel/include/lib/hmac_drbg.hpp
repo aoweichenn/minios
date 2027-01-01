@@ -17,6 +17,9 @@ public:
     HmacDrbg(const HmacDrbg&) = delete;
     HmacDrbg& operator=(const HmacDrbg&) = delete;
     void instantiate(const u8 (&seed)[MINIOS_LIB_DRBG_SEED_BYTES]);
+    // Mix fresh trusted entropy into the existing state and restart the
+    // request interval. Refuses an uninitialized or cleared generator.
+    [[nodiscard]] bool reseed(const u8 (&entropy)[MINIOS_LIB_DRBG_SEED_BYTES]);
     [[nodiscard]] bool generate(u8* out, usize bytes);
     void clear();
 
@@ -26,6 +29,7 @@ private:
     u8 key_[MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
     u8 value_[MINIOS_LIB_CRYPTO_HMAC_SHA256_BYTES]{};
     u64 requests_left_ = 0;
+    bool initialized_ = false;
 };
 
 }  // namespace lib

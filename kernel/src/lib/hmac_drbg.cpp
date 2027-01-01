@@ -2,18 +2,32 @@
 #include <lib/string.hpp>
 
 namespace lib {
+namespace {
+constexpr u64 MINIOS_LIB_DRBG_REQUEST_LIMIT = 1ULL << 48;
+}
+
 void HmacDrbg::clear() {
     erase_bytes(this->key_, sizeof(this->key_));
     erase_bytes(this->value_, sizeof(this->value_));
     this->requests_left_ = 0;
+    this->initialized_ = false;
 }
 
 void HmacDrbg::instantiate(const u8 (&seed)[MINIOS_LIB_DRBG_SEED_BYTES]) {
-    constexpr u64 MINIOS_LIB_DRBG_REQUEST_LIMIT = 1ULL << 48;
     this->clear();
     memset(this->value_, 1, sizeof(this->value_));
     this->update(seed, sizeof(seed));
     this->requests_left_ = MINIOS_LIB_DRBG_REQUEST_LIMIT;
+    this->initialized_ = true;
+}
+
+bool HmacDrbg::reseed(const u8 (&entropy)[MINIOS_LIB_DRBG_SEED_BYTES]) {
+    if (!this->initialized_) {
+        return false;
+    }
+    this->update(entropy, sizeof(entropy));
+    this->requests_left_ = MINIOS_LIB_DRBG_REQUEST_LIMIT;
+    return true;
 }
 
 void HmacDrbg::advance() {

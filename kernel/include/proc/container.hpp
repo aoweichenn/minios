@@ -402,6 +402,18 @@ struct Cgroup {
     // Failed forks attributed to the requesting pids controller, regardless of which limit was hit.
     u64 pids_fork_failures = 0;
     lib::Atomic<bool> freeze_request{false};
+    // Subtree activity and watch links are serialized by the scheduler's
+    // activity lock. Poll only samples the generation and revocation bit.
+    u32 live_users = 0;
+    u32 parked_users = 0;
+    u32 event_observers = 0;
+    bool published_populated = false;
+    bool published_frozen = false;
+    lib::ListHead event_watch_link{};
+    lib::ListHead event_pending_link{};
+    lib::Atomic<u64> event_version{0};
+    lib::Atomic<bool> events_revoked{false};
+    sched::WaitQueueHead event_waiters{};
     lib::Atomic<bool> kill_active{false};
     u32 nr_tasks = 0;
 

@@ -2728,6 +2728,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
         }
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
+    sched::revoke_cgroup_events(*child);
     if (refresh) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
     }
@@ -3278,11 +3279,7 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         sync::IrqLockGuard guard(target->lock);
         ++target->nr_tasks;
     }
-    {
-        sync::IrqLockGuard membership(task.cgroup_membership_lock);
-        task.cgroup = target == &g_root_cgroup ? nullptr : target;
-        task.allocation_group = allocation;
-    }
+    sched::move_cgroup_membership(task, target == &g_root_cgroup ? nullptr : target, allocation);
     refresh_task_weight_locked(task);
     refresh_task_cpus(task);
     pids_transfer(old, target);

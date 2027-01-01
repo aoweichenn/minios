@@ -88,6 +88,10 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### `cgroup.events` 变化通知
+
+按子树维护存活用户线程和已到达冻结点的线程数。观察者可通过 `EPOLLPRI` 接收人口或冻结完成变化。`cgroup_event_notifications` 和 `cgroup_freeze_completion` 覆盖继承冻结、重复写入、两次变化恢复原值、短读期间的变化、独立打开和 `dup`、删组重建、子进程发布、迁移及收割前退出。MiniOS 分支待统一验证。
+
 ### 冻结完成状态
 
 `cgroup.freeze` 仍显示本组请求。`cgroup.events` 的 `populated` 统计整棵子树中的存活用户线程，`frozen` 仅在本组或祖先请求冻结、所有存活用户线程都到达冻结点后置 1。首次进入用户态、从陷阱返回用户态、可中断的 I/O 和信号等待等路径均检查当前组。迁移后按新组及祖先重判，致命取消允许退出。

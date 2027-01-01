@@ -70,6 +70,14 @@ lib::ListHead g_all_tasks;
 lib::ListHead g_ptrace_zombies;
 WaitQueueHead g_child_wait;
 WaitQueueHead g_cgroup_freeze_wait;
+// Membership lock precedes activity. Never wake waiters while holding
+// either lock. Watch links are pinned by open files, pending links by a
+// separate reference that lasts until the last callback has returned.
+sync::IrqSpinLock g_activity_lock;
+lib::ListHead g_activity_watches;
+lib::ListHead g_activity_pending;
+bool change_live_user(Task& task, bool live);
+void notify_activity();
 lib::Atomic<u64> g_child_events{0};
 
 sync::IrqSpinLock g_sleep_lock;
@@ -400,6 +408,9 @@ void put_traced_worker(Task* worker) {
 }
 
 void finish_exit(Task* prev, Task* leader) {
+    if (change_live_user(*prev, false)) {
+        notify_activity();
+    }
     if (leader) {
         bool traced_zombie = false;
         {
@@ -776,6 +787,8 @@ void init() {
     g_all_tasks.init();
     g_child_wait.init("wait_child");
     g_cgroup_freeze_wait.init("cgroup_freeze");
+    g_activity_watches.init();
+    g_activity_pending.init();
     g_sleep_list.init();
 
     for (usize c = 0; c < arch::MINIOS_ARCH_SMP_CPU_LIMIT; ++c) {
@@ -1108,9 +1121,14 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         task->process->sid = task->process->pgid;
     }
 
+    bool changed = false;
     {
         sync::IrqLockGuard g(g_all_tasks_lock);
         g_all_tasks.push_back(&task->all_link);
+        changed = change_live_user(*task, true);
+    }
+    if (changed) {
+        notify_activity();
     }
 
     enqueue_task(task);
@@ -1278,6 +1296,7 @@ static Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thr
 
 static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns = nullptr,
                           bool new_pid_namespace = false, u32 ptrace_event = 0, ForkOptions options = {}) {
+    bool changed = false;
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const parent_task = current();
@@ -1418,6 +1437,10 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
             child->pid_identity = options.pid_identity->retain();
         }
         g_all_tasks.push_back(&child->all_link);
+        changed = change_live_user(*child, true);
+    }
+    if (changed) {
+        notify_activity();
     }
     enqueue_task(child);
     return true;
@@ -2410,13 +2433,145 @@ bool freeze_requested(const proc::Cgroup* group) {
     }
     return false;
 }
+
+CgroupEvents activity_locked(const proc::Cgroup& group) {
+    const auto parked = group.live_users == group.parked_users;
+    return {group.live_users != 0, parked && freeze_requested(&group), group.event_version.load()};
+}
+
+void publish_activity_locked(proc::Cgroup& group) {
+    if (!group.event_observers || group.events_revoked.load()) {
+        return;
+    }
+    const auto events = activity_locked(group);
+    if (group.published_populated == events.populated && group.published_frozen == events.frozen) {
+        return;
+    }
+    group.published_populated = events.populated;
+    group.published_frozen = events.frozen;
+    group.event_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (group.event_pending_link.empty()) {
+        proc::container::get_cgroup(&group);
+        g_activity_pending.push_back(&group.event_pending_link);
+    }
+}
+
+void notify_activity() {
+    for (;;) {
+        proc::Cgroup* group = nullptr;
+        {
+            sync::IrqLockGuard guard(g_activity_lock);
+            auto* const link = g_activity_pending.pop_front();
+            if (!link) {
+                return;
+            }
+            group = lib::container_of(link, &proc::Cgroup::event_pending_link);
+        }
+        group->event_waiters.wake_all();
+        proc::container::destroy_cgroup(group);
+    }
+}
+
+void adjust_path_locked(proc::Cgroup* group, bool adding, bool live, bool parked) {
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        if (adding) {
+            cursor->live_users += live;
+            cursor->parked_users += parked;
+        } else {
+            KASSERT(cursor->live_users >= live && cursor->parked_users >= parked, "unbalanced cgroup activity");
+            cursor->live_users -= live;
+            cursor->parked_users -= parked;
+        }
+        KASSERT(cursor->parked_users <= cursor->live_users, "invalid cgroup freeze count");
+    }
+}
+
+void publish_path_locked(proc::Cgroup* group) {
+    for (auto* cursor = group; cursor; cursor = cursor->memory_parent) {
+        publish_activity_locked(*cursor);
+    }
+}
+
+proc::Cgroup* activity_group(proc::Cgroup* group) {
+    return group ? group : proc::container::root_cgroup();
+}
+
+bool change_live_user(Task& task, bool live) {
+    if (!task.is_user) {
+        return false;
+    }
+    sync::IrqLockGuard membership(task.cgroup_membership_lock);
+    if (task.counted_in_subtree == live) {
+        return false;
+    }
+    sync::IrqLockGuard guard(g_activity_lock);
+    task.counted_in_subtree = live;
+    auto* const group = activity_group(task.cgroup);
+    adjust_path_locked(group, live, true, task.at_freeze_point);
+    publish_path_locked(group);
+    return !g_activity_pending.empty();
+}
+
+// Return true while the task must remain parked. A freezable sleep is
+// already a freeze point even if no ancestor has requested a freeze yet.
+bool update_freeze_point(Task& task, bool sleeping) {
+    bool parked = false;
+    bool changed = false;
+    {
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        const auto running = !sleeping && !task.at_freeze_point;
+        if (running && !freeze_requested(task.cgroup)) {
+            return false;
+        }
+        sync::IrqLockGuard guard(g_activity_lock);
+        const auto leaving = task.io_canceled.load() || task.oom_killed.load();
+        parked = sleeping || (!leaving && freeze_requested(task.cgroup));
+        if (parked == task.at_freeze_point) {
+            return parked;
+        }
+        task.at_freeze_point = parked;
+        if (task.counted_in_subtree) {
+            auto* const group = activity_group(task.cgroup);
+            adjust_path_locked(group, parked, false, true);
+            publish_path_locked(group);
+            changed = !g_activity_pending.empty();
+        }
+    }
+    if (changed) {
+        notify_activity();
+    }
+    return parked;
+}
 }  // namespace
+
+void move_cgroup_membership(Task& task, proc::Cgroup* target, proc::Cgroup* allocation) {
+    bool changed = false;
+    {
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        auto* const old = activity_group(task.cgroup);
+        task.cgroup = target;
+        task.allocation_group = allocation;
+        if (!task.counted_in_subtree) {
+            return;
+        }
+        sync::IrqLockGuard guard(g_activity_lock);
+        auto* const next = activity_group(target);
+        // Evaluate common ancestors only after both paths have changed.
+        adjust_path_locked(old, false, true, task.at_freeze_point);
+        adjust_path_locked(next, true, true, task.at_freeze_point);
+        publish_path_locked(old);
+        publish_path_locked(next);
+        changed = !g_activity_pending.empty();
+    }
+    if (changed) {
+        notify_activity();
+    }
+}
 
 FreezableWait::FreezableWait() {
     auto& task = *current();
     if (task.is_user) {
-        sync::IrqLockGuard guard(task.cgroup_membership_lock);
-        task.at_freeze_point = true;
+        (void)update_freeze_point(task, true);
     }
 }
 
@@ -2429,12 +2584,7 @@ void wait_for_cgroup_thaw() {
     if (!task.is_user) {
         return;
     }
-    sleep_until(g_cgroup_freeze_wait, [&] {
-        sync::IrqLockGuard guard(task.cgroup_membership_lock);
-        const auto leaving = task.io_canceled.load() || task.oom_killed.load();
-        task.at_freeze_point = !leaving && freeze_requested(task.cgroup);
-        return !task.at_freeze_point;
-    });
+    sleep_until(g_cgroup_freeze_wait, [&] { return !update_freeze_point(task, false); });
 }
 
 void set_cgroup_freeze(proc::Cgroup& group, bool frozen) {
@@ -2442,9 +2592,17 @@ void set_cgroup_freeze(proc::Cgroup& group, bool frozen) {
         return;
     }
     {
-        sync::IrqLockGuard registry(g_all_tasks_lock);
-        group.freeze_request.store(frozen, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        sync::IrqLockGuard guard(g_activity_lock);
+        if (group.events_revoked.load() || group.freeze_request.exchange(frozen) == frozen) {
+            return;
+        }
+        // Empty descendants inherit requests too. Only groups with open
+        // descriptions need a new generation or a wakeup.
+        for (auto* link = g_activity_watches.next; link != &g_activity_watches; link = link->next) {
+            publish_activity_locked(*lib::container_of(link, &proc::Cgroup::event_watch_link));
+        }
     }
+    notify_activity();
     if (!frozen) {
         wake_cgroup_freeze_waiters();
     }
@@ -2470,32 +2628,42 @@ bool task_in_cgroup_tree(const Task& task, const proc::Cgroup* group) {
 }  // namespace
 
 CgroupEvents cgroup_events(const proc::Cgroup& group) {
-    sync::IrqLockGuard registry(g_all_tasks_lock);
-    CgroupEvents result{.frozen = freeze_requested(&group)};
-    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
-        auto* const task = lib::container_of(link, &Task::all_link);
-        if (!task->is_user) {
-            continue;
-        }
-        {
-            sync::IrqLockGuard state(task->state_lock);
-            if (task->state == TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
-                continue;
-            }
-        }
-        sync::IrqLockGuard membership(task->cgroup_membership_lock);
-        if (&group != proc::container::root_cgroup() && !task_in_cgroup_tree(*task, &group)) {
-            continue;
-        }
-        result.populated = true;
-        if (!task->at_freeze_point) {
-            result.frozen = false;
-        }
-        if (!result.frozen) {
-            break;
-        }
+    sync::IrqLockGuard guard(g_activity_lock);
+    return activity_locked(group);
+}
+
+bool watch_cgroup_events(proc::Cgroup& group, u64& version) {
+    sync::IrqLockGuard guard(g_activity_lock);
+    if (group.events_revoked.load()) {
+        return false;
     }
-    return result;
+    const auto events = activity_locked(group);
+    if (!group.event_observers) {
+        group.published_populated = events.populated;
+        group.published_frozen = events.frozen;
+        g_activity_watches.push_back(&group.event_watch_link);
+    }
+    ++group.event_observers;
+    version = events.version;
+    return true;
+}
+
+void unwatch_cgroup_events(proc::Cgroup& group) {
+    sync::IrqLockGuard guard(g_activity_lock);
+    KASSERT(group.event_observers, "unbalanced cgroup event watch");
+    --group.event_observers;
+    if (!group.event_observers) {
+        group.event_watch_link.unlink();
+    }
+}
+
+void revoke_cgroup_events(proc::Cgroup& group) {
+    {
+        sync::IrqLockGuard guard(g_activity_lock);
+        group.events_revoked.store(true);
+        group.event_watch_link.unlink();
+    }
+    group.event_waiters.wake_all();
 }
 
 u64 kill_cgroup_tasks(const proc::Cgroup* group) {

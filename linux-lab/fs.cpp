@@ -28574,6 +28574,116 @@ bool write_pid_to_cgroup_file(const char* path, uint32_t pid) {
     return write_text_to_path(path, buffer);
 }
 
+class CgroupEventWatch {
+public:
+    explicit CgroupEventWatch(const char* path) : fd_(open(path, O_RDONLY)), ep_(epoll_create1(EPOLL_CLOEXEC)) {}
+    CgroupEventWatch(const CgroupEventWatch&) = delete;
+    CgroupEventWatch& operator=(const CgroupEventWatch&) = delete;
+    ~CgroupEventWatch() {
+        if (this->ep_ >= 0) {
+            close(this->ep_);
+        }
+        if (this->fd_ >= 0) {
+            close(this->fd_);
+        }
+    }
+    bool attach() const {
+        epoll_event watch{};
+        watch.events = EPOLLPRI;
+        watch.data.fd = this->fd_;
+        return !epoll_ctl(this->ep_, EPOLL_CTL_ADD, this->fd_, &watch);
+    }
+    bool quiet() const {
+        epoll_event event{};
+        return epoll_wait(this->ep_, &event, 1, 0) == 0;
+    }
+    bool pending() const {
+        constexpr auto MINIOS_LAB_FS_CGROUP_EVENT_TIMEOUT_MS = 1000;
+        epoll_event event{};
+        if (epoll_wait(this->ep_, &event, 1, MINIOS_LAB_FS_CGROUP_EVENT_TIMEOUT_MS) != 1) {
+            return false;
+        }
+        return event.data.fd == this->fd_ && event.events == (EPOLLPRI | EPOLLERR);
+    }
+    bool acknowledge(const char* expected) const {
+        constexpr auto MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES = 64;
+        char text[MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES]{};
+        if (!this->pending() || lseek(this->fd_, 0, SEEK_SET)) {
+            return false;
+        }
+        if (read(this->fd_, text, sizeof(text) - 1) <= 0 || strcmp(text, expected)) {
+            return false;
+        }
+        return this->quiet();
+    }
+    bool short_read(const char* thaw, const char* expected) const {
+        constexpr auto MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES = 64;
+        constexpr char MINIOS_LAB_FS_CGROUP_EVENT_THAW[] = "0\n";
+        char text[MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES]{};
+        const auto shared = dup(this->fd_);
+        if (shared < 0) {
+            return false;
+        }
+        const auto first = read(shared, text, 1);
+        close(shared);
+        if (first != 1 || !this->quiet()) {
+            return false;
+        }
+        if (!write_text_to_path(thaw, MINIOS_LAB_FS_CGROUP_EVENT_THAW)) {
+            return false;
+        }
+        const auto count = read(this->fd_, text + 1, sizeof(text) - 1);
+        if (count != static_cast<decltype(read(this->fd_, text, 1))>(strlen(expected) - 1)) {
+            return false;
+        }
+        return !strcmp(text, expected) && this->pending();
+    }
+    bool revoked() const {
+        char value = 0;
+        if (!this->pending() || lseek(this->fd_, 0, SEEK_SET)) {
+            return false;
+        }
+        return read(this->fd_, &value, 1) == -1 && errno == ENOENT;
+    }
+
+private:
+    decltype(STDIN_FILENO) fd_;
+    decltype(STDIN_FILENO) ep_;
+};
+
+bool cgroup_event_notifications() {
+    constexpr char MINIOS_LAB_FS_CGROUP_EVENT_FROZEN[] = "populated 0\nfrozen 1\n";
+    constexpr char MINIOS_LAB_FS_CGROUP_EVENT_THAWED[] = "populated 0\nfrozen 0\n";
+    constexpr char MINIOS_LAB_FS_CGROUP_EVENT_FREEZE[] = "1\n";
+    constexpr char MINIOS_LAB_FS_CGROUP_EVENT_THAW[] = "0\n";
+    const auto* const parent = MINIOS_LAB_FS_CGROUP_FREEZE_FILE;
+    const auto* const path = MINIOS_LAB_FS_CGROUP_FREEZE_SUB_EVENTS;
+    const CgroupEventWatch first(path);
+    const CgroupEventWatch second(path);
+    if (!first.attach() || !first.quiet()) {
+        return false;
+    }
+    if (!write_text_to_path(parent, MINIOS_LAB_FS_CGROUP_EVENT_FREEZE) || !first.pending()) {
+        return false;
+    }
+    if (!first.short_read(parent, MINIOS_LAB_FS_CGROUP_EVENT_FROZEN) ||
+        !first.acknowledge(MINIOS_LAB_FS_CGROUP_EVENT_THAWED)) {
+        return false;
+    }
+    // The independent open saw two changes before registration. Its final
+    // contents equal the initial contents, but the changes must be visible.
+    if (!second.attach() || !second.acknowledge(MINIOS_LAB_FS_CGROUP_EVENT_THAWED)) {
+        return false;
+    }
+    if (!write_text_to_path(parent, MINIOS_LAB_FS_CGROUP_EVENT_THAW) || !first.quiet()) {
+        return false;
+    }
+    if (rmdir(MINIOS_LAB_FS_CGROUP_FREEZE_SUB) || mkdir(MINIOS_LAB_FS_CGROUP_FREEZE_SUB, S_IRWXU)) {
+        return false;
+    }
+    return first.revoked() && second.revoked();
+}
+
 bool cgroup_freeze_completion() {
     constexpr char MINIOS_LAB_FS_FREEZE_SUB_PROCS[] = "/tmp/abi/cgroup-mount/freezer/sub/cgroup.procs";
     constexpr char MINIOS_LAB_FS_FREEZE_ENABLE[] = "1\n";
@@ -28587,8 +28697,18 @@ bool cgroup_freeze_completion() {
     const auto* const leaf = MINIOS_LAB_FS_CGROUP_FREEZE_SUB_FILE;
     const auto* const parent_events = MINIOS_LAB_FS_CGROUP_FREEZE_EVENTS;
     const auto* const leaf_events = MINIOS_LAB_FS_CGROUP_FREEZE_SUB_EVENTS;
+    if (!cgroup_event_notifications()) {
+        return false;
+    }
+    const CgroupEventWatch watch(parent_events);
+    if (!watch.attach() || !watch.quiet()) {
+        return false;
+    }
     if (!write_text_to_path(parent, MINIOS_LAB_FS_FREEZE_ENABLE) ||
         !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED)) {
+        return false;
+    }
+    if (!watch.acknowledge(MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED)) {
         return false;
     }
     const auto dir = open(MINIOS_LAB_FS_CGROUP_FREEZE_SUB, O_RDONLY | O_DIRECTORY);
@@ -28627,6 +28747,9 @@ bool cgroup_freeze_completion() {
             !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED)) {
             return false;
         }
+        if (!watch.acknowledge(MINIOS_LAB_FS_FREEZE_ALL_STOPPED)) {
+            return false;
+        }
         char byte = 0;
         if (read(ready[0], &byte, 1) != -1 || errno != EAGAIN) {
             return false;
@@ -28639,11 +28762,17 @@ bool cgroup_freeze_completion() {
             !cgroup_file_matches(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED)) {
             return false;
         }
+        if (!watch.acknowledge(MINIOS_LAB_FS_FREEZE_RUNNING_PARENT)) {
+            return false;
+        }
         if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_ROOT_PROCS, child) || !cgroup_wait_pipe_byte(ready[0])) {
             return false;
         }
-        if (!cgroup_file_matches(parent_events, MINIOS_LAB_FS_FREEZE_EMPTY_PARENT) ||
+        if (!watch.acknowledge(MINIOS_LAB_FS_FREEZE_EMPTY_PARENT) ||
             !write_pid_to_cgroup_file(MINIOS_LAB_FS_FREEZE_SUB_PROCS, child)) {
+            return false;
+        }
+        if (!watch.acknowledge(MINIOS_LAB_FS_FREEZE_RUNNING_PARENT)) {
             return false;
         }
         if (!cgroup_wait_contains(leaf_events, MINIOS_LAB_FS_FREEZE_ALL_STOPPED) || !pipe_write_byte(commands[1])) {
@@ -28656,6 +28785,7 @@ bool cgroup_freeze_completion() {
     // Observe exit while the group is still frozen and the child is a
     // zombie. Thaw before waitpid even on failure to avoid hanging cleanup.
     const auto empty = sent && cgroup_wait_contains(leaf_events, MINIOS_LAB_FS_FREEZE_EMPTY_STOPPED);
+    const auto notified = empty && watch.acknowledge(MINIOS_LAB_FS_FREEZE_EMPTY_PARENT);
     const auto reset = write_text_to_path(leaf, MINIOS_LAB_FS_FREEZE_DISABLE);
     const auto thawed = write_text_to_path(parent, MINIOS_LAB_FS_FREEZE_DISABLE);
     decltype(STDIN_FILENO) status = 0;
@@ -28664,7 +28794,7 @@ bool cgroup_freeze_completion() {
     char extra = 0;
     const auto silent = read(ready[0], &extra, 1) == 0;
     close(ready[0]);
-    if (!observed || !reaped || !empty) {
+    if (!observed || !reaped || !notified) {
         return false;
     }
     if (!reset || !thawed || !silent) {

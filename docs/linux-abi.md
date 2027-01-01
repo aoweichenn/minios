@@ -137,6 +137,8 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 ### `cgroup.events`（待验证）
 
+订阅 `EPOLLPRI` 时，`populated` 或 `frozen` 变化报告 `EPOLLPRI | EPOLLERR`。独立打开分别确认，`dup` 与 fork 共享确认位置。偏移 0 成功读取非空数据确认该次快照版本，后续短读不清除读取过程中出现的新变化。删组后原描述符持续报告变化，读取返回 `ENOENT`，同名重建不会复用原观察对象。
+
 `populated` 覆盖子组，已退出但尚未收割的线程不计入。`cgroup.freeze` 写 1 发起异步冻结，`cgroup.events` 的 `frozen` 在子树全部存活用户线程到达冻结点后才变为 1。写 0 仅解除本组请求。移入的任务、刚创建的线程和被唤醒的可冻结等待者均须遵守当前有效请求，`SIGKILL` 可以结束冻结任务。
 
 ### 工作集事件（待验证）

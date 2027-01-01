@@ -131,11 +131,23 @@ bool wake_up_task_on_current_cpu(Task* task);
 struct CgroupEvents {
     bool populated = false;
     bool frozen = false;
+    u64 version = 0;
 };
 
-// Caller pins the group. Snapshot live user threads in its entire subtree
-// under the task registry. O(tasks * depth), no allocation or sleeping.
+// Caller pins the group. O(depth) consistent snapshot including the
+// generation acknowledged by a read. Activity lock only, no allocation.
 [[nodiscard]] CgroupEvents cgroup_events(const proc::Cgroup& group);
+// One registration per open description. Returns false on removal. Caller
+// pins the group through unwatch. O(depth) on open, O(1) on close.
+[[nodiscard]] bool watch_cgroup_events(proc::Cgroup& group, u64& version);
+void unwatch_cgroup_events(proc::Cgroup& group);
+// Called after unlink with a group reference and no hierarchy locks.
+// Invalidates all descriptions and wakes subscribers without allocating.
+void revoke_cgroup_events(proc::Cgroup& group);
+// Publish new membership and transfer live/parked counters together.
+// Caller pins the task and both paths, without holding the membership lock.
+// O(depth), plus callbacks for changed groups. No allocation.
+void move_cgroup_membership(Task& task, proc::Cgroup* target, proc::Cgroup* allocation);
 // Serialize request changes with snapshots. A thaw also wakes parked tasks.
 // Caller holds a group reference and no scheduler locks.
 void set_cgroup_freeze(proc::Cgroup& group, bool frozen);

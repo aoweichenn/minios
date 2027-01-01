@@ -182,6 +182,30 @@ struct HugeTlbState {
     u64 events_local = 0;
 };
 
+enum class CpusetPartition : u8 {
+    MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE,
+    MINIOS_PROC_CONTAINER_CPUSET_ROOT_MODE,
+    MINIOS_PROC_CONTAINER_CPUSET_ISOLATED_MODE,
+};
+
+struct CpusetPartitionStatus {
+    CpusetPartition mode = CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE;
+    const char* error = nullptr;  // Static text; a failed request remains visible.
+    [[nodiscard]] bool active() const {
+        return this->mode != CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE && !this->error;
+    }
+};
+
+// Registry lock protects both the requested state and derived grants. Only
+// active partitions withdraw CPUs from their donor's runnable mask.
+struct CpusetAllocation {
+    CpusetPartitionStatus status{};
+    arch::CpuMask exclusive{};
+    arch::CpuMask granted{};
+    arch::CpuMask delegated{};
+    bool remote_allowed = false;
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -199,6 +223,7 @@ struct Cgroup {
     // Both masks are guarded by the hierarchy registry.
     arch::CpuMask cpuset_cpus{};
     arch::CpuMask cpuset_mems{};
+    CpusetAllocation cpuset{};
     mutable sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
@@ -419,9 +444,19 @@ void cgroup_refresh_all_task_weights();
 // Registry-serialized snapshots, O(depth), no allocation. Effective memory
 // nodes consist of node 0 on this UMA machine. An empty request inherits.
 [[nodiscard]] arch::CpuMask cpuset_mask(const Cgroup& group, bool memory, bool effective);
+// Snapshot exclusive CPU requests and grants, the root isolation list, or
+// partition state under the registry lock. No allocation or borrowed group data.
+[[nodiscard]] arch::CpuMask cpuset_exclusive(const Cgroup& group, bool effective);
+[[nodiscard]] arch::CpuMask cpuset_isolated();
+[[nodiscard]] CpusetPartitionStatus cpuset_partition(const Cgroup& group);
 // Changes membership constraints for the whole subtree, then updates tasks
 // without holding the registry lock. Returns a negative Linux errno on failure.
 [[nodiscard]] i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request);
+// Membership and partition updates rebuild grants before refreshing tasks.
+// A negative errno leaves the configuration unchanged. An infeasible mode
+// is retained with its diagnostic. Work is bounded by the tree and task limits.
+[[nodiscard]] i64 cpuset_set_exclusive(Cgroup& group, const arch::CpuMask& request);
+[[nodiscard]] i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed);
 // Refresh the task's scheduling mask on publication or migration. No allocation.
 void refresh_task_cpus(sched::Task& task);
 // Per-thread requests persist across fork and cpuset changes. Reject empty

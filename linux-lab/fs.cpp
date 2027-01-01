@@ -18199,12 +18199,24 @@ constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT[] = "/tmp/abi/cgroup-mount/io.s
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX[] = "/tmp/abi/cgroup-mount/io.max";
 constexpr char MINIOS_LAB_FS_CPUSET_ROOT_CPUS[] = "/tmp/abi/cgroup-mount/cpuset.cpus";
 constexpr char MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE[] = "/tmp/abi/cgroup-mount/cpuset.cpus.effective";
+constexpr char MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED[] = "/tmp/abi/cgroup-mount/cpuset.cpus.isolated";
+constexpr char MINIOS_LAB_FS_CPUSET_ROOT_PARTITION[] = "/tmp/abi/cgroup-mount/cpuset.cpus.partition";
+constexpr char MINIOS_LAB_FS_CPUSET_ROOT_EXCLUSIVE[] = "/tmp/abi/cgroup-mount/cpuset.cpus.exclusive";
 constexpr char MINIOS_LAB_FS_CPUSET_PARENT[] = "/tmp/abi/cgroup-mount/affinity";
 constexpr char MINIOS_LAB_FS_CPUSET_PARENT_CPUS[] = "/tmp/abi/cgroup-mount/affinity/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_PARENT_PARTITION[] = "/tmp/abi/cgroup-mount/affinity/cpuset.cpus.partition";
+constexpr char MINIOS_LAB_FS_CPUSET_PARENT_EXCLUSIVE[] = "/tmp/abi/cgroup-mount/affinity/cpuset.cpus.exclusive";
+constexpr char MINIOS_LAB_FS_CPUSET_PEER[] = "/tmp/abi/cgroup-mount/affinity/peer";
+constexpr char MINIOS_LAB_FS_CPUSET_PEER_CPUS[] = "/tmp/abi/cgroup-mount/affinity/peer/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_PEER_EXCLUSIVE[] = "/tmp/abi/cgroup-mount/affinity/peer/cpuset.cpus.exclusive";
 constexpr char MINIOS_LAB_FS_CPUSET_PARENT_CONTROLS[] = "/tmp/abi/cgroup-mount/affinity/cgroup.subtree_control";
 constexpr char MINIOS_LAB_FS_CPUSET_LEAF[] = "/tmp/abi/cgroup-mount/affinity/leaf";
 constexpr char MINIOS_LAB_FS_CPUSET_PROCS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CPUSET_CPUS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_PARTITION[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus.partition";
+constexpr char MINIOS_LAB_FS_CPUSET_EXCLUSIVE[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus.exclusive";
+constexpr char MINIOS_LAB_FS_CPUSET_EXCLUSIVE_EFFECTIVE[] =
+    "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus.exclusive.effective";
 constexpr char MINIOS_LAB_FS_CPUSET_MEMS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.mems";
 constexpr char MINIOS_LAB_FS_CPUSET_EFFECTIVE[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus.effective";
 constexpr char MINIOS_LAB_FS_CPUSET_NODES[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.mems.effective";
@@ -27493,6 +27505,99 @@ bool cpuset_worker() {
     return cpuset_running_on(0);
 }
 
+bool cpuset_exclusive_checks() {
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_EXCLUSIVE) ||
+        !cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_PARTITION)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_PARTITION, "member\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EXCLUSIVE, "\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EXCLUSIVE_EFFECTIVE, "\n")) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_PARTITION, "root extra\n", EINVAL) ||
+        !write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_EXCLUSIVE, "1-0\n", EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "root\n") ||
+        !cgroup_file_contains(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "root invalid (")) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, " member\n") ||
+        !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_EXCLUSIVE, "0\n")) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_EXCLUSIVE, "0\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EXCLUSIVE_EFFECTIVE, "0\n")) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CPUSET_PEER, 0755) != 0) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_PEER_EXCLUSIVE, "0\n", EINVAL) ||
+        !write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_PEER_CPUS, "0\n", EINVAL)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_PEER_EXCLUSIVE, "\n") || rmdir(MINIOS_LAB_FS_CPUSET_PEER)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_EXCLUSIVE, "\n")) {
+        return false;
+    }
+    return write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_EXCLUSIVE, "\n");
+}
+
+bool cpuset_root_has_cpu_one() {
+    constexpr size_t MINIOS_LAB_FS_CPUSET_AFFINITY_WORDS = 16;
+    uint64_t words[MINIOS_LAB_FS_CPUSET_AFFINITY_WORDS]{};
+    const auto count = syscall(SYS_sched_getaffinity, 0, sizeof(words), words);
+    return count > 0 && (words[0] & (1ULL << 1));
+}
+
+bool cpuset_partition_checks() {
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "1\n") ||
+        !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "isolated\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "isolated\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "1\n")) {
+        return false;
+    }
+    if (cpuset_root_has_cpu_one() || !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EFFECTIVE, "1\n")) {
+        return false;
+    }
+    const auto worker = fork();
+    if (!worker) {
+        const auto moved = write_text_to_path(MINIOS_LAB_FS_CPUSET_PROCS, "0\n");
+        _exit(moved && cpuset_running_on(1) ? 0 : 1);
+    }
+    if (worker < 0 || !waited_child_ok(worker)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "root\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "\n")) {
+        return false;
+    }
+    if (cpuset_root_has_cpu_one() || !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "member\n")) {
+        return false;
+    }
+    if (!cpuset_root_has_cpu_one() || !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_EXCLUSIVE, "1\n")) {
+        return false;
+    }
+    // Explicitly delegate through an ordinary member to a remote partition.
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_CPUS, "1\n") ||
+        !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARTITION, "isolated\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "1\n") || cpuset_root_has_cpu_one()) {
+        return false;
+    }
+    return cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EXCLUSIVE_EFFECTIVE, "1\n");
+}
+
 bool cgroup_cpuset_checks() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_CPUS) ||
         cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE)) {
@@ -27506,6 +27611,9 @@ bool cgroup_cpuset_checks() {
     }
     if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_CPUS) ||
         !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CONTROLS, "+cpuset\n")) {
+        return false;
+    }
+    if (!cpuset_exclusive_checks()) {
         return false;
     }
     if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_CPUS, "\n") ||
@@ -27550,7 +27658,17 @@ bool cgroup_cpuset_checks() {
     if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "\n")) {
         return false;
     }
+    const auto multicore = cpuset_root_has_cpu_one();
+    if (multicore && !cpuset_partition_checks()) {
+        return false;
+    }
     if (rmdir(MINIOS_LAB_FS_CPUSET_LEAF) != 0) {
+        return false;
+    }
+    if (multicore && !cpuset_root_has_cpu_one()) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "\n")) {
         return false;
     }
     return rmdir(MINIOS_LAB_FS_CPUSET_PARENT) == 0;

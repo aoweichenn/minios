@@ -7,6 +7,7 @@
 #include <mm/slub.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/detail/cpuset.hpp>
 #include <proc/elf.hpp>
 #include <sched/sched.hpp>
 #include <tests/boot.hpp>
@@ -495,6 +496,49 @@ __attribute__((noinline)) void check_cgroup_controls() {
     delete cpu_ctl;
 }
 
+void check_cpuset_partitions() {
+    using enum CpusetPartition;
+    constexpr usize MINIOS_TESTS_CPUSET_NESTED_CPU = 2;
+    lib::ScopedOwner<Cgroup> root(new Cgroup());
+    lib::ScopedOwner<Cgroup> branch(new Cgroup());
+    lib::ScopedOwner<Cgroup> leaf(new Cgroup());
+    KASSERT(root && branch, "cpuset partition fixture");
+    KASSERT(leaf, "cpuset leaf fixture");
+    root->children.push_back(&branch->child_link);
+    branch->parent = root.get();
+    branch->children.push_back(&leaf->child_link);
+    leaf->parent = branch.get();
+    arch::CpuMask online{};
+    online.add(0);
+    online.add(1);
+    online.add(MINIOS_TESTS_CPUSET_NESTED_CPU);
+    branch->cpuset_cpus.add(1);
+    branch->cpuset_cpus.add(MINIOS_TESTS_CPUSET_NESTED_CPU);
+    branch->cpuset.status.mode = MINIOS_PROC_CONTAINER_CPUSET_ISOLATED_MODE;
+    leaf->cpuset_cpus.add(MINIOS_TESTS_CPUSET_NESTED_CPU);
+    leaf->cpuset.status.mode = MINIOS_PROC_CONTAINER_CPUSET_ROOT_MODE;
+    const auto isolated = cpuset::rebuild(*root, online);
+    KASSERT(isolated.contains(1) && !isolated.contains(MINIOS_TESTS_CPUSET_NESTED_CPU), "nested load balancing");
+    KASSERT(root->cpuset.delegated == branch->cpuset_cpus, "root donation");
+    KASSERT(branch->cpuset.delegated == leaf->cpuset_cpus, "nested donation");
+    branch->cpuset_cpus = leaf->cpuset_cpus;
+    const auto reduced = cpuset::rebuild(*root, online);
+    KASSERT(leaf->cpuset.status.error && branch->cpuset.delegated.empty(), "partition lost its last CPU");
+    KASSERT(reduced == leaf->cpuset_cpus, "invalid partition retained isolated CPUs");
+    branch->cpuset.status.mode = MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE;
+    branch->cpuset.exclusive = leaf->cpuset_cpus;
+    (void)cpuset::rebuild(*root, online);
+    KASSERT(leaf->cpuset.status.error && root->cpuset.delegated.empty(), "unprivileged remote partition");
+    leaf->cpuset.remote_allowed = true;
+    (void)cpuset::rebuild(*root, online);
+    KASSERT(leaf->cpuset.status.active() && root->cpuset.delegated == leaf->cpuset_cpus, "remote partition");
+    branch->cpuset.exclusive = {};
+    (void)cpuset::rebuild(*root, online);
+    KASSERT(leaf->cpuset.status.error && root->cpuset.delegated.empty(), "remote grant persisted after revocation");
+    leaf->child_link.unlink();
+    branch->child_link.unlink();
+}
+
 void check_hugetlb_limits() {
     constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_BYTES = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
     constexpr auto MINIOS_TESTS_CONTAINER_HUGETLB_PAGES = mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
@@ -577,6 +621,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_cpuset_partitions();
     check_hugetlb_limits();
     check_hierarchy_depth();
     check_io_limits();

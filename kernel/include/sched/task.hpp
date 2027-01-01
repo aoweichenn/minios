@@ -103,6 +103,7 @@ struct Task {
     u64 base_weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
     lib::Atomic<u64> weight{MINIOS_SCHED_TASK_NICE0_WEIGHT};
     lib::Atomic<bool> cgroup_idle{false};
+    lib::Atomic<bool> cpuset_isolated{false};
     // Empty exclusions allow boot and idle tasks to run before cgroups exist.
     arch::CpuSet<> excluded_cpus{};
     [[nodiscard]] bool cpu_allowed(usize cpu) const {

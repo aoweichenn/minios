@@ -10,6 +10,7 @@
 #include <mm/page.hpp>
 #include <mm/sv39.hpp>
 #include <proc/container.hpp>
+#include <proc/detail/cpuset.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -603,6 +604,7 @@ UtsNamespace g_root_uts_ns{};
 TimeNamespace g_root_time_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
+arch::CpuMask g_isolated_cpus{};
 CgroupNamespace g_root_cgroup_namespace{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
@@ -698,6 +700,9 @@ void init() {
     g_root_cgroup.freeze_request.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_root_cgroup.kill_active.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     g_root_cgroup.nr_tasks = 0;
+    g_root_cgroup.cpuset = {};
+    g_root_cgroup.cpuset.status.mode = CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_ROOT_MODE;
+    g_isolated_cpus = {};
     strncpy(g_root_pid_ns.name, "root", sizeof(g_root_pid_ns.name) - 1);
     g_root_pid_ns.parent = nullptr;
     g_root_pid_ns.id = MINIOS_PROC_CONTAINER_ROOT_PID_NAMESPACE_ID;
@@ -2456,7 +2461,11 @@ arch::CpuMask cpuset_online(bool memory) {
     return mask;
 }
 
-arch::CpuMask effective_cpus_locked(const Cgroup* group) {
+void rebuild_partitions_locked() {
+    g_isolated_cpus = cpuset::rebuild(g_root_cgroup, cpuset_online(false));
+}
+
+arch::CpuMask effective_cpus_locked(const Cgroup* group, bool* isolated = nullptr) {
     const Cgroup* path[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
     usize depth = 0;
     while (group && group != &g_root_cgroup) {
@@ -2466,12 +2475,22 @@ arch::CpuMask effective_cpus_locked(const Cgroup* group) {
         path[depth++] = group;
         group = group->parent;
     }
-    auto granted = cpuset_online(false);
+    auto granted = cpuset_online(false).without(g_root_cgroup.cpuset.delegated);
+    bool no_balance = false;
     while (depth) {
-        const auto requested = granted.intersect(path[--depth]->cpuset_cpus);
+        const auto& current = *path[--depth];
+        if (current.cpuset.status.active()) {
+            granted = current.cpuset.granted.without(current.cpuset.delegated);
+            no_balance = current.cpuset.status.mode == CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_ISOLATED_MODE;
+            continue;
+        }
+        const auto requested = granted.intersect(current.cpuset_cpus);
         if (!requested.empty()) {
             granted = requested;
         }
+    }
+    if (isolated) {
+        *isolated = no_balance;
     }
     return granted;
 }
@@ -2560,7 +2579,9 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             auto* const child = lib::container_of(link, &Cgroup::child_link);
             child->cpuset_cpus = {};
             child->cpuset_mems = {};
+            child->cpuset = {};
         }
+        rebuild_partitions_locked();
     }
     if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_HUGETLB_BIT) {
         for (auto* link = group->children.next; link != &group->children; link = link->next) {
@@ -2591,6 +2612,21 @@ arch::CpuMask cpuset_mask(const Cgroup& group, bool memory, bool effective) {
     return memory ? cpuset_online(true) : effective_cpus_locked(&group);
 }
 
+arch::CpuMask cpuset_exclusive(const Cgroup& group, bool effective) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    return effective ? group.cpuset.granted : group.cpuset.exclusive;
+}
+
+arch::CpuMask cpuset_isolated() {
+    sync::IrqLockGuard registry(g_ct_lock);
+    return g_isolated_cpus;
+}
+
+CpusetPartitionStatus cpuset_partition(const Cgroup& group) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    return group.cpuset.status;
+}
+
 arch::CpuMask task_cpus(const sched::Task& task) {
     sync::IrqLockGuard membership(task.cgroup_membership_lock);
     arch::CpuMask mask{};
@@ -2608,7 +2644,8 @@ bool update_task_cpus(sched::Task& task, const arch::CpuMask* request) {
     {
         sync::IrqLockGuard registry(g_ct_lock);
         sync::IrqLockGuard membership(task.cgroup_membership_lock);
-        const auto granted = effective_cpus_locked(task.cgroup);
+        bool isolated = false;
+        const auto granted = effective_cpus_locked(task.cgroup, &isolated);
         const auto narrowed = granted.intersect(request ? *request : task.requested_cpus);
         if (request) {
             if (narrowed.empty()) {
@@ -2622,6 +2659,7 @@ bool update_task_cpus(sched::Task& task, const arch::CpuMask* request) {
         for (usize i = 0; i < arch::MINIOS_ARCH_SMP_MASK_WORDS; ++i) {
             excluded.words[i] = ~allowed.words[i];
         }
+        task.cpuset_isolated.store(isolated);
         task.excluded_cpus.replace(excluded);
     }
     u32 last_cpu = 0;
@@ -2647,17 +2685,24 @@ bool set_task_cpus(sched::Task& task, const arch::CpuMask& request) {
     return update_task_cpus(task, &request);
 }
 
+namespace {
+constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE = -2;
+constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_CONFLICT_CODE = -22;
+constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_EMPTY_CODE = -28;
+constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE = -34;
+
+bool cpuset_delegated_locked(const Cgroup& group) {
+    return group.parent && (cgroup_available_controllers(&group) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT);
+}
+}  // namespace
+
 i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request) {
-    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE = -2;
-    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_EMPTY_CODE = -28;
-    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE = -34;
     if (request.intersect(cpuset_online(memory)) != request) {
         return MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE;
     }
     {
         sync::IrqLockGuard registry(g_ct_lock);
-        if (!group.parent ||
-            !(cgroup_available_controllers(&group) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT)) {
+        if (!cpuset_delegated_locked(group)) {
             return MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE;
         }
         auto& current = memory ? group.cpuset_mems : group.cpuset_cpus;
@@ -2667,11 +2712,53 @@ i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request) {
         if (request.empty() && cgroup_subtree_populated_locked(&group)) {
             return MINIOS_PROC_CONTAINER_CPUSET_EMPTY_CODE;
         }
+        if (!memory && !cpuset::compatible(group, request, group.cpuset.exclusive)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_CONFLICT_CODE;
+        }
         current = request;
+        if (!memory) {
+            rebuild_partitions_locked();
+        }
     }
     if (!memory) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
     }
+    return 0;
+}
+
+i64 cpuset_set_exclusive(Cgroup& group, const arch::CpuMask& request) {
+    if (request.intersect(cpuset_online(false)) != request) {
+        return MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE;
+    }
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        if (!cpuset_delegated_locked(group)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE;
+        }
+        if (request == group.cpuset.exclusive) {
+            return 0;
+        }
+        if (!cpuset::compatible(group, group.cpuset_cpus, request)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_CONFLICT_CODE;
+        }
+        group.cpuset.exclusive = request;
+        rebuild_partitions_locked();
+    }
+    sched::for_each_task(refresh_cpuset_member, nullptr);
+    return 0;
+}
+
+i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed) {
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        if (!cpuset_delegated_locked(group)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE;
+        }
+        group.cpuset.status.mode = mode;
+        group.cpuset.remote_allowed = remote_allowed;
+        rebuild_partitions_locked();
+    }
+    sched::for_each_task(refresh_cpuset_member, nullptr);
     return 0;
 }
 
@@ -2778,6 +2865,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
     }
     Cgroup* child = nullptr;
     bool had_hierarchy_ref = false;
+    bool refresh = false;
     {
         sync::IrqLockGuard guard(g_ct_lock);
         child = find_cgroup_child_locked(parent, name);
@@ -2795,11 +2883,18 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
             }
         }
         had_hierarchy_ref = child->hierarchy_ref;
+        refresh = !child->cpuset_cpus.empty() || !child->cpuset.exclusive.empty();
         child->hierarchy_ref = false;
         child->child_link.unlink();
         child->parent = nullptr;
         unregister_cgroup_locked(child);
+        if (refresh) {
+            rebuild_partitions_locked();
+        }
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    if (refresh) {
+        sched::for_each_task(refresh_cpuset_member, nullptr);
     }
     if (had_hierarchy_ref) {
         destroy_cgroup(child);

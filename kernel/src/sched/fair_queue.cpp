@@ -35,7 +35,7 @@ Task* FairQueue::detach(Task* task) {
 Task* FairQueue::steal_tail(u32 cpu) {
     for (auto* link = this->runnable_.prev; link != &this->runnable_; link = link->prev) {
         auto* const task = lib::container_of(link, &Task::rq_link);
-        if (task->cpu_allowed(cpu)) {
+        if (!task->cpuset_isolated.load() && task->cpu_allowed(cpu)) {
             return this->detach(task);
         }
     }

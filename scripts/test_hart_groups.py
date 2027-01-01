@@ -22,6 +22,13 @@ int main() {
     assert(parent.intersect(child).empty());
     child.add(MINIOS_TEST_CPUSET_SECOND_CPU);
     const auto effective = parent.intersect(child);
+    const auto reusable = parent.without(effective);
+    assert(reusable.contains(MINIOS_TEST_CPUSET_FIRST_CPU));
+    assert(!reusable.contains(MINIOS_TEST_CPUSET_SECOND_CPU));
+    assert(!reusable.contains(MINIOS_TEST_CPUSET_LAST_CPU));
+    auto restored = reusable;
+    restored.include(effective);
+    assert(restored == parent);
     assert(effective.contains(MINIOS_TEST_CPUSET_SECOND_CPU));
     assert(!effective.contains(0));
     usize seen = 0;

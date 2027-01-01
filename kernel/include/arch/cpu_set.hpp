@@ -39,6 +39,18 @@ struct CpuMask {
         }
         return result;
     }
+    [[nodiscard]] constexpr CpuMask without(const CpuMask& other) const {
+        CpuMask result{};
+        for (usize i = 0; i < MINIOS_ARCH_SMP_MASK_WORDS; ++i) {
+            result.words[i] = this->words[i] & ~other.words[i];
+        }
+        return result;
+    }
+    constexpr void include(const CpuMask& other) {
+        for (usize i = 0; i < MINIOS_ARCH_SMP_MASK_WORDS; ++i) {
+            this->words[i] |= other.words[i];
+        }
+    }
     // Visit inclusive runs in ascending order without allocating a list.
     template<typename Visitor>
     constexpr void visit_ranges(Visitor visitor) const {

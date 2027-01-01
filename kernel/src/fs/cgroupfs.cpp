@@ -80,6 +80,9 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND = 57,
     MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND = 58,
     MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND = 59,
+    MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND = 60,
+    MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND = 61,
+    MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND = 62,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -235,6 +238,18 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
     }
     if (strcmp(name, "cpuset.cpus.isolated") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.cpus.exclusive") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.cpus.exclusive.effective") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.cpus.partition") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND;
         return true;
     }
     if (strcmp(name, "cgroup.procs") == 0) {
@@ -446,6 +461,9 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT;
@@ -503,6 +521,9 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
 
 bool cgroup_kind_root_hidden(CgroupFileKind kind) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND:
@@ -608,7 +629,8 @@ bool is_hierarchy_limit(CgroupFileKind kind) {
 
 bool is_cpuset_request(CgroupFileKind kind) {
     return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND ||
-           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND;
 }
 
 bool is_hugetlb_limit(CgroupFileKind kind) {
@@ -623,7 +645,7 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     if (is_hugetlb_limit(kind)) {
         return true;
     }
-    if (is_cpuset_request(kind)) {
+    if (is_cpuset_request(kind) || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND) {
         return true;
     }
     if (is_hierarchy_limit(kind)) {
@@ -774,6 +796,32 @@ void render_controllers(u32 controls, CgroupOutput& out) {
         }
         out.append_text(controller.name);
         any = true;
+    }
+    out.append_char('\n');
+}
+
+struct PartitionName {
+    const char* text;
+    proc::CpusetPartition mode;
+};
+constexpr PartitionName MINIOS_FS_CGROUPFS_PARTITION_NAMES[] = {
+    {"member", proc::CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE},
+    {"root", proc::CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_ROOT_MODE},
+    {"isolated", proc::CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_ISOLATED_MODE},
+};
+
+void render_partition(const proc::Cgroup& group, CgroupOutput& out) {
+    const auto status = proc::container::cpuset_partition(group);
+    for (const auto& entry : MINIOS_FS_CGROUPFS_PARTITION_NAMES) {
+        if (status.mode == entry.mode) {
+            out.append_text(entry.text);
+            break;
+        }
+    }
+    if (status.error) {
+        out.append_text(" invalid (");
+        out.append_text(status.error);
+        out.append_char(')');
     }
     out.append_char('\n');
 }
@@ -1340,7 +1388,17 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND: {
-            out.append_char('\n');
+            render_cpuset(proc::container::cpuset_isolated(), out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND: {
+            const auto effective = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND;
+            render_cpuset(proc::container::cpuset_exclusive(*group, effective), out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND: {
+            render_partition(*group, out);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND: {
@@ -1758,6 +1816,9 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cpuset.cpus",
                                  "cpuset.cpus.effective",
                                  "cpuset.cpus.isolated",
+                                 "cpuset.cpus.exclusive",
+                                 "cpuset.cpus.exclusive.effective",
+                                 "cpuset.cpus.partition",
                                  "cpuset.mems",
                                  "cpuset.mems.effective",
                                  "memory.max",
@@ -2167,24 +2228,39 @@ FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
-bool parse_cgroup_type_threaded(const char* text, usize length) {
+bool cgroup_word_matches(const char* text, usize length, const char* word) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
         return false;
     }
-    constexpr char MINIOS_FS_CGROUPFS_THREADED_TYPE[] = "threaded";
-    constexpr usize MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES = 8;
-    if (length - position < MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES) {
+    const auto bytes = strlen(word);
+    if (length - position < bytes) {
         return false;
     }
-    if (memcmp(text + position, MINIOS_FS_CGROUPFS_THREADED_TYPE, MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES) != 0) {
+    if (memcmp(text + position, word, bytes) != 0) {
         return false;
     }
-    position += MINIOS_FS_CGROUPFS_THREADED_TYPE_BYTES;
+    position += bytes;
     if (skip_cgroup_space(text, length, position)) {
         return false;
     }
     return position == length;
+}
+
+i64 update_partition(proc::Cgroup& group, const char* text, usize length) {
+    for (const auto& entry : MINIOS_FS_CGROUPFS_PARTITION_NAMES) {
+        if (!cgroup_word_matches(text, length, entry.text)) {
+            continue;
+        }
+        const auto* const task = sched::current();
+        if (!task || !task->process) {
+            return static_cast<i64>(MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        const auto privileged =
+            proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        return proc::container::cpuset_set_partition(group, entry.mode, privileged);
+    }
+    return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
 }
 
 bool parse_cgroup_pid(const char* text, usize length, u32& out) {
@@ -2835,6 +2911,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         const auto reservation = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_RESERVED_MAX_KIND;
         const auto limit = pages == UINT64_MAX ? pages : pages / mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
         proc::container::set_hugetlb_limit(*data->group, reservation, limit);
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND) {
+        const auto result = update_partition(*data->group, text, length);
+        if (result < 0) {
+            return static_cast<isize>(result);
+        }
     } else if (is_cpuset_request(data->kind)) {
         arch::CpuMask mask{};
         const auto parsed = parse_cpuset_mask(text, length, mask);
@@ -2842,7 +2923,9 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
             return static_cast<isize>(parsed);
         }
         const auto memory = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
-        const auto result = proc::container::cpuset_configure(*data->group, memory, mask);
+        const auto exclusive = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EXCLUSIVE_KIND;
+        const auto result = exclusive ? proc::container::cpuset_set_exclusive(*data->group, mask)
+                                      : proc::container::cpuset_configure(*data->group, memory, mask);
         if (result < 0) {
             return static_cast<isize>(result);
         }
@@ -3021,7 +3104,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
         proc::container::cgroup_set_freeze(data->group, value == 1);
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_TYPE_KIND) {
-        if (!parse_cgroup_type_threaded(text, length)) {
+        if (!cgroup_word_matches(text, length, "threaded")) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         const auto changed = proc::container::cgroup_set_threaded(data->group);

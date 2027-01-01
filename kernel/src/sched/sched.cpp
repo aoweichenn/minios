@@ -841,6 +841,12 @@ u32 select_cpu(const Task& task, i32 preferred_cpu) {
     if (target >= count || !arch::smp::is_online(target)) {
         target = static_cast<u32>(arch::current_cpu().cpu_index);
     }
+    // Isolated partitions preserve locality and do not actively balance
+    // queues. An excluded preferred CPU still requires a legal replacement.
+    const auto isolated = task.cpuset_isolated.load();
+    if (isolated && task.cpu_allowed(target)) {
+        return target;
+    }
     auto best = task.cpu_allowed(target) ? load_hint(target) : UINT64_MAX;
     auto cpu = target;
     for (u32 checked = 1; checked < count && best; ++checked) {
@@ -850,6 +856,9 @@ u32 select_cpu(const Task& task, i32 preferred_cpu) {
         }
         if (!arch::smp::is_online(cpu) || !task.cpu_allowed(cpu)) {
             continue;
+        }
+        if (isolated) {
+            return cpu;
         }
         const auto load = load_hint(cpu);
         if (load < best) {

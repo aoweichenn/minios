@@ -63,6 +63,9 @@ int main() {
     queue.enqueue(&future);
     assert(queue.steal_tail(0) == &fast);
     assert(!queue.steal_tail(0) && queue.load_hint() == 1);
+    future.cpuset_isolated.store(true);
+    assert(!queue.steal_tail(1) && queue.load_hint() == 1);
+    future.cpuset_isolated.store(false);
     assert(queue.steal_tail(1) == &future);
 }
 """, "kernel/src/sched/fair_queue.cpp")

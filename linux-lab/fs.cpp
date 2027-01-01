@@ -23718,6 +23718,59 @@ bool ipc_permission_checks() {
     return !(removed_msg | removed_sem | removed_shm | removed_queue | removed_set);
 }
 
+bool ipc_undo_capacity_worker(decltype(STDIN_FILENO) set) {
+    constexpr auto MINIOS_LAB_FS_UNDO_NOWAIT_FLAGS = SEM_UNDO | IPC_NOWAIT;
+    sembuf pair[] = {{0, 1, MINIOS_LAB_FS_UNDO_NOWAIT_FLAGS}, {1, 1, MINIOS_LAB_FS_UNDO_NOWAIT_FLAGS}};
+    if (semop(set, pair, sizeof(pair) / sizeof(pair[0])) != -1 || errno != ENOSPC) {
+        return false;
+    }
+    if (semctl(set, 0, GETVAL) != 0 || semctl(set, 1, GETVAL) != 1) {
+        return false;
+    }
+    return !semop(set, pair, 1) && semctl(set, 0, GETVAL) == 1;
+}
+
+// A fresh IPC namespace lets the fixture use the entire MiniOS undo table.
+bool ipc_undo_capacity() {
+    constexpr auto MINIOS_LAB_FS_UNDO_SET_COUNT = 8;
+    constexpr auto MINIOS_LAB_FS_UNDO_MEMBER_COUNT = 8;
+    constexpr auto MINIOS_LAB_FS_UNDO_CREATE_MODE = IPC_CREAT | 0600;
+    constexpr auto MINIOS_LAB_FS_UNDO_NOWAIT_FLAGS = SEM_UNDO | IPC_NOWAIT;
+    decltype(STDIN_FILENO) sets[MINIOS_LAB_FS_UNDO_SET_COUNT]{};
+    sembuf changes[MINIOS_LAB_FS_UNDO_MEMBER_COUNT]{};
+    for (auto index = 0; index < MINIOS_LAB_FS_UNDO_MEMBER_COUNT; ++index) {
+        changes[index].sem_num = static_cast<decltype(sembuf::sem_num)>(index);
+        changes[index].sem_op = 1;
+        changes[index].sem_flg = MINIOS_LAB_FS_UNDO_NOWAIT_FLAGS;
+    }
+    for (auto& set : sets) {
+        set = semget(IPC_PRIVATE, MINIOS_LAB_FS_UNDO_MEMBER_COUNT, MINIOS_LAB_FS_UNDO_CREATE_MODE);
+        if (set < 0 || semop(set, changes, MINIOS_LAB_FS_UNDO_MEMBER_COUNT)) {
+            return false;
+        }
+    }
+    changes[0].sem_op = -1;
+    if (semop(sets[0], changes, 1)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(ipc_undo_capacity_worker(sets[0]) ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    if (semctl(sets[0], 0, GETVAL) != 0 || semctl(sets[0], 1, GETVAL) != 1) {
+        return false;
+    }
+    for (const auto set : sets) {
+        if (semctl(set, 0, IPC_RMID)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int32_t ipc_namespace_child() {
     if (!directory_has_entry("/proc/self/ns", "ipc")) {
         return 1;
@@ -23754,6 +23807,10 @@ int32_t ipc_namespace_child() {
     }
     if (!ipc_permission_checks()) {
         return MINIOS_LAB_FS_IPC_PERMISSION_FAILURE;
+    }
+    if (running_minios() && !ipc_undo_capacity()) {
+        constexpr auto MINIOS_LAB_FS_UNDO_CAPACITY_ERROR = 54;
+        return MINIOS_LAB_FS_UNDO_CAPACITY_ERROR;
     }
     char unshared_ns[64]{};
     if (!readlink_text("/proc/self/ns/ipc", unshared_ns, sizeof(unshared_ns))) {

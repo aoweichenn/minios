@@ -386,6 +386,80 @@ int32_t semaphore_fork_copy_worker(int32_t semid) {
     return 0;
 }
 
+bool wait_ipc_worker(pid_t child) {
+    auto status = 0;
+    if (child <= 0 || waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    return WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+bool reset_undo_worker(decltype(STDIN_FILENO) semid, bool reset_all) {
+    constexpr auto MINIOS_LAB_SYSVIPC_UNDO_FLAGS = IPC_NOWAIT | SEM_UNDO;
+    sembuf changes[] = {{0, -1, MINIOS_LAB_SYSVIPC_UNDO_FLAGS}, {1, -1, MINIOS_LAB_SYSVIPC_UNDO_FLAGS}};
+    if (semop(semid, changes, sizeof(changes) / sizeof(changes[0]))) {
+        return false;
+    }
+    // A distinct process must invalidate the still-live owner's adjustments.
+    const auto setter = fork();
+    if (!setter) {
+        const auto ok = reset_all ? set_sem_values(semid, 1, 1) : !semctl(semid, 0, SETVAL, 1);
+        _exit(ok ? 0 : 1);
+    }
+    return wait_ipc_worker(setter);
+}
+
+bool reset_undo_test(decltype(STDIN_FILENO) semid, bool reset_all) {
+    constexpr auto MINIOS_LAB_SYSVIPC_UNDO_START = 2;
+    if (!set_sem_values(semid, MINIOS_LAB_SYSVIPC_UNDO_START, MINIOS_LAB_SYSVIPC_UNDO_START)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(reset_undo_worker(semid, reset_all) ? 0 : 1);
+    }
+    if (!wait_ipc_worker(child) || semctl(semid, 0, GETVAL) != 1) {
+        return false;
+    }
+    return semctl(semid, 1, GETVAL) == (reset_all ? 1 : MINIOS_LAB_SYSVIPC_UNDO_START);
+}
+
+bool undo_range_worker(decltype(STDIN_FILENO) semid) {
+    constexpr auto MINIOS_LAB_SYSVIPC_UNDO_LARGEST = 32767;
+    constexpr auto MINIOS_LAB_SYSVIPC_UNDO_FLAGS = IPC_NOWAIT | SEM_UNDO;
+    sembuf initial[] = {{0, -MINIOS_LAB_SYSVIPC_UNDO_LARGEST, MINIOS_LAB_SYSVIPC_UNDO_FLAGS}, {0, 1, IPC_NOWAIT}};
+    if (semop(semid, initial, sizeof(initial) / sizeof(initial[0]))) {
+        return false;
+    }
+    // The second operation would overflow the adjustment even though the
+    // last operation cancels its effect on the same member.
+    sembuf invalid[] = {{1, -1, MINIOS_LAB_SYSVIPC_UNDO_FLAGS},
+                        {0, -1, MINIOS_LAB_SYSVIPC_UNDO_FLAGS},
+                        {0, 1, MINIOS_LAB_SYSVIPC_UNDO_FLAGS}};
+    if (!is_error(semop(semid, invalid, sizeof(invalid) / sizeof(invalid[0])), ERANGE)) {
+        return false;
+    }
+    return semctl(semid, 0, GETVAL) == 1 && semctl(semid, 1, GETVAL) == 1;
+}
+
+bool undo_transactions(decltype(STDIN_FILENO) semid) {
+    if (!reset_undo_test(semid, false) || !reset_undo_test(semid, true)) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_SYSVIPC_UNDO_MAX_VALUE = 32767;
+    if (!set_sem_values(semid, MINIOS_LAB_SYSVIPC_UNDO_MAX_VALUE, 1)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(undo_range_worker(semid) ? 0 : 1);
+    }
+    if (!wait_ipc_worker(child)) {
+        return false;
+    }
+    return semctl(semid, 0, GETVAL) == MINIOS_LAB_SYSVIPC_UNDO_MAX_VALUE && semctl(semid, 1, GETVAL) == 1;
+}
+
 int32_t semaphore() {
     const auto semid = semget(MINIOS_LAB_SYSVIPC_SEM_KEY, 2, IPC_CREAT | IPC_EXCL | 0600);
     if (semid < 0) {
@@ -627,6 +701,10 @@ int32_t semaphore() {
     }
     if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE) {
         return 71;
+    }
+    if (!undo_transactions(semid)) {
+        constexpr auto MINIOS_LAB_SYSVIPC_UNDO_TRANSACTION_ERROR = 72;
+        return MINIOS_LAB_SYSVIPC_UNDO_TRANSACTION_ERROR;
     }
     if (!set_sem_values(semid, 0, 0)) {
         return 57;

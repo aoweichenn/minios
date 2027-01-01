@@ -179,11 +179,10 @@ struct SemUndoRecord {
     i32 adjustment = 0;
 };
 
-struct PendingSemUndo {
-    IpcNamespace* ns = nullptr;
-    u32 semid = 0;
-    u16 index = 0;
-    i32 adjustment = 0;
+struct SemPlan {
+    i32 values[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+    i32 adjustments[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+    bool uses_undo = false;
 };
 
 SemUndoRecord g_sem_undo[MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT]{};
@@ -437,8 +436,16 @@ void fill_shm_status(const IpcShmSegment& segment, usize attach_count, LinuxShmI
     status.shm_nattch = attach_count;
 }
 
-SemEvaluation evaluate_sem_operations(const IpcSemSet& set, const LinuxSembuf* operations, usize count,
-                                      i32* simulated) {
+bool belongs_to(const SemUndoRecord& record, const sched::SemUndoContext* owner, const IpcNamespace& ns, u32 id) {
+    const auto same_set = record.ns == &ns && record.semid == id;
+    const auto owned = record.used && record.owner == owner;
+    return owned && same_set;
+}
+
+// All changes for a live set hold ns.lock first. Snapshotting the adjustments
+// is therefore sufficient until commit, including for CLONE_SYSVSEM users.
+SemEvaluation evaluate_sem_operations(const IpcNamespace& ns, const IpcSemSet& set, const sched::SemUndoContext* owner,
+                                      const LinuxSembuf* operations, usize count, SemPlan& plan) {
     SemEvaluation evaluation{};
     for (usize i = 0; i < count; ++i) {
         const auto flags = static_cast<i32>(operations[i].sem_flg);
@@ -451,121 +458,109 @@ SemEvaluation evaluate_sem_operations(const IpcSemSet& set, const LinuxSembuf* o
             evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_INVALID;
             return evaluation;
         }
+        if ((flags & MINIOS_PROC_LINUX_SYSVIPC_SEM_UNDO_FLAG) && operations[i].sem_op) {
+            plan.uses_undo = true;
+        }
+    }
+    if (plan.uses_undo) {
+        sync::IrqLockGuard guard(g_sem_undo_lock);
+        for (const auto& record : g_sem_undo) {
+            if (belongs_to(record, owner, ns, set.id)) {
+                plan.adjustments[record.index] = record.adjustment;
+            }
+        }
     }
     for (usize i = 0; i < set.nsems; ++i) {
-        simulated[i] = set.values[i];
+        plan.values[i] = set.values[i];
     }
     for (usize i = 0; i < count; ++i) {
         const auto& operation = operations[i];
         const auto sem_index = static_cast<usize>(operation.sem_num);
         const auto operation_value = static_cast<i32>(operation.sem_op);
-        if (operation_value < 0) {
-            const auto needed = -operation_value;
-            if (simulated[sem_index] < needed) {
-                evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_BLOCKED;
-                evaluation.block = SemBlockKind::MINIOS_PROC_SYSVIPC_SEM_BLOCK_INCREASE;
-                evaluation.sem_index = sem_index;
-                evaluation.operation_index = i;
-                return evaluation;
-            }
-            simulated[sem_index] -= needed;
-            continue;
+        const auto updated = plan.values[sem_index] + operation_value;
+        const auto waiting_zero = !operation_value && updated != 0;
+        if (updated < 0 || waiting_zero) {
+            evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_BLOCKED;
+            evaluation.block = waiting_zero ? SemBlockKind::MINIOS_PROC_SYSVIPC_SEM_BLOCK_ZERO
+                                            : SemBlockKind::MINIOS_PROC_SYSVIPC_SEM_BLOCK_INCREASE;
+            evaluation.sem_index = sem_index;
+            evaluation.operation_index = i;
+            return evaluation;
         }
-        if (operation_value == 0) {
-            if (simulated[sem_index] != 0) {
-                evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_BLOCKED;
-                evaluation.block = SemBlockKind::MINIOS_PROC_SYSVIPC_SEM_BLOCK_ZERO;
-                evaluation.sem_index = sem_index;
-                evaluation.operation_index = i;
-                return evaluation;
-            }
-            continue;
-        }
-        const auto updated = simulated[sem_index] + operation_value;
         if (updated > MINIOS_PROC_IPC_SEM_VALUE_LIMIT) {
             evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_RANGE;
             return evaluation;
         }
-        simulated[sem_index] = updated;
+        if (operation.sem_flg & MINIOS_PROC_LINUX_SYSVIPC_SEM_UNDO_FLAG) {
+            auto& adjustment = plan.adjustments[sem_index];
+            adjustment -= operation_value;
+            if (adjustment < -MINIOS_PROC_IPC_SEM_VALUE_LIMIT - 1 || adjustment > MINIOS_PROC_IPC_SEM_VALUE_LIMIT) {
+                evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_RANGE;
+                return evaluation;
+            }
+        }
+        plan.values[sem_index] = updated;
     }
     evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_READY;
     return evaluation;
 }
 
-SemUndoRecord* find_sem_undo_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, u16 index) {
-    for (auto& record : g_sem_undo) {
-        if (!record.used) {
-            continue;
-        }
-        if (record.owner != owner) {
-            continue;
-        }
-        if (record.ns != ns || record.semid != semid) {
-            continue;
-        }
-        if (record.index == index) {
-            return &record;
-        }
-    }
-    return nullptr;
-}
-
-bool sem_undo_capacity_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, const i32* changes,
-                              usize nsems) {
-    sync::IrqLockGuard guard(g_sem_undo_lock);
-    usize missing = 0;
-    for (usize i = 0; i < nsems; ++i) {
-        if (!changes[i]) {
-            continue;
-        }
-        if (!find_sem_undo_locked(owner, ns, semid, static_cast<u16>(i))) {
-            ++missing;
-        }
-    }
-    if (!missing) {
+// ns.lock excludes readers of the set. Check global capacity and replace the
+// whole adjustment vector under one lock, reusing entries that cancel to zero.
+bool commit_sem_undo_locked(sched::SemUndoContext* owner, IpcNamespace& ns, const IpcSemSet& set, const SemPlan& plan) {
+    if (!plan.uses_undo) {
         return true;
     }
-    usize free_slots = 0;
-    for (const auto& record : g_sem_undo) {
-        if (!record.used) {
-            ++free_slots;
-        }
+    usize needed = 0;
+    for (usize i = 0; i < set.nsems; ++i) {
+        needed += plan.adjustments[i] != 0;
     }
-    return free_slots >= missing;
-}
-
-void commit_sem_undo_locked(sched::SemUndoContext* owner, IpcNamespace* ns, u32 semid, const i32* changes,
-                            usize nsems) {
-    sync::IrqLockGuard guard(g_sem_undo_lock);
-    for (usize i = 0; i < nsems; ++i) {
-        if (!changes[i]) {
-            continue;
-        }
-        auto* record = find_sem_undo_locked(owner, ns, semid, static_cast<u16>(i));
-        if (!record) {
-            for (auto& candidate : g_sem_undo) {
-                if (candidate.used) {
-                    continue;
-                }
-                record = &candidate;
-                break;
+    usize previous = 0;
+    {
+        sync::IrqLockGuard guard(g_sem_undo_lock);
+        usize available = 0;
+        for (const auto& record : g_sem_undo) {
+            if (belongs_to(record, owner, ns, set.id)) {
+                ++previous;
+            } else if (!record.used) {
+                ++available;
             }
-            if (!record) {
+        }
+        if (needed > available + previous) {
+            return false;
+        }
+        for (auto i = previous; i < needed; ++i) {
+            proc::ipc::get(&ns);
+        }
+        u16 member = 0;
+        for (auto& record : g_sem_undo) {
+            if (record.used && !belongs_to(record, owner, ns, set.id)) {
                 continue;
             }
-            *record = SemUndoRecord{};
-            record->used = true;
-            record->owner = owner;
-            record->ns = ns;
-            record->semid = semid;
-            record->index = static_cast<u16>(i);
-            proc::ipc::get(ns);
+            while (member < set.nsems && !plan.adjustments[member]) {
+                ++member;
+            }
+            if (member == set.nsems) {
+                record = {};
+                continue;
+            }
+            record = {.used = true,
+                      .owner = owner,
+                      .ns = &ns,
+                      .semid = set.id,
+                      .index = member,
+                      .adjustment = plan.adjustments[member]};
+            ++member;
         }
-        record->adjustment += changes[i];
     }
+    // The calling task still holds a namespace reference.
+    for (auto i = needed; i < previous; ++i) {
+        proc::ipc::put(&ns);
+    }
+    return true;
 }
 
-void drop_sem_undo_for_set(IpcNamespace* ns, u32 semid) {
+void drop_sem_undo_for_set(IpcNamespace* ns, u32 semid, i32 member = -1) {
     usize removed = 0;
     {
         sync::IrqLockGuard guard(g_sem_undo_lock);
@@ -574,6 +569,9 @@ void drop_sem_undo_for_set(IpcNamespace* ns, u32 semid) {
                 continue;
             }
             if (record.ns != ns || record.semid != semid) {
+                continue;
+            }
+            if (member >= 0 && static_cast<i32>(record.index) != member) {
                 continue;
             }
             record = SemUndoRecord{};
@@ -647,25 +645,64 @@ i64 semop_timeout_deadline(vaddr_t timeout_address, u64& deadline) {
     return 0;
 }
 
-void apply_sem_undo(IpcNamespace& ns, u32 semid, u16 index, i32 adjustment) {
-    sync::IrqLockGuard guard(ns.lock);
-    auto* const set = find_sem_set_locked(ns, static_cast<i32>(semid));
-    if (!set || index >= set->nsems) {
-        return;
-    }
-    auto updated = set->values[index] + adjustment;
+void apply_sem_undo_locked(IpcSemSet& set, const SemUndoRecord& record) {
+    auto updated = set.values[record.index] + record.adjustment;
     if (updated < 0) {
         updated = 0;
     }
     if (updated > MINIOS_PROC_IPC_SEM_VALUE_LIMIT) {
         updated = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
     }
-    if (updated == set->values[index]) {
-        return;
+    set.values[record.index] = updated;
+}
+
+// Pin one namespace without taking its lock under g_sem_undo_lock. Recheck
+// records under the normal lock order so a concurrent SETVAL/SETALL that
+// wins the race cannot be overwritten by a detached stale adjustment.
+bool apply_next_undo_set(sched::SemUndoContext& owner) {
+    IpcNamespace* ns = nullptr;
+    u32 id = 0;
+    {
+        sync::IrqLockGuard guard(g_sem_undo_lock);
+        for (const auto& record : g_sem_undo) {
+            if (record.used && record.owner == &owner) {
+                ns = record.ns;
+                id = record.semid;
+                proc::ipc::get(ns);
+                break;
+            }
+        }
     }
-    set->values[index] = updated;
-    set->otime = ipc_seconds();
-    ns.waiters.wake_all();
+    if (!ns) {
+        return false;
+    }
+    usize removed = 0;
+    {
+        sync::IrqLockGuard guard(ns->lock);
+        auto* const set = find_sem_set_locked(*ns, static_cast<i32>(id));
+        {
+            sync::IrqLockGuard undo(g_sem_undo_lock);
+            for (auto& record : g_sem_undo) {
+                if (!belongs_to(record, &owner, *ns, id)) {
+                    continue;
+                }
+                if (set && record.index < set->nsems) {
+                    apply_sem_undo_locked(*set, record);
+                }
+                record = {};
+                ++removed;
+            }
+        }
+        if (set && removed) {
+            set->otime = ipc_seconds();
+            ns->waiters.wake_all();
+        }
+    }
+    for (usize i = 0; i < removed; ++i) {
+        proc::ipc::put(ns);
+    }
+    proc::ipc::put(ns);
+    return true;
 }
 
 }  // namespace
@@ -753,25 +790,20 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
             if (!ipc_allowed_set(*ns, *set, process, permission)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            i32 simulated[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
-            const auto evaluation = evaluate_sem_operations(*set, operations, count, simulated);
+            SemPlan plan{};
+            const auto evaluation = evaluate_sem_operations(*ns, *set, process.sem_undo, operations, count, plan);
             if (evaluation.result == SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_READY) {
-                i32 undo_changes[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
-                for (usize i = 0; i < count; ++i) {
-                    const auto flags_i = static_cast<i32>(operations[i].sem_flg);
-                    if ((flags_i & MINIOS_PROC_LINUX_SYSVIPC_SEM_UNDO_FLAG) != 0) {
-                        undo_changes[operations[i].sem_num] -= static_cast<i32>(operations[i].sem_op);
-                    }
+                if (plan.uses_undo && !process.sem_undo) {
+                    return MINIOS_PROC_LINUX_SYSVIPC_ENOMEM_CODE;
                 }
-                if (!sem_undo_capacity_locked(process.sem_undo, ns, set->id, undo_changes, set->nsems)) {
+                if (!commit_sem_undo_locked(process.sem_undo, *ns, *set, plan)) {
                     return MINIOS_PROC_LINUX_SYSVIPC_ENOSPC_CODE;
                 }
                 for (usize i = 0; i < set->nsems; ++i) {
-                    set->values[i] = simulated[i];
+                    set->values[i] = plan.values[i];
                 }
                 set->otime = ipc_seconds();
                 set->last_pid = task.group_leader().visible_pid();
-                commit_sem_undo_locked(process.sem_undo, ns, set->id, undo_changes, set->nsems);
                 ns->waiters.wake_all();
                 return 0;
             }
@@ -819,8 +851,8 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
                 return_code = MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
                 return true;
             }
-            i32 simulated[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
-            const auto ready = evaluate_sem_operations(*current, operations, count, simulated);
+            SemPlan plan{};
+            const auto ready = evaluate_sem_operations(*ns, *current, process.sem_undo, operations, count, plan);
             if (ready.result == SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_BLOCKED) {
                 return false;
             }
@@ -1058,6 +1090,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         if (argument > static_cast<u64>(MINIOS_PROC_IPC_SEM_VALUE_LIMIT)) {
             return MINIOS_PROC_LINUX_SYSVIPC_ERANGE_CODE;
         }
+        drop_sem_undo_for_set(ns, set->id, member);
         set->values[member] = static_cast<i32>(argument);
         set->last_pid = task.group_leader().visible_pid();
         set->ctime = ipc_seconds();
@@ -1097,6 +1130,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         if (!ipc_allowed_set(*ns, *set, process, MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION)) {
             return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
         }
+        drop_sem_undo_for_set(ns, set->id);
         for (u32 i = 0; i < count; ++i) {
             set->values[i] = static_cast<i32>(requested[i]);
         }
@@ -1440,24 +1474,8 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
 }
 
 void apply_and_clear_sem_undo(sched::SemUndoContext* context) {
-    PendingSemUndo pending[MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT]{};
-    usize count = 0;
-    {
-        sync::IrqLockGuard guard(g_sem_undo_lock);
-        for (auto& record : g_sem_undo) {
-            if (!record.used || record.owner != context) {
-                continue;
-            }
-            pending[count++] = {.ns = record.ns,
-                                .semid = record.semid,
-                                .index = record.index,
-                                .adjustment = record.adjustment};
-            record = SemUndoRecord{};
-        }
-    }
-    for (usize i = 0; i < count; ++i) {
-        apply_sem_undo(*pending[i].ns, pending[i].semid, pending[i].index, pending[i].adjustment);
-        proc::ipc::put(pending[i].ns);
+    while (apply_next_undo_set(*context)) {
+        // The last live owner has already detached. No new records can arrive.
     }
 }
 

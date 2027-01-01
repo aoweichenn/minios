@@ -2,6 +2,7 @@
 #include <fs/vfs.hpp>
 #include <proc/container.hpp>
 #include <proc/pidfd.hpp>
+#include <proc/ptrace.hpp>
 #include <proc/syscall.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
@@ -19,7 +20,6 @@ constexpr i64 MINIOS_PROC_PIDFD_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_PIDFD_EMFILE_CODE = -24;
 constexpr i64 MINIOS_PROC_PIDFD_EFAULT_CODE = -14;
 constexpr u32 MINIOS_PROC_PIDFD_SIGNAL_LIMIT = 64;
-constexpr u64 MINIOS_PROC_PIDFD_CAP_SYS_PTRACE_BIT = 1ULL << 19;
 constexpr u64 MINIOS_PROC_PIDFD_NONBLOCK_FLAG = 0x800;
 constexpr u64 MINIOS_PROC_PIDFD_THREAD_FLAG = 0x80;
 constexpr u64 MINIOS_PROC_PIDFD_SIGNAL_THREAD_FLAG = 1ULL << 0;
@@ -260,10 +260,7 @@ i64 ioctl(fs::File* file, u64 request, u64 argument) {
     if (!caller->fd_table) {
         return MINIOS_PROC_PIDFD_EBADF_CODE;
     }
-    const auto* const caller_process = caller->process;
-    const auto permitted = caller_process->uid == 0 || target.task->process->uid == caller_process->uid ||
-                           (caller_process->cap_effective & MINIOS_PROC_PIDFD_CAP_SYS_PTRACE_BIT) != 0;
-    if (!permitted) {
+    if (!proc::ptrace::ptrace_may_access(*caller, *target.task, false, true)) {
         return MINIOS_PROC_PIDFD_EACCES_CODE;
     }
     auto* const ns_file = fs::create_task_namespace_file(*target.task, kind);
@@ -501,10 +498,7 @@ i64 getfd_call(fs::File& file, i32 target_fd, u64 flags) {
             if (visible != state.pid) {
                 return;
             }
-            const auto* const caller_process = state.caller->process;
-            const auto permitted = caller_process->uid == 0 || task->process->uid == caller_process->uid ||
-                                   (caller_process->cap_effective & MINIOS_PROC_PIDFD_CAP_SYS_PTRACE_BIT) != 0;
-            if (!permitted) {
+            if (!proc::ptrace::ptrace_may_access(*state.caller, *task, true, false)) {
                 state.error = MINIOS_PROC_PIDFD_EPERM_CODE;
                 return;
             }

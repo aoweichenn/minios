@@ -75,6 +75,7 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_CHILD_SUBREAPER = 37;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_THP_DISABLE = 41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_THP_DISABLE = 42;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PTRACER = 0x59616D61;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME = 0;
 constexpr usize MINIOS_PROC_LINUX_PRCTL_VMA_NAME_BYTES = 80;
@@ -1152,6 +1153,9 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_VMA) {
         return prctl_set_vma_call(task, arg2, arg3, arg4, arg5);
+    }
+    if (option == MINIOS_PROC_LINUX_PRCTL_SET_PTRACER) {
+        return proc::ptrace::yama_set_ptracer(task, arg2);
     }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

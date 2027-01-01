@@ -248,6 +248,23 @@ constexpr uint32_t MINIOS_LAB_FS_PTRACE_SYSCALL_STOP_SIGNAL = 0x85U;
 constexpr uint32_t MINIOS_LAB_FS_PTRACE_SINGLESTEP_NEXT_PC_OFFSET = 2U;
 constexpr int32_t MINIOS_LAB_FS_PTRACE_ATTACH_EXIT_CODE = 9;
 constexpr int32_t MINIOS_LAB_FS_PTRACE_SEIZE_EXIT_CODE = 10;
+constexpr unsigned long MINIOS_LAB_FS_PR_SET_PTRACER = 0x59616D61UL;
+constexpr unsigned long MINIOS_LAB_FS_PR_SET_PTRACER_ANY = ~0UL;
+constexpr int32_t MINIOS_LAB_FS_YAMA_INVALID_PID = 0x7FFFFFFF;
+constexpr int32_t MINIOS_LAB_FS_YAMA_MODE_NONE = 0;
+constexpr int32_t MINIOS_LAB_FS_YAMA_MODE_SET_TRACER = 1;
+constexpr int32_t MINIOS_LAB_FS_YAMA_MODE_CLEAR_AFTER_SET = 2;
+constexpr int32_t MINIOS_LAB_FS_YAMA_MODE_ANY = 3;
+constexpr int32_t MINIOS_LAB_FS_YAMA_MODE_INVALID_PID = 4;
+constexpr int32_t MINIOS_LAB_FS_YAMA_RESULT_SUCCESS = 0;
+constexpr int32_t MINIOS_LAB_FS_YAMA_RESULT_EPERM = 1;
+constexpr int32_t MINIOS_LAB_FS_YAMA_RESULT_OTHER = 2;
+constexpr int32_t MINIOS_LAB_FS_YAMA_RESULT_SYNC_FAIL = 3;
+constexpr char MINIOS_LAB_FS_YAMA_SCOPE_PATH[] = "/proc/sys/kernel/yama/ptrace_scope";
+constexpr char MINIOS_LAB_FS_YAMA_SCOPE_ZERO[] = "0\n";
+constexpr char MINIOS_LAB_FS_YAMA_SCOPE_ONE[] = "1\n";
+constexpr char MINIOS_LAB_FS_YAMA_SCOPE_TWO[] = "2\n";
+constexpr size_t MINIOS_LAB_FS_YAMA_SCOPE_BUFFER_BYTES = 16;
 constexpr int32_t MINIOS_LAB_FS_PTRACE_SIGNAL_EXIT_CODE = 55;
 constexpr int32_t MINIOS_LAB_FS_PTRACE_DETACH_SIGNAL_EXIT_CODE = 77;
 constexpr int32_t MINIOS_LAB_FS_PTRACE_PEEK_EXIT_CODE = 42;
@@ -910,6 +927,7 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_DAC_OVERRIDE = 1U << 1;
 constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETGID = 1U << 6;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETUID = 1U << 7;
+constexpr uint32_t MINIOS_LAB_FS_CAP_SYS_PTRACE = 1U << 19;
 
 bool get_capabilities(LabCapData data[2]) {
     LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
@@ -14349,6 +14367,398 @@ int32_t procinfo_ptrace_listen_group_stop_scenario() {
     return 0;
 }
 
+bool procinfo_yama_write_i32(int fd, int32_t value) {
+    return write_all_fd(fd, &value, sizeof(value));
+}
+
+bool procinfo_yama_read_i32(int fd, int32_t& value) {
+    size_t done = 0;
+    while (done < sizeof(value)) {
+        const auto count = read(fd, reinterpret_cast<char*>(&value) + done, sizeof(value) - done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+int32_t procinfo_yama_tracee(int command_fd, int ack_fd, int32_t mode) {
+    int32_t tracer_pid = 0;
+    if (!procinfo_yama_read_i32(command_fd, tracer_pid)) {
+        _exit(1);
+    }
+    int32_t ack = 0;
+    if (mode == MINIOS_LAB_FS_YAMA_MODE_SET_TRACER) {
+        if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, tracer_pid, 0, 0, 0) != 0) {
+            ack = 1;
+        }
+    } else if (mode == MINIOS_LAB_FS_YAMA_MODE_CLEAR_AFTER_SET) {
+        if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, tracer_pid, 0, 0, 0) != 0) {
+            ack = 1;
+        }
+        if (ack == 0 && prctl(MINIOS_LAB_FS_PR_SET_PTRACER, 0, 0, 0, 0) != 0) {
+            ack = 1;
+        }
+    } else if (mode == MINIOS_LAB_FS_YAMA_MODE_ANY) {
+        if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, MINIOS_LAB_FS_PR_SET_PTRACER_ANY, 0, 0, 0) != 0) {
+            ack = 1;
+        }
+    } else if (mode == MINIOS_LAB_FS_YAMA_MODE_INVALID_PID) {
+        errno = 0;
+        if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, MINIOS_LAB_FS_YAMA_INVALID_PID, 0, 0, 0) != -1 || errno != EINVAL) {
+            ack = 1;
+        }
+    }
+    if (!procinfo_yama_write_i32(ack_fd, ack)) {
+        _exit(2);
+    }
+    for (;;) {
+        pause();
+    }
+}
+
+int32_t procinfo_yama_tracer(int go_fd, int result_fd, int32_t tracee) {
+    char go = 0;
+    for (;;) {
+        const auto count = read(go_fd, &go, 1);
+        if (count == 1) {
+            break;
+        }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        _exit(1);
+    }
+    LabCapData caps[2]{};
+    if (!get_capabilities(caps)) {
+        _exit(1);
+    }
+    if (!set_effective_capabilities(caps[0].effective & ~MINIOS_LAB_FS_CAP_SYS_PTRACE)) {
+        _exit(1);
+    }
+    int32_t result = MINIOS_LAB_FS_YAMA_RESULT_OTHER;
+    errno = 0;
+    const auto attached = procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST, tracee, 0, 0);
+    if (attached == 0) {
+        int32_t status = 0;
+        if (procinfo_wait_stopped(tracee, SIGSTOP, status)) {
+            if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, tracee, 0, 0) == 0) {
+                result = MINIOS_LAB_FS_YAMA_RESULT_SUCCESS;
+            } else {
+                result = MINIOS_LAB_FS_YAMA_RESULT_SYNC_FAIL;
+            }
+        } else {
+            result = MINIOS_LAB_FS_YAMA_RESULT_SYNC_FAIL;
+        }
+    } else if (errno == EPERM) {
+        result = MINIOS_LAB_FS_YAMA_RESULT_EPERM;
+    }
+    (void)procinfo_yama_write_i32(result_fd, result);
+    _exit(0);
+}
+
+int32_t procinfo_yama_attempt(int32_t mode, bool expect_success) {
+    int32_t command[2]{};
+    int32_t ack[2]{};
+    int32_t go[2]{};
+    int32_t result[2]{};
+    if (pipe(command) != 0) {
+        return 1;
+    }
+    if (pipe(ack) != 0) {
+        close(command[0]);
+        close(command[1]);
+        return 1;
+    }
+    if (pipe(go) != 0) {
+        close(command[0]);
+        close(command[1]);
+        close(ack[0]);
+        close(ack[1]);
+        return 1;
+    }
+    if (pipe(result) != 0) {
+        close(command[0]);
+        close(command[1]);
+        close(ack[0]);
+        close(ack[1]);
+        close(go[0]);
+        close(go[1]);
+        return 1;
+    }
+    const auto tracee = fork();
+    if (tracee < 0) {
+        close(command[0]);
+        close(command[1]);
+        close(ack[0]);
+        close(ack[1]);
+        close(go[0]);
+        close(go[1]);
+        close(result[0]);
+        close(result[1]);
+        return 2;
+    }
+    if (!tracee) {
+        close(command[1]);
+        close(ack[0]);
+        close(go[0]);
+        close(go[1]);
+        close(result[0]);
+        close(result[1]);
+        _exit(procinfo_yama_tracee(command[0], ack[1], mode));
+    }
+    const auto tracer = fork();
+    if (tracer < 0) {
+        close(command[0]);
+        close(command[1]);
+        close(ack[0]);
+        close(ack[1]);
+        close(go[0]);
+        close(go[1]);
+        close(result[0]);
+        close(result[1]);
+        (void)kill(tracee, SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(tracee, &status, 0);
+        return 3;
+    }
+    if (!tracer) {
+        close(command[0]);
+        close(command[1]);
+        close(ack[0]);
+        close(ack[1]);
+        close(go[1]);
+        close(result[0]);
+        _exit(procinfo_yama_tracer(go[0], result[1], tracee));
+    }
+    close(command[0]);
+    close(ack[1]);
+    close(go[0]);
+    close(result[1]);
+    int32_t setup_ack = -1;
+    bool ok = procinfo_yama_write_i32(command[1], tracer);
+    if (!ok) {
+        close(go[1]);
+        go[1] = -1;
+    } else {
+        ok = procinfo_yama_read_i32(ack[0], setup_ack);
+        const char ready = 1;
+        (void)write(go[1], &ready, 1);
+    }
+    int32_t attempt_result = -1;
+    const bool got_result = procinfo_yama_read_i32(result[0], attempt_result);
+    close(command[1]);
+    close(ack[0]);
+    if (go[1] >= 0) {
+        close(go[1]);
+    }
+    close(result[0]);
+    int32_t tracer_status = 0;
+    const auto tracer_waited = waitpid(tracer, &tracer_status, 0);
+    (void)kill(tracee, SIGKILL);
+    int32_t tracee_status = 0;
+    const auto tracee_waited = waitpid(tracee, &tracee_status, 0);
+    if (!ok) {
+        return 10;
+    }
+    if (setup_ack != 0) {
+        return 11;
+    }
+    if (!got_result) {
+        return 12;
+    }
+    if (tracer_waited != tracer) {
+        return 13;
+    }
+    if (!WIFEXITED(tracer_status)) {
+        return 14;
+    }
+    if (WEXITSTATUS(tracer_status) != 0) {
+        return 14;
+    }
+    if (tracee_waited != tracee) {
+        return 15;
+    }
+    if (!WIFSIGNALED(tracee_status)) {
+        return 16;
+    }
+    if (WTERMSIG(tracee_status) != SIGKILL) {
+        return 16;
+    }
+    if (expect_success) {
+        return attempt_result == MINIOS_LAB_FS_YAMA_RESULT_SUCCESS ? 0 : 17;
+    }
+    return attempt_result == MINIOS_LAB_FS_YAMA_RESULT_EPERM ? 0 : 18;
+}
+
+int32_t procinfo_yama_ancestor_attempt(bool expect_success) {
+    const auto tracee = fork();
+    if (tracee < 0) {
+        return 1;
+    }
+    if (!tracee) {
+        for (;;) {
+            pause();
+        }
+    }
+    int32_t outcome = 0;
+    errno = 0;
+    if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_ATTACH_REQUEST, tracee, 0, 0) == 0) {
+        int32_t status = 0;
+        if (!procinfo_wait_stopped(tracee, SIGSTOP, status)) {
+            outcome = 2;
+        } else if (procinfo_ptrace_call(MINIOS_LAB_FS_PTRACE_DETACH_REQUEST, tracee, 0, 0) != 0) {
+            outcome = 3;
+        } else {
+            outcome = 4;
+        }
+    } else if (errno == EPERM) {
+        outcome = 5;
+    } else {
+        outcome = 6;
+    }
+    (void)kill(tracee, SIGKILL);
+    int32_t status = 0;
+    const auto waited = waitpid(tracee, &status, 0);
+    if (waited != tracee) {
+        return 20;
+    }
+    if (expect_success) {
+        return outcome == 4 ? 0 : 10 + outcome;
+    }
+    return outcome == 5 ? 0 : 10 + outcome;
+}
+
+bool procinfo_yama_scope_matches(const char* expected) {
+    char buffer[MINIOS_LAB_FS_YAMA_SCOPE_BUFFER_BYTES]{};
+    size_t length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_YAMA_SCOPE_PATH, buffer, sizeof(buffer), length)) {
+        return false;
+    }
+    return strcmp(buffer, expected) == 0;
+}
+
+int32_t procinfo_yama_scenario() {
+    if (!directory_has_entry("/proc/sys/kernel", "yama")) {
+        return 1;
+    }
+    if (!directory_has_entry("/proc/sys/kernel/yama", "ptrace_scope")) {
+        return 2;
+    }
+    if (!procinfo_yama_scope_matches(MINIOS_LAB_FS_YAMA_SCOPE_ZERO)) {
+        return 3;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_YAMA_SCOPE_PATH, "4\n", EINVAL)) {
+        return 4;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_YAMA_SCOPE_PATH, "-1\n", EINVAL)) {
+        return 4;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_YAMA_SCOPE_PATH, "bogus\n", EINVAL)) {
+        return 4;
+    }
+    if (!procinfo_yama_scope_matches(MINIOS_LAB_FS_YAMA_SCOPE_ZERO)) {
+        return 5;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_YAMA_SCOPE_PATH, MINIOS_LAB_FS_YAMA_SCOPE_ONE)) {
+        return 6;
+    }
+    if (!procinfo_yama_scope_matches(MINIOS_LAB_FS_YAMA_SCOPE_ONE)) {
+        return 7;
+    }
+    auto result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_NONE, false);
+    if (result) {
+        return 20 + result;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_SET_TRACER, true);
+    if (result) {
+        return 40 + result;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_CLEAR_AFTER_SET, false);
+    if (result) {
+        return 60 + result;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_ANY, true);
+    if (result) {
+        return 80 + result;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_INVALID_PID, false);
+    if (result) {
+        return 100 + result;
+    }
+    LabCapData caps[2]{};
+    if (!get_capabilities(caps)) {
+        return 119;
+    }
+    if (!set_effective_capabilities(caps[0].effective & ~MINIOS_LAB_FS_CAP_SYS_PTRACE)) {
+        return 120;
+    }
+    result = procinfo_yama_ancestor_attempt(true);
+    const auto restored = set_effective_capabilities(caps[0].effective);
+    if (!restored) {
+        return 121;
+    }
+    if (result) {
+        return 122 + result;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_YAMA_SCOPE_PATH, MINIOS_LAB_FS_YAMA_SCOPE_ZERO)) {
+        return 140;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_NONE, true);
+    if (result) {
+        return 160 + result;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_YAMA_SCOPE_PATH, MINIOS_LAB_FS_YAMA_SCOPE_TWO)) {
+        return 180;
+    }
+    result = procinfo_yama_attempt(MINIOS_LAB_FS_YAMA_MODE_NONE, false);
+    if (result) {
+        return 200 + result;
+    }
+    result = procinfo_yama_ancestor_attempt(true);
+    if (result) {
+        return 202 + result;
+    }
+    if (!set_effective_capabilities(caps[0].effective & ~MINIOS_LAB_FS_CAP_SYS_PTRACE)) {
+        return 204;
+    }
+    result = procinfo_yama_ancestor_attempt(false);
+    const auto restored_two = set_effective_capabilities(caps[0].effective);
+    if (!restored_two) {
+        return 205;
+    }
+    if (result) {
+        return 206 + result;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_YAMA_SCOPE_PATH, MINIOS_LAB_FS_YAMA_SCOPE_ZERO)) {
+        return 220;
+    }
+    if (!procinfo_yama_scope_matches(MINIOS_LAB_FS_YAMA_SCOPE_ZERO)) {
+        return 221;
+    }
+    errno = 0;
+    if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, MINIOS_LAB_FS_YAMA_INVALID_PID, 0, 0, 0) != -1 || errno != EINVAL) {
+        return 222;
+    }
+    if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, static_cast<unsigned long>(getpid()), 0, 0, 0) != 0) {
+        return 223;
+    }
+    if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, 0, 0, 0, 0) != 0) {
+        return 224;
+    }
+    if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, MINIOS_LAB_FS_PR_SET_PTRACER_ANY, 0, 0, 0) != 0) {
+        return 225;
+    }
+    if (prctl(MINIOS_LAB_FS_PR_SET_PTRACER, 0, 1, 2, 3) != 0) {
+        return 226;
+    }
+    return 0;
+}
+
 int32_t procinfo_ptrace_core() {
     const int32_t checks[] = {
         procinfo_ptrace_peek_scenario(),
@@ -16761,6 +17171,13 @@ int32_t procinfo() {
     if (seccomp) {
         umask(saved_mask);
         return 300 + seccomp;
+    }
+    if (running_minios()) {
+        const auto yama = procinfo_yama_scenario();
+        if (yama) {
+            umask(saved_mask);
+            return 350 + yama;
+        }
     }
     if (open("/proc/4294967295/status", O_RDONLY) != -1) {
         umask(saved_mask);

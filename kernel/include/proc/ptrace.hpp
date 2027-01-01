@@ -2,6 +2,10 @@
 
 #include <lib/types.hpp>
 
+namespace sched {
+struct Task;
+}
+
 namespace proc::ptrace {
 
 // Linux RV64 ptrace 请求、选项与事件编码。
@@ -84,6 +88,17 @@ constexpr usize MINIOS_PROC_PTRACE_SYSCALL_INFO_NONE_BYTES = 24;
 constexpr usize MINIOS_PROC_PTRACE_SYSCALL_INFO_ENTRY_BYTES = 80;
 constexpr usize MINIOS_PROC_PTRACE_SYSCALL_INFO_EXIT_BYTES = 33;
 constexpr usize MINIOS_PROC_PTRACE_SYSCALL_INFO_SECCOMP_BYTES = 84;
+constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_DISABLED = 0;
+constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_RELATIONAL = 1;
+constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY = 2;
+constexpr i32 MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH = 3;
+constexpr u64 MINIOS_PROC_PTRACE_YAMA_ANY_TRACER = ~0ULL;
+
+// Yama ptrace 权限规则与 PR_SET_PTRACER 例外。fs_creds 对应 PTRACE_MODE_READ_FSCREDS。
+[[nodiscard]] i32 yama_scope();
+[[nodiscard]] bool yama_set_scope(i32 scope);
+[[nodiscard]] i64 yama_set_ptracer(sched::Task& task, u64 argument);
+[[nodiscard]] bool ptrace_may_access(const sched::Task& caller, const sched::Task& target, bool attach, bool fs_creds);
 
 struct SyscallInfoEntry {
     u64 nr;

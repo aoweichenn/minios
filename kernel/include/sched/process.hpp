@@ -209,6 +209,7 @@ struct Process {
     SignalQueue queue;
     u32 session_keyring_serial = 0;
     u32 process_keyring_serial = 0;
+    lib::Atomic<u64> yama_ptracer_id{0};
     u32 uid = 0;
     u32 euid = 0;
     u32 suid = 0;

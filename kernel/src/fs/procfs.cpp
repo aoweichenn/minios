@@ -17,6 +17,7 @@
 #include <proc/detail/linux_lock.hpp>
 #include <proc/ipc.hpp>
 #include <proc/pidfd.hpp>
+#include <proc/ptrace.hpp>
 #include <proc/seccomp.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -92,7 +93,9 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYS_FS_VERITY_DIR_KIND = 62,
     MINIOS_FS_PROCFS_FS_VERITY_REQUIRE_SIGNATURES_KIND = 63,
     MINIOS_FS_PROCFS_NET_DIR_KIND = 64,
-    MINIOS_FS_PROCFS_XFRM_STATE_KIND = 65
+    MINIOS_FS_PROCFS_XFRM_STATE_KIND = 65,
+    MINIOS_FS_PROCFS_SYS_YAMA_DIR_KIND = 66,
+    MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND = 67
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -807,6 +810,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         const auto required = fs::verity_signature_required() ? 1U : 0U;
         return lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, "%u\n", required);
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND) {
+        return lib::ksnprintf(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, "%d\n", proc::ptrace::yama_scope());
+    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_HOSTNAME_KIND ||
         kind == ProcEntryKind::MINIOS_FS_PROCFS_DOMAINNAME_KIND) {
         const auto* const task = sched::current();
@@ -997,6 +1003,9 @@ bool writable_proc_kind(ProcEntryKind kind) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_XFRM_STATE_KIND) {
         return true;
     }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND) {
+        return true;
+    }
     return kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND;
 }
 
@@ -1017,6 +1026,38 @@ bool coredump_space(char value) {
         return true;
     }
     return value == '\n';
+}
+
+bool parse_yama_scope(const char* text, usize length, i32& scope) {
+    usize position = 0;
+    while (position < length && coredump_space(text[position])) {
+        ++position;
+    }
+    if (position >= length) {
+        return false;
+    }
+    if (text[position] < '0' || text[position] > '9') {
+        return false;
+    }
+    u64 value = 0;
+    while (position < length) {
+        if (text[position] < '0' || text[position] > '9') {
+            break;
+        }
+        value = value * 10 + static_cast<u64>(text[position] - '0');
+        if (value > proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH) {
+            return false;
+        }
+        ++position;
+    }
+    while (position < length) {
+        if (!coredump_space(text[position])) {
+            return false;
+        }
+        ++position;
+    }
+    scope = static_cast<i32>(value);
+    return true;
 }
 
 bool coredump_hex_prefix(char value) {
@@ -1291,6 +1332,16 @@ isize proc_write(File* file, const void* buf, usize len) {
             return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
         }
         result = proc::seccomp::set_actions_logged(text, len);
+    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND) {
+        const auto allowed =
+            proc::userns::capable(*writer_task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE);
+        if (!allowed) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+        }
+        i32 scope = 0;
+        if (!parse_yama_scope(text, len, scope) || !proc::ptrace::yama_set_scope(scope)) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+        }
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_TIMENS_OFFSETS_KIND) {
         auto* const ns = proc::container::task_time_for_children_namespace(target);
         result = proc::container::write_time_namespace_offsets(ns, *writer_task->process, text, len);
@@ -1698,6 +1749,8 @@ Inode* g_proc_sys_fs_verity_dir = nullptr;
 Inode* g_proc_fs_verity_require_signatures = nullptr;
 Inode* g_proc_net_dir = nullptr;
 Inode* g_proc_xfrm_state = nullptr;
+Inode* g_proc_sys_yama_dir = nullptr;
+Inode* g_proc_yama_ptrace_scope = nullptr;
 
 lib::Atomic<u64> g_proc_next_ino{200};
 
@@ -1854,11 +1907,14 @@ LookupResult proc_sys_kernel_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "seccomp") == 0) {
         return {g_proc_sys_seccomp_dir};
     }
+    if (strcmp(name, "yama") == 0) {
+        return {g_proc_sys_yama_dir};
+    }
     return {};
 }
 
 isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"hostname", "domainname", "core_pattern", "core_uses_pid", "seccomp"};
+    const char* const names[] = {"hostname", "domainname", "core_pattern", "core_uses_pid", "seccomp", "yama"};
     constexpr usize MINIOS_FS_PROCFS_SYS_KERNEL_COUNT = sizeof(names) / sizeof(names[0]);
     if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_KERNEL_COUNT) {
         return 0;
@@ -1870,7 +1926,7 @@ isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usiz
         const auto index = skip + i;
         memcpy(out[i].name, names[index], strlen(names[index]) + 1);
         out[i].ino = 530 + index;
-        if (strcmp(names[index], "seccomp") == 0) {
+        if (strcmp(names[index], "seccomp") == 0 || strcmp(names[index], "yama") == 0) {
             out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
         } else {
             out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
@@ -1878,6 +1934,31 @@ isize proc_sys_kernel_readdir(Inode*, DirEntryInfo* out, usize max_entries, usiz
     }
     return static_cast<isize>(n);
 }
+
+LookupResult proc_sys_yama_lookup(Inode*, const char* name, Inode*) {
+    if (strcmp(name, "ptrace_scope") == 0) {
+        return {g_proc_yama_ptrace_scope};
+    }
+    return {};
+}
+
+isize proc_sys_yama_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
+    const char* const names[] = {"ptrace_scope"};
+    constexpr usize MINIOS_FS_PROCFS_SYS_YAMA_COUNT = sizeof(names) / sizeof(names[0]);
+    if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_YAMA_COUNT) {
+        return 0;
+    }
+    memset(&out[0], 0, sizeof(out[0]));
+    memcpy(out[0].name, names[skip], strlen(names[skip]) + 1);
+    out[0].ino = 570;
+    out[0].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    return 1;
+}
+
+const InodeOps MINIOS_FS_PROCFS_SYS_YAMA_INODE_OPS = {
+    .lookup = proc_sys_yama_lookup,
+    .readdir = proc_sys_yama_readdir,
+};
 
 LookupResult proc_sys_seccomp_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "actions_avail") == 0) {
@@ -2995,6 +3076,16 @@ Superblock* create_procfs() {
     if (!xfrm_state) {
         return nullptr;
     }
+    lib::ScopedOwner<Inode> sys_yama_dir(make_proc_dir(sb.get(), 124, ProcEntryKind::MINIOS_FS_PROCFS_SYS_YAMA_DIR_KIND,
+                                                       &MINIOS_FS_PROCFS_SYS_YAMA_INODE_OPS, 0));
+    if (!sys_yama_dir) {
+        return nullptr;
+    }
+    lib::ScopedOwner<Inode> yama_ptrace_scope(
+        make_proc_file(sb.get(), 125, ProcEntryKind::MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND));
+    if (!yama_ptrace_scope) {
+        return nullptr;
+    }
     g_proc_meminfo = meminfo.release();
     g_proc_stat = stat.release();
     g_proc_mounts = mounts.release();
@@ -3019,6 +3110,8 @@ Superblock* create_procfs() {
     g_proc_fs_verity_require_signatures = fs_verity_require_signatures.release();
     g_proc_net_dir = net_dir.release();
     g_proc_xfrm_state = xfrm_state.release();
+    g_proc_sys_yama_dir = sys_yama_dir.release();
+    g_proc_yama_ptrace_scope = yama_ptrace_scope.release();
     root_ino->ino = 99;
     root_ino->type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     root_ino->mode = MINIOS_FS_MODE_DIRECTORY_DEFAULT;

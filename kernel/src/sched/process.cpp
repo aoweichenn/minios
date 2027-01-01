@@ -156,7 +156,6 @@ constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN_MASK = 3;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN32 = 3;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN16 = 2;
 constexpr u32 MINIOS_SCHED_PTRACE_RV64_LEN64 = 4;
-constexpr u32 MINIOS_SCHED_PTRACE_CAP_SYS_PTRACE = 1ULL << 19;
 constexpr i32 MINIOS_SCHED_JOB_STOP_STATUS = 0x7f;
 constexpr i32 MINIOS_SCHED_JOB_CONTINUED_STATUS = 0xffff;
 
@@ -1351,6 +1350,14 @@ i64 ptrace_traceme(Task& caller) {
     if (caller.ptrace_tracer) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
+    const auto scope = proc::ptrace::yama_scope();
+    if (scope == proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
+    if (scope == proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY &&
+        !proc::userns::capable(*parent, caller.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE)) {
+        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    }
     caller.ptrace_tracer = parent;
     caller.ptrace_options = 0;
     caller.ptrace_seized = false;
@@ -1800,9 +1807,7 @@ i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address) {
     if (target->ptrace_tracer) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
-    const auto permitted = caller.process->uid == 0 || target->process->uid == caller.process->uid ||
-                           (caller.process->cap_effective & MINIOS_SCHED_PTRACE_CAP_SYS_PTRACE) != 0;
-    if (!permitted) {
+    if (!proc::ptrace::ptrace_may_access(caller, *target, true, false)) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
     target->ptrace_tracer = caller.process;
@@ -2698,3 +2703,157 @@ extern "C" void ptrace_fork_return(arch::trap::TrapFrame* frame) {
     }
     sched::ptrace_fork_enter(*task, *frame);
 }
+
+namespace proc::ptrace {
+namespace {
+constexpr i64 MINIOS_PROC_PTRACE_ERROR_EINVAL = -22;
+
+lib::Atomic<i32> g_yama_ptrace_scope{MINIOS_PROC_PTRACE_YAMA_SCOPE_DISABLED};
+
+bool yama_process_ancestor(const sched::Process* ancestor, const sched::Process* descendant) {
+    for (const auto* cursor = descendant; cursor; cursor = cursor->parent) {
+        if (cursor == ancestor) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool yama_exception_found(const sched::Task& caller, const sched::Task& target) {
+    if (!caller.process || !target.process) {
+        return false;
+    }
+    if (target.ptrace_tracer == caller.process) {
+        return true;
+    }
+    const auto tracer_id = target.process->yama_ptracer_id.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (!tracer_id) {
+        return false;
+    }
+    if (tracer_id == MINIOS_PROC_PTRACE_YAMA_ANY_TRACER) {
+        return true;
+    }
+    for (const auto* cursor = caller.process; cursor; cursor = cursor->parent) {
+        if (cursor->owner && cursor->owner->pid == tracer_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct TracerSearch {
+    const sched::Task* caller = nullptr;
+    u32 pid = 0;
+    u64 tracer_pid = 0;
+};
+
+void find_tracer_visible_task(sched::Task* task, void* raw) {
+    auto& search = *static_cast<TracerSearch*>(raw);
+    if (search.tracer_pid) {
+        return;
+    }
+    if (!task || !task->process) {
+        return;
+    }
+    if (task->reap_ready) {
+        return;
+    }
+    if (task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+        return;
+    }
+    if (proc::container::pid_in_namespace(*task, search.caller ? search.caller->pid_ns : nullptr) != search.pid) {
+        return;
+    }
+    search.tracer_pid = task->group_leader().pid;
+}
+}  // namespace
+
+i32 yama_scope() {
+    return g_yama_ptrace_scope.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+}
+
+bool yama_set_scope(i32 scope) {
+    if (scope < MINIOS_PROC_PTRACE_YAMA_SCOPE_DISABLED || scope > MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH) {
+        return false;
+    }
+    const auto current = g_yama_ptrace_scope.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
+    if (current == MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH && scope != current) {
+        return false;
+    }
+    g_yama_ptrace_scope.store(scope, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return true;
+}
+
+i64 yama_set_ptracer(sched::Task& task, u64 argument) {
+    if (!task.process) {
+        return MINIOS_PROC_PTRACE_ERROR_EINVAL;
+    }
+    auto& tracee = *task.process;
+    if (!argument) {
+        tracee.yama_ptracer_id.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        return 0;
+    }
+    if (argument == MINIOS_PROC_PTRACE_YAMA_ANY_TRACER || static_cast<i32>(argument) == -1) {
+        tracee.yama_ptracer_id.store(MINIOS_PROC_PTRACE_YAMA_ANY_TRACER,
+                                     lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+        return 0;
+    }
+    const auto pid = static_cast<i32>(argument);
+    if (pid <= 0) {
+        return MINIOS_PROC_PTRACE_ERROR_EINVAL;
+    }
+    TracerSearch search{};
+    search.caller = &task;
+    search.pid = static_cast<u32>(pid);
+    sched::for_each_task(find_tracer_visible_task, &search);
+    if (!search.tracer_pid) {
+        return MINIOS_PROC_PTRACE_ERROR_EINVAL;
+    }
+    tracee.yama_ptracer_id.store(search.tracer_pid, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return 0;
+}
+
+bool ptrace_may_access(const sched::Task& caller, const sched::Task& target, bool attach, bool fs_creds) {
+    if (!caller.process || !target.process) {
+        return false;
+    }
+    auto& caller_process = *caller.process;
+    auto& target_process = *target.process;
+    if (&caller_process == &target_process) {
+        return true;
+    }
+    const auto caller_uid = fs_creds ? caller_process.fsuid : caller_process.uid;
+    const auto caller_gid = fs_creds ? caller_process.fsgid : caller_process.gid;
+    const bool ids_match = caller_uid == target_process.uid && caller_uid == target_process.euid &&
+                           caller_uid == target_process.suid && caller_gid == target_process.gid &&
+                           caller_gid == target_process.egid && caller_gid == target_process.sgid;
+    const bool capable =
+        proc::userns::capable(caller_process, target_process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE);
+    if (!ids_match && !capable) {
+        return false;
+    }
+    if (!target_process.dumpable && !capable) {
+        return false;
+    }
+    if (!attach) {
+        return true;
+    }
+    const auto scope = yama_scope();
+    if (scope == MINIOS_PROC_PTRACE_YAMA_SCOPE_DISABLED) {
+        return true;
+    }
+    if (scope == MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY) {
+        return capable;
+    }
+    if (scope == MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH) {
+        return false;
+    }
+    if (yama_process_ancestor(&caller_process, &target_process)) {
+        return true;
+    }
+    if (yama_exception_found(caller, target)) {
+        return true;
+    }
+    return capable;
+}
+}  // namespace proc::ptrace

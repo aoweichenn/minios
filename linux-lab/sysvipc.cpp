@@ -685,6 +685,10 @@ int32_t semaphore() {
     if (semctl(semid, 0, GETVAL) != MINIOS_LAB_SYSVIPC_CLONE_UNDO_BASE) {
         return 67;
     }
+    if (semctl(semid, 0, GETPID) != shared_worker || semctl(semid, 1, GETPID) != getpid()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_UNDO_PID_ERROR = 73;
+        return MINIOS_LAB_SYSVIPC_UNDO_PID_ERROR;
+    }
     const auto copy_worker = fork();
     if (copy_worker < 0) {
         return 68;
@@ -823,6 +827,99 @@ int32_t namespace_isolation() {
         return 11;
     }
     return 0;
+}
+
+struct IpcIdentifiers {
+    decltype(STDIN_FILENO) queue = -1;
+    decltype(STDIN_FILENO) set = -1;
+    decltype(STDIN_FILENO) segment = -1;
+
+    ~IpcIdentifiers() {
+        if (this->queue >= 0) {
+            (void)msgctl(this->queue, IPC_RMID, nullptr);
+        }
+        if (this->set >= 0) {
+            (void)semctl(this->set, 0, IPC_RMID);
+        }
+        if (this->segment >= 0) {
+            (void)shmctl(this->segment, IPC_RMID, nullptr);
+        }
+    }
+    IpcIdentifiers() = default;
+    IpcIdentifiers(const IpcIdentifiers&) = delete;
+    IpcIdentifiers& operator=(const IpcIdentifiers&) = delete;
+};
+
+bool ipc_pid_child(const IpcIdentifiers& ids) {
+    msqid_ds queue{};
+    shmid_ds segment{};
+    if (getpid() != 1 || msgctl(ids.queue, IPC_STAT, &queue)) {
+        return false;
+    }
+    if (queue.msg_lspid || semctl(ids.set, 0, GETPID)) {
+        return false;
+    }
+    if (shmctl(ids.segment, IPC_STAT, &segment) || segment.shm_cpid) {
+        return false;
+    }
+    auto type = INT64_C(0);
+    if (msgrcv(ids.queue, &type, 0, 0, IPC_NOWAIT) != 0 || msgsnd(ids.queue, &type, 0, IPC_NOWAIT)) {
+        return false;
+    }
+    sembuf zero{1, 0, IPC_NOWAIT};
+    if (semop(ids.set, &zero, 1) || semctl(ids.set, 1, GETPID) != getpid()) {
+        return false;
+    }
+    auto* const mapping = shmat(ids.segment, nullptr, 0);
+    if (mapping == reinterpret_cast<void*>(-1) || shmdt(mapping)) {
+        return false;
+    }
+    if (msgctl(ids.queue, IPC_STAT, &queue) || shmctl(ids.segment, IPC_STAT, &segment)) {
+        return false;
+    }
+    const auto own_queue = queue.msg_lrpid == getpid() && queue.msg_lspid == getpid();
+    return own_queue && segment.shm_lpid == getpid();
+}
+
+bool ipc_pid_projections() {
+    constexpr auto MINIOS_LAB_SYSVIPC_PID_CREATE_MODE = IPC_CREAT | 0600;
+    constexpr auto MINIOS_LAB_SYSVIPC_PID_MEMBERS = 2;
+    constexpr auto MINIOS_LAB_SYSVIPC_PID_CLONE_FLAGS = UINT64_C(0x20000000) | SIGCHLD;
+    IpcIdentifiers ids;
+    ids.queue = msgget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_PID_CREATE_MODE);
+    ids.set = semget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_PID_MEMBERS, MINIOS_LAB_SYSVIPC_PID_CREATE_MODE);
+    ids.segment = shmget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_PID_CREATE_MODE);
+    if (ids.queue < 0 || ids.set < 0) {
+        return false;
+    }
+    if (ids.segment < 0 || !set_sem_values(ids.set, 1, 0)) {
+        return false;
+    }
+    if (!is_error(semctl(ids.set, MINIOS_LAB_SYSVIPC_PID_MEMBERS, GETPID), EINVAL)) {
+        return false;
+    }
+    const auto type = INT64_C(1);
+    if (msgsnd(ids.queue, &type, 0, IPC_NOWAIT)) {
+        return false;
+    }
+    const auto child = syscall(SYS_clone, MINIOS_LAB_SYSVIPC_PID_CLONE_FLAGS, 0, 0, 0, 0);
+    if (!child) {
+        _exit(ipc_pid_child(ids) ? 0 : 1);
+    }
+    if (!wait_ipc_worker(static_cast<pid_t>(child))) {
+        return false;
+    }
+    if (semctl(ids.set, 0, GETPID) != getpid() || semctl(ids.set, 1, GETPID) != child) {
+        return false;
+    }
+    msqid_ds queue{};
+    shmid_ds segment{};
+    if (msgctl(ids.queue, IPC_STAT, &queue) || shmctl(ids.segment, IPC_STAT, &segment)) {
+        return false;
+    }
+    const auto child_queue = queue.msg_lrpid == child && queue.msg_lspid == child;
+    const auto shared = segment.shm_cpid == getpid() && segment.shm_lpid == child;
+    return child_queue && shared;
 }
 
 bool message_capacity(decltype(STDIN_FILENO) queue) {
@@ -1049,6 +1146,10 @@ int32_t run_tests() {
     if (!message_limits()) {
         constexpr auto MINIOS_LAB_SYSVIPC_QUEUE_LIMIT_ERROR = 650;
         return MINIOS_LAB_SYSVIPC_QUEUE_LIMIT_ERROR;
+    }
+    if (!ipc_pid_projections()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR = 651;
+        return MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

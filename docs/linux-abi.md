@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### System V IPC 的 PID 视图（待验证）
+
+`msg_lspid`、`msg_lrpid`、`shm_cpid`、`shm_lpid` 和 `semctl(GETPID)` 根据读取者的 PID 命名空间返回进程号。不可见的进程显示为 0；进程退出后仍可读取最后保存的编号。`GETPID` 校验成员下标，越界返回 `EINVAL`。成功的 `semop` 只更新所涉及的成员，`SETALL` 更新全部成员。
+
 ### `semop` 与 `SEM_UNDO`（待验证）
 
 同一批操作按顺序计算撤销调整，每一步都必须在 −32768～32767 之内。越界返回 `ERANGE`，撤销表容量不足返回 `ENOSPC`，两种错误均保留整批操作前的值和记录。`SETVAL`、`SETALL` 成功后清除所有进程对相应成员的撤销调整，即使赋值前后数值相同。最后一个共享者退出时将调整后的值限制在 0～32767。

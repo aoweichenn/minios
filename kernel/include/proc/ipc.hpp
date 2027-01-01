@@ -2,6 +2,7 @@
 
 #include <lib/atomic.hpp>
 #include <lib/types.hpp>
+#include <sched/process.hpp>
 #include <sched/task.hpp>
 #include <sync/spinlock.hpp>
 
@@ -47,8 +48,8 @@ struct IpcMessageQueue {
     u64 ctime = 0;
     u64 cbytes = 0;
     u64 qbytes = MINIOS_PROC_IPC_MSG_QUEUE_BYTES;
-    u32 lspid = 0;
-    u32 lrpid = 0;
+    sched::JobId lspid{};
+    sched::JobId lrpid{};
     usize count = 0;
     IpcMessage messages[MINIOS_PROC_IPC_MSG_COUNT_LIMIT]{};
 };
@@ -64,7 +65,7 @@ struct IpcSemSet {
     u32 mode = 0;
     u64 otime = 0;
     u64 ctime = 0;
-    u32 last_pid = 0;
+    sched::JobId last_pid[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
     u32 nsems = 0;
     i32 values[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
     u32 increase_waiters[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
@@ -86,8 +87,8 @@ struct IpcShmSegment {
     u64 atime = 0;
     u64 dtime = 0;
     u64 ctime = 0;
-    u32 cpid = 0;
-    u32 lpid = 0;
+    sched::JobId cpid{};
+    sched::JobId lpid{};
     bool locked = false;
     fs::File* file = nullptr;
 };
@@ -108,6 +109,10 @@ struct IpcNamespace {
     IpcSemSet sem_sets[MINIOS_PROC_IPC_SEM_SET_LIMIT]{};
     IpcShmSegment shm_segments[MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT]{};
 };
+
+// Bound the contiguous allocation, including all per-member PID projections.
+constexpr usize MINIOS_PROC_IPC_NAMESPACE_MAX_BYTES = 65536;
+static_assert(sizeof(IpcNamespace) <= MINIOS_PROC_IPC_NAMESPACE_MAX_BYTES);
 
 namespace ipc {
 

@@ -169,9 +169,10 @@ struct Delivery {
     SignalInfo info{};
 };
 
-// A session or process group can outlive its leader. Keep the leader's PID
-// projections by value; the namespace ID disambiguates equal-depth siblings.
-// Mutation requires the task registry or an unpublished process. No allocation.
+// Session, process group and IPC records may outlive the process. Keep its
+// leader's PID projections by value; namespace IDs disambiguate siblings.
+// Assign from a pinned leader under the destination's lock, or before
+// publication. Reading needs no task lookup or allocation.
 class JobId {
 public:
     void assign(const Task& leader);

@@ -44,6 +44,8 @@
 
 [System V 信号量撤销](next-progress.md#信号量撤销的原子更新)已补齐逐操作范围检查、整组提交和显式赋值后的撤销清理，待统一验证。
 
+[System V IPC 进程号](next-progress.md#ipc-进程号和信号量成员)已按查询者的 PID 命名空间显示，`GETPID` 逐成员记录，待统一验证。
+
 `capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。

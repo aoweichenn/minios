@@ -1,4 +1,5 @@
 #include <arch/timer.hpp>
+#include <lib/new.hpp>
 #include <lib/string.hpp>
 #include <proc/detail/linux_ipc.hpp>
 #include <proc/ipc.hpp>
@@ -189,7 +190,7 @@ IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const 
         if (queue.used) {
             continue;
         }
-        memset(&queue, 0, sizeof(queue));
+        new (&queue) IpcMessageQueue{};
         queue.used = true;
         queue.key = key;
         queue.id = ns.next_msg_id++;
@@ -245,7 +246,7 @@ bool selected_message(const IpcMessageQueue& queue, i64 type, i32 flags, usize& 
     return found;
 }
 
-void consume_message_locked(IpcMessageQueue& queue, usize index, u32 receiver) {
+void consume_message_locked(IpcMessageQueue& queue, usize index, const sched::Task& receiver) {
     queue.cbytes -= queue.messages[index].length;
     for (auto i = index + 1; i < queue.count; ++i) {
         queue.messages[i - 1] = queue.messages[i];
@@ -253,7 +254,7 @@ void consume_message_locked(IpcMessageQueue& queue, usize index, u32 receiver) {
     --queue.count;
     queue.messages[queue.count] = {};
     queue.rtime = ipc_seconds();
-    queue.lrpid = receiver;
+    queue.lrpid.assign(receiver);
 }
 
 i64 snapshot_message_locked(const IpcMessage& selected, usize capacity, i32 flags, IpcMessage& received) {
@@ -294,7 +295,7 @@ bool has_matching_message_locked(IpcNamespace& ns, i32 msqid, i64 type, i32 flag
     return false;
 }
 
-void fill_status(const IpcMessageQueue& queue, LinuxMsgQueueDs& status) {
+void fill_status(const IpcMessageQueue& queue, const PidNamespace* viewer, LinuxMsgQueueDs& status) {
     status.msg_perm.key = queue.key;
     status.msg_perm.uid = queue.uid;
     status.msg_perm.gid = queue.gid;
@@ -307,8 +308,8 @@ void fill_status(const IpcMessageQueue& queue, LinuxMsgQueueDs& status) {
     status.msg_cbytes = queue.cbytes;
     status.msg_qnum = queue.count;
     status.msg_qbytes = queue.qbytes;
-    status.msg_lspid = static_cast<i32>(queue.lspid);
-    status.msg_lrpid = static_cast<i32>(queue.lrpid);
+    status.msg_lspid = static_cast<i32>(queue.lspid.visible(viewer));
+    status.msg_lrpid = static_cast<i32>(queue.lrpid.visible(viewer));
 }
 
 }  // namespace
@@ -405,7 +406,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
                 queue->messages[queue->count++] = pending;
                 queue->cbytes += size;
                 queue->stime = ipc_seconds();
-                queue->lspid = task.group_leader().visible_pid();
+                queue->lspid.assign(task.group_leader());
                 ns->waiters.wake_all();
                 return 0;
             }
@@ -482,7 +483,7 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
                     return copy_length;
                 }
                 if (!copy) {
-                    consume_message_locked(*queue, index, task.group_leader().visible_pid());
+                    consume_message_locked(*queue, index, task.group_leader());
                     ns->waiters.wake_all();
                 }
             }
@@ -552,7 +553,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!any && !ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
-            fill_status(*queue, status);
+            fill_status(*queue, task.pid_ns, status);
             result = static_cast<i64>(queue->id);
         }
         if (!buffer) {
@@ -574,7 +575,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
-            fill_status(*queue, status);
+            fill_status(*queue, task.pid_ns, status);
         }
         if (!buffer) {
             return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
@@ -621,7 +622,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         if (!owner && !admin) {
             return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
         }
-        memset(queue, 0, sizeof(*queue));
+        new (queue) IpcMessageQueue{};
         ns->waiters.wake_all();
         return 0;
     }

@@ -1,5 +1,6 @@
 #include <arch/timer.hpp>
 #include <fs/vfs.hpp>
+#include <lib/new.hpp>
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/detail/linux_ipc.hpp>
@@ -182,6 +183,7 @@ struct SemUndoRecord {
 struct SemPlan {
     i32 values[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
     i32 adjustments[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
+    bool touched[MINIOS_PROC_IPC_SEM_COUNT_LIMIT]{};
     bool uses_undo = false;
 };
 
@@ -327,7 +329,7 @@ IpcSemSet* create_sem_set_locked(IpcNamespace& ns, i32 key, u32 count, u32 mode,
     if (!set) {
         return nullptr;
     }
-    *set = IpcSemSet{};
+    new (set) IpcSemSet{};
     set->used = true;
     set->key = key;
     set->id = ns.next_sem_id++;
@@ -419,7 +421,8 @@ void fill_sem_status(const IpcSemSet& set, LinuxSemIdDs& status) {
     status.sem_nsems = static_cast<u16>(set.nsems);
 }
 
-void fill_shm_status(const IpcShmSegment& segment, usize attach_count, LinuxShmIdDs& status) {
+void fill_shm_status(const IpcShmSegment& segment, usize attach_count, const PidNamespace* viewer,
+                     LinuxShmIdDs& status) {
     status.shm_perm.key = segment.key;
     status.shm_perm.uid = segment.uid;
     status.shm_perm.gid = segment.gid;
@@ -431,8 +434,8 @@ void fill_shm_status(const IpcShmSegment& segment, usize attach_count, LinuxShmI
     status.shm_atime = static_cast<i64>(segment.atime);
     status.shm_dtime = static_cast<i64>(segment.dtime);
     status.shm_ctime = static_cast<i64>(segment.ctime);
-    status.shm_cpid = static_cast<i32>(segment.cpid);
-    status.shm_lpid = static_cast<i32>(segment.lpid);
+    status.shm_cpid = static_cast<i32>(segment.cpid.visible(viewer));
+    status.shm_lpid = static_cast<i32>(segment.lpid.visible(viewer));
     status.shm_nattch = attach_count;
 }
 
@@ -458,6 +461,7 @@ SemEvaluation evaluate_sem_operations(const IpcNamespace& ns, const IpcSemSet& s
             evaluation.result = SemEvaluationResult::MINIOS_PROC_SYSVIPC_SEM_INVALID;
             return evaluation;
         }
+        plan.touched[operations[i].sem_num] = true;
         if ((flags & MINIOS_PROC_LINUX_SYSVIPC_SEM_UNDO_FLAG) && operations[i].sem_op) {
             plan.uses_undo = true;
         }
@@ -654,6 +658,7 @@ void apply_sem_undo_locked(IpcSemSet& set, const SemUndoRecord& record) {
         updated = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
     }
     set.values[record.index] = updated;
+    set.last_pid[record.index].assign(sched::current()->group_leader());
 }
 
 // Pin one namespace without taking its lock under g_sem_undo_lock. Recheck
@@ -799,11 +804,13 @@ i64 ipc_semop(sched::Task& task, i32 semid, vaddr_t operations_address, usize co
                 if (!commit_sem_undo_locked(process.sem_undo, *ns, *set, plan)) {
                     return MINIOS_PROC_LINUX_SYSVIPC_ENOSPC_CODE;
                 }
-                for (usize i = 0; i < set->nsems; ++i) {
-                    set->values[i] = plan.values[i];
+                for (usize member = 0; member < set->nsems; ++member) {
+                    if (plan.touched[member]) {
+                        set->values[member] = plan.values[member];
+                        set->last_pid[member].assign(task.group_leader());
+                    }
                 }
                 set->otime = ipc_seconds();
-                set->last_pid = task.group_leader().visible_pid();
                 ns->waiters.wake_all();
                 return 0;
             }
@@ -989,7 +996,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
             }
             removed_id = set->id;
             removed = true;
-            *set = IpcSemSet{};
+            new (set) IpcSemSet{};
             ns->waiters.wake_all();
         }
         if (removed) {
@@ -1006,7 +1013,10 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         if (!ipc_allowed_set(*ns, *set, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
             return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
         }
-        return static_cast<i64>(set->last_pid);
+        if (member < 0 || static_cast<u32>(member) >= set->nsems) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+        }
+        return static_cast<i64>(set->last_pid[member].visible(task.pid_ns));
     }
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SEM_GETVAL_COMMAND) {
         sync::IrqLockGuard guard(ns->lock);
@@ -1092,7 +1102,7 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         }
         drop_sem_undo_for_set(ns, set->id, member);
         set->values[member] = static_cast<i32>(argument);
-        set->last_pid = task.group_leader().visible_pid();
+        set->last_pid[member].assign(task.group_leader());
         set->ctime = ipc_seconds();
         ns->waiters.wake_all();
         return 0;
@@ -1133,8 +1143,8 @@ i64 ipc_semctl(sched::Task& task, i32 semid, i32 member, i32 command, u64 argume
         drop_sem_undo_for_set(ns, set->id);
         for (u32 i = 0; i < count; ++i) {
             set->values[i] = static_cast<i32>(requested[i]);
+            set->last_pid[i].assign(task.group_leader());
         }
-        set->last_pid = task.group_leader().visible_pid();
         set->ctime = ipc_seconds();
         ns->waiters.wake_all();
         return 0;
@@ -1205,7 +1215,7 @@ i64 ipc_shmget(sched::Task& task, i32 key, usize size, i32 flags) {
                 slot->size = size;
                 slot->mapping_bytes = aligned;
                 slot->ctime = ipc_seconds();
-                slot->cpid = task.group_leader().visible_pid();
+                slot->cpid.assign(task.group_leader());
                 slot->file = file;
                 result = static_cast<i64>(slot->id);
             }
@@ -1278,7 +1288,7 @@ i64 ipc_shmat(sched::Task& task, i32 shmid, vaddr_t address, i32 flags) {
         auto* const segment = find_shm_segment_locked(*ns, shmid);
         if (segment && segment->file == file) {
             segment->atime = ipc_seconds();
-            segment->lpid = task.group_leader().visible_pid();
+            segment->lpid.assign(task.group_leader());
         }
     }
     return static_cast<i64>(mapped);
@@ -1304,7 +1314,7 @@ i64 ipc_shmdt(sched::Task& task, vaddr_t address) {
             }
             if (segment.file->inode == inode) {
                 segment.dtime = ipc_seconds();
-                segment.lpid = task.group_leader().visible_pid();
+                segment.lpid.assign(task.group_leader());
                 break;
             }
         }
@@ -1375,7 +1385,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (!any && !ipc_allowed_segment(*ns, *segment, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            fill_shm_status(*segment, shm_nattch(*segment), status);
+            fill_shm_status(*segment, shm_nattch(*segment), task.pid_ns, status);
             result = static_cast<i64>(segment->id);
         }
         if (!buffer) {
@@ -1415,7 +1425,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (segment->removed && attach_count == 0) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
             }
-            fill_shm_status(*segment, attach_count, status);
+            fill_shm_status(*segment, attach_count, task.pid_ns, status);
         }
         if (!buffer) {
             return MINIOS_PROC_LINUX_SYSVIPC_EFAULT_CODE;

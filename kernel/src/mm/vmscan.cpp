@@ -908,11 +908,11 @@ static usize file_budget(usize target, u32 swappiness) {
     return target - anonymous;
 }
 
-static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages, u32 swappiness) {
+static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pages, u32 swappiness, ReclaimMode mode) {
     if (!g_initialized || !target_pages) {
         return 0;
     }
-    proc::container::MemoryReclaim scan(group);
+    proc::container::MemoryReclaim scan(group, mode);
     const auto full_scan = group || target_pages > MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES / MINIOS_MM_RECLAIM_AGING_PASSES;
     const auto limit = full_scan ? MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES : target_pages * MINIOS_MM_RECLAIM_AGING_PASSES;
     usize reclaimed = 0;
@@ -940,14 +940,57 @@ static usize reclaim_batch(proc::Cgroup* group, MmStruct* owner, usize target_pa
 
 usize reclaim_pages(usize target_pages) {
     const auto* const task = sched::current();
-    return reclaim_batch(nullptr, task ? task->mm : nullptr, target_pages, MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT);
+    return reclaim_batch(nullptr, task ? task->mm : nullptr, target_pages, MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT,
+                         ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE);
 }
 
 usize reclaim_cgroup_pages(proc::Cgroup* group, usize target_pages, u32 swappiness) {
     if (!group || swappiness > MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT) {
         return 0;
     }
-    return reclaim_batch(group, nullptr, target_pages, swappiness);
+    return reclaim_batch(group, nullptr, target_pages, swappiness, ReclaimMode::MINIOS_MM_RECLAIM_PROACTIVE_MODE);
+}
+
+// A concurrent uncharge or limit change may already have made room.
+static usize missing_fault_pages(proc::Cgroup& group) {
+    sync::IrqLockGuard guard(group.lock);
+    if (group.memory_current_pages < group.memory_max_pages) {
+        return 0;
+    }
+    const auto excess = group.memory_current_pages - group.memory_max_pages;
+    return excess >= MINIOS_MM_RECLAIM_BATCH_PAGES ? MINIOS_MM_RECLAIM_BATCH_PAGES : excess + 1;
+}
+
+bool resolve_user_fault(MmStruct& space, vaddr_t address, u64 cause, u32& signal, proc::Cgroup*& refused) {
+    const auto started_us = arch::timer::microseconds();
+    auto resolved = do_page_fault(&space, address, cause, &signal, &refused);
+    if (!refused) {
+        return resolved;
+    }
+    // Re-enter the complete fault path after dropping all mm, inode and
+    // cache locks. A concurrent unmap or mprotect must win over this retry.
+    constexpr usize MINIOS_MM_RECLAIM_LIMIT_RETRIES = 2;
+    for (usize pass = 0; pass < MINIOS_MM_RECLAIM_LIMIT_RETRIES && refused; ++pass) {
+        const auto needed = missing_fault_pages(*refused);
+        if (needed) {
+            const auto reclaimed = reclaim_batch(refused, nullptr, needed, MINIOS_MM_RECLAIM_SWAPPINESS_DEFAULT,
+                                                 ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE);
+            g_direct_pages.fetch_add(reclaimed);
+            if (!reclaimed && missing_fault_pages(*refused)) {
+                break;
+            }
+        }
+        resolved = do_page_fault(&space, address, cause, &signal, &refused);
+    }
+    const auto finished_us = arch::timer::microseconds();
+    auto* const task = sched::current();
+    const auto own_space = task && task->mm == &space;
+    if (own_space && finished_us > started_us) {
+        const auto elapsed_us = finished_us - started_us;
+        proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
+                                              elapsed_us, elapsed_us);
+    }
+    return resolved;
 }
 
 static void retry_writeback(u64 deadline_us) {

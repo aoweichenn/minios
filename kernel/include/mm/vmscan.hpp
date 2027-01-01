@@ -145,6 +145,12 @@ void start_reclaimer();
 // 文件页分配前调用，低于低水位时通知后台线程，不执行磁盘 I/O。
 void notify_file_pressure();
 bool prepare_user_page();
+// User trap path after the global watermarks check. Caller pins the address
+// space and holds no locks. A failed memory.max reservation permits bounded
+// subtree scans and complete fault retries, which can allocate, write back
+// and swap. Returns true on success, otherwise signal or a borrowed refusing
+// ancestor (valid while the mm is pinned). No OOM victim selection here.
+[[nodiscard]] bool resolve_user_fault(MmStruct& space, vaddr_t address, u64 cause, u32& signal, proc::Cgroup*& refused);
 /// Allocate user fault data without reclaim or sleeping. Only order-zero
 /// flusher faults can use the reserve. Same ownership, failure (zero) and
 /// bounded splitting cost as buddy::alloc_pages. Safe under the mm lock.

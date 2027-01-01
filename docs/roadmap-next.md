@@ -68,6 +68,8 @@
 
 组级 OOM 已按进程计数，并保留 `oom_score_adj=-1000` 的其他成员；显式 `cgroup.kill` 单独处理，待统一验证。
 
+`memory.max` 已接入[缺页时的直接回收与重试](next-progress.md#缺页超限组与-oom-范围)，复用文件缓存与匿名页保护规则，待统一验证。
+
 密钥环已接入[通知管道与密钥变更事件](next-progress.md#通知管道与密钥变更事件)、[公钥查询与验签](next-progress.md#公钥查询与验签)和 [RSA 公钥加密](next-progress.md#rsa-公钥加密)。待统一验证。
 
 [进程内存统计](next-progress.md#进程内存统计)已增加虚拟内存与 RSS 峰值、驻留页分类及交换用量，待统一验证。

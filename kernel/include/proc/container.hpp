@@ -567,9 +567,10 @@ void note_swap_out(Cgroup* owner);
 /// visit at most the target subtree and allocate no memory.
 class MemoryReclaim {
 public:
-    explicit MemoryReclaim(const Cgroup* root = nullptr,
-                           mm::ReclaimMode mode = mm::ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE)
-            : root_(root), mode_(mode) {}
+    explicit MemoryReclaim(const Cgroup* root = nullptr)
+            : MemoryReclaim(root, root ? mm::ReclaimMode::MINIOS_MM_RECLAIM_PROACTIVE_MODE
+                                       : mm::ReclaimMode::MINIOS_MM_RECLAIM_DIRECT_MODE) {}
+    MemoryReclaim(const Cgroup* root, mm::ReclaimMode mode) : root_(root), mode_(mode) {}
     [[nodiscard]] const Cgroup* root() const { return this->root_; }
     /// Reject outside groups and any eviction that would breach memory.min.
     [[nodiscard]] bool allows(const Cgroup* owner, u64 charges = 1);

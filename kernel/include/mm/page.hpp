@@ -8,6 +8,7 @@ namespace mm {
 enum class ReclaimMode : u8 {
     MINIOS_MM_RECLAIM_DIRECT_MODE,
     MINIOS_MM_RECLAIM_BACKGROUND_MODE,
+    MINIOS_MM_RECLAIM_PROACTIVE_MODE,
 };
 
 // A cache hit grants one second chance. System V locking overrides it.

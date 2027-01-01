@@ -483,7 +483,7 @@ void note_swap_out(Cgroup* owner) {
 
 ReclaimEvents& MemoryReclaim::counters(Cgroup& group) const {
     auto& events = group.vm_events;
-    if (this->root_) {
+    if (this->mode_ == mm::ReclaimMode::MINIOS_MM_RECLAIM_PROACTIVE_MODE) {
         return events.proactive;
     }
     return this->mode_ == mm::ReclaimMode::MINIOS_MM_RECLAIM_BACKGROUND_MODE ? events.background : events.direct;

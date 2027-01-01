@@ -20819,6 +20819,7 @@ constexpr char MINIOS_LAB_FS_CGROUP_OOM_DIR[] = "/tmp/abi/cgroup-mount/oomgroup"
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_PROCS[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_KILL[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.kill";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/oomgroup/memory.max";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_SWAP_MAX[] = "/tmp/abi/cgroup-mount/oomgroup/memory.swap.max";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_CURRENT[] = "/tmp/abi/cgroup-mount/oomgroup/memory.current";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount/oomgroup/memory.events";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/oomgroup/memory.oom.group";
@@ -31552,6 +31553,13 @@ int32_t run_cgroup_oom_group_checks() {
         uint64_t current = 0;
         if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_CURRENT, current)) {
             result = 8;
+            break;
+        }
+        // Force a real refusal after direct reclaim. With swap available
+        // the faulting helper can otherwise recycle its cold mappings.
+        if (!cgroup_write_u64_path(MINIOS_LAB_FS_CGROUP_OOM_SWAP_MAX, 0)) {
+            constexpr auto MINIOS_LAB_FS_CGROUP_OOM_SWAP_SETUP_ERROR = 22;
+            result = MINIOS_LAB_FS_CGROUP_OOM_SWAP_SETUP_ERROR;
             break;
         }
         if (!cgroup_write_u64_path(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX,

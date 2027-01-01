@@ -833,6 +833,49 @@ __attribute__((noinline)) void check_cgroup_reclaim_protection() {
     lib::kprintf("[reclaim] cgroup memory.low/min protection: PASS\n");
 }
 
+void check_limit_fault_reclaim() {
+    constexpr char MINIOS_TESTS_RECLAIM_LIMIT_PARENT[] = "fault-limit";
+    constexpr char MINIOS_TESTS_RECLAIM_LIMIT_CHILD[] = "worker";
+    constexpr auto MINIOS_TESTS_RECLAIM_LIMIT_CAUSE = arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE;
+    constexpr u8 MINIOS_TESTS_RECLAIM_LIMIT_MARKER = 0x59;
+    constexpr usize MINIOS_TESTS_RECLAIM_LIMIT_PAIR = MINIOS_MM_PAGE_SIZE_BYTES + MINIOS_MM_PAGE_SIZE_BYTES;
+    using Group = lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup>;
+    Group parent(proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_LIMIT_PARENT, 1, 0));
+    KASSERT(parent, "limit: parent");
+    Group leaf(proc::container::cgroup_create_child(parent.get(), MINIOS_TESTS_RECLAIM_LIMIT_CHILD));
+    lib::ScopedOwner<MmStruct, mm_put> space(mm_create());
+    KASSERT(leaf && space, "limit: fixtures");
+    KASSERT(bind_memory_group(space.get(), leaf.get()), "limit: initial binding");
+    const auto first = mm_mmap_anon(space.get(), 0, MINIOS_TESTS_RECLAIM_LIMIT_PAIR,
+                                    MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(first && do_page_fault(space.get(), first, MINIOS_TESTS_RECLAIM_LIMIT_CAUSE), "limit: first mapping");
+    paddr_t page = 0;
+    KASSERT(sv39::translate(space->page_table, first, page), "limit: first translation");
+    *arch::direct_ptr<u8>(page) = MINIOS_TESTS_RECLAIM_LIMIT_MARKER;
+    const auto second = first + MINIOS_MM_PAGE_SIZE_BYTES;
+    u32 signal = 0;
+    proc::Cgroup* refused = nullptr;
+    leaf->memory_min_pages = 1;
+    KASSERT(!vmscan::resolve_user_fault(*space, second, MINIOS_TESTS_RECLAIM_LIMIT_CAUSE, signal, refused),
+            "limit: reclaimed a protected page");
+    KASSERT(refused == parent.get() && !space->swap_pages, "limit: wrong refusal");
+    leaf->memory_min_pages = 0;
+    leaf->memory_low_pages = 1;
+    KASSERT(vmscan::resolve_user_fault(*space, second, MINIOS_TESTS_RECLAIM_LIMIT_CAUSE, signal, refused),
+            "limit: fault did not retry after reclaim");
+    KASSERT(!refused && space->swap_pages == 1, "limit: stale refusal or missing swap");
+    KASSERT(leaf->memory_low_events_local == 1 && parent->memory_current_pages == 1, "limit: low fallback");
+    KASSERT(leaf->vm_events.direct.stolen == 1 && !leaf->vm_events.proactive.stolen, "limit: wrong reclaim source");
+    KASSERT(!parent->memory_oom_events && !leaf->memory_oom_kills, "limit: retry reported an OOM");
+    parent->memory_max_pages = UINT64_MAX;
+    KASSERT(do_page_fault(space.get(), first, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "limit: swap restore");
+    KASSERT(sv39::translate(space->page_table, first, page), "limit: missing restored page");
+    KASSERT(*arch::direct_ptr<const u8>(page) == MINIOS_TESTS_RECLAIM_LIMIT_MARKER, "limit: swap data changed");
+    space.reset();
+    KASSERT(proc::container::cgroup_remove_child(parent.get(), MINIOS_TESTS_RECLAIM_LIMIT_CHILD),
+            "limit: leaf cleanup");
+}
+
 __attribute__((noinline)) void check_flusher_reclaim() {
     constexpr char MINIOS_TESTS_RECLAIM_FLUSHER_GROUP[] = "flusher";
     constexpr usize MINIOS_TESTS_RECLAIM_FLUSHER_CACHE_PAGES = 2;
@@ -1465,6 +1508,7 @@ void check_reclaim() {
     check_working_set();
     check_reclaim_swappiness();
     check_cgroup_reclaim_protection();
+    check_limit_fault_reclaim();
     check_flusher_reclaim();
     check_oom_selection();
     check_file_mappings();

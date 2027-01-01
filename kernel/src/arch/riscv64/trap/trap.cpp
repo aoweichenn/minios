@@ -188,7 +188,6 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
                 u32 fault_signal = mm::MINIOS_MM_PAGE_FAULT_SIGSEGV;
-                const auto fault_started_us = arch::timer::microseconds();
                 if (cur && cur->mm) {
                     if (from_user) {
                         const auto available = mm::vmscan::prepare_user_page();
@@ -199,18 +198,13 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                         }
                     }
                     proc::Cgroup* refused = nullptr;
-                    const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal, &refused);
+                    const auto resolved = from_user ? mm::vmscan::resolve_user_fault(*cur->mm, tf->stval, tf->scause,
+                                                                                     fault_signal, refused)
+                                                    : mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal);
                     if (resolved) {
                         break;
                     }
                     if (from_user && refused) {
-                        const auto finished_us = arch::timer::microseconds();
-                        if (finished_us > fault_started_us) {
-                            const auto elapsed_us = finished_us - fault_started_us;
-                            proc::container::cgroup_note_pressure(
-                                *cur, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, elapsed_us,
-                                elapsed_us);
-                        }
                         (void)proc::container::cgroup_handle_oom(*cur, refused);
                         sched::exit_current(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
                     }

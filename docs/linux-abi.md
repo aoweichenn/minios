@@ -171,6 +171,8 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 ### `memory.max` 与组级 OOM（待验证）
 
+`oom_kill` 按本次被选中的进程计数，多线程进程只计一次。`oom_score_adj=-1000` 的其他成员不受组级 OOM 连带终止影响；`cgroup.kill` 仍可终止这些成员，且不增加 OOM 计数。
+
 用户缺页触及 `memory.max` 时，`memory.events.local` 的 `oom` 计入拒绝计费的组。沿地址空间计费组到拒绝组的路径选择最高的 `memory.oom.group=1`，`oom_group_kill` 记在选中的组。更高祖先只能按事件传播规则累计计数，不能把其他子树纳入此次组级终止范围。
 
 ### `memory.stat` 回收与缺页事件（待验证）

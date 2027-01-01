@@ -20695,6 +20695,14 @@ constexpr size_t MINIOS_LAB_FS_CGROUP_OOM_MAP_BYTES = 256 * 1024;
 constexpr uint64_t MINIOS_LAB_FS_CGROUP_OOM_MAX_SLACK_BYTES = 32ULL * 4096ULL;
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_FAULT = 'F';
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_EXIT = 'X';
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_PING = 'P';
+constexpr auto MINIOS_LAB_FS_CGROUP_OOM_HELPERS = 3;
+constexpr auto MINIOS_LAB_FS_CGROUP_OOM_ARGC = 4;
+constexpr auto MINIOS_LAB_FS_CGROUP_OOM_PROTECTED = 2;
+constexpr auto MINIOS_LAB_FS_CGROUP_OOM_VICTIMS = 2;
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_IMMUNITY[] = "-1000\n";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_WATCHER[] = "watcher";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_HELPER_NAME[] = "cgroup-oom-helper";
 constexpr uint64_t MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_BUSY_MS = 250;
 constexpr size_t MINIOS_LAB_FS_CGROUP_RECLAIM_MAP_BYTES = 512 * 4096;
 constexpr size_t MINIOS_LAB_FS_CGROUP_RECLAIM_INITIAL_PAGES = 128;
@@ -20809,6 +20817,7 @@ constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS[] = "/tmp/abi/cgroup-mount/mem
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_EVENTS_LOCAL[] = "/tmp/abi/cgroup-mount/memctl/memory.events.local";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_DIR[] = "/tmp/abi/cgroup-mount/oomgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_PROCS[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_KILL[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.kill";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/oomgroup/memory.max";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_CURRENT[] = "/tmp/abi/cgroup-mount/oomgroup/memory.current";
 constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount/oomgroup/memory.events";
@@ -31320,8 +31329,19 @@ void cgroup_close_pipe(int32_t fds[2]) {
     }
 }
 
+void* oom_watch_thread(void* raw) {
+    const auto fd = *static_cast<const decltype(STDIN_FILENO)*>(raw);
+    char byte = 0;
+    (void)read_exact_fd(fd, &byte, 1);
+    return nullptr;
+}
+
 int32_t cgroup_oom_helper_process(int32_t argc, char** argv) {
-    if (argc != 4) {
+    const auto watcher = argc == MINIOS_LAB_FS_CGROUP_OOM_ARGC + 1;
+    if (!watcher && argc != MINIOS_LAB_FS_CGROUP_OOM_ARGC) {
+        return 1;
+    }
+    if (watcher && strcmp(argv[MINIOS_LAB_FS_CGROUP_OOM_ARGC], MINIOS_LAB_FS_CGROUP_OOM_WATCHER)) {
         return 1;
     }
     uint64_t ready_fd = 0;
@@ -31334,13 +31354,33 @@ int32_t cgroup_oom_helper_process(int32_t argc, char** argv) {
     if (mapping == MAP_FAILED) {
         return 3;
     }
+    pthread_t worker{};
+    auto input = static_cast<decltype(STDIN_FILENO)>(wait_fd);
+    if (watcher && pthread_create(&worker, nullptr, oom_watch_thread, &input)) {
+        return 1;
+    }
     const char ready = MINIOS_LAB_FS_CGROUP_PEAK_READY;
     if (!write_all_fd(static_cast<int32_t>(ready_fd), &ready, 1)) {
         return 4;
     }
     char command = 0;
-    if (!read_exact_fd(static_cast<int32_t>(wait_fd), &command, 1)) {
+    const auto received = read_exact_fd(input, &command, 1);
+    if (watcher) {
+        (void)pthread_join(worker, nullptr);
+        return 1;
+    }
+    if (!received) {
         return 5;
+    }
+    if (command == MINIOS_LAB_FS_CGROUP_OOM_CMD_PING) {
+        if (!oom_value(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_CGROUP_OOM_IMMUNITY)) {
+            return 1;
+        }
+        if (!write_all_fd(static_cast<decltype(STDIN_FILENO)>(ready_fd), &command, 1)) {
+            return 1;
+        }
+        (void)read_exact_fd(input, &command, 1);
+        return 1;
     }
     if (command == MINIOS_LAB_FS_CGROUP_OOM_CMD_EXIT) {
         return 0;
@@ -31356,15 +31396,35 @@ int32_t cgroup_oom_helper_process(int32_t argc, char** argv) {
     return 7;
 }
 
+bool terminate_protected_member(pid_t& child, decltype(STDIN_FILENO) command, decltype(STDIN_FILENO) ready) {
+    constexpr char MINIOS_LAB_FS_CGROUP_OOM_EXPLICIT_KILL[] = "1\n";
+    const auto ping = MINIOS_LAB_FS_CGROUP_OOM_CMD_PING;
+    char pong = 0;
+    if (!write_all_fd(command, &ping, 1) || !read_exact_fd(ready, &pong, 1)) {
+        return false;
+    }
+    if (pong != ping || !write_text_to_path(MINIOS_LAB_FS_CGROUP_OOM_KILL, MINIOS_LAB_FS_CGROUP_OOM_EXPLICIT_KILL)) {
+        return false;
+    }
+    auto status = 0;
+    if (waitpid(child, &status, 0) != child) {
+        return false;
+    }
+    child = 0;
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+}
+
 int32_t run_cgroup_oom_group_checks() {
     if (!running_minios()) {
         return 0;
     }
     int32_t result = 0;
-    int32_t gate[2][2] = {{-1, -1}, {-1, -1}};
-    int32_t ready[2][2] = {{-1, -1}, {-1, -1}};
-    int32_t command[2][2] = {{-1, -1}, {-1, -1}};
-    int32_t children[2] = {0, 0};
+    constexpr auto MINIOS_LAB_FS_CGROUP_OOM_PIPE_ENDS = 2;
+    using Channels = decltype(STDIN_FILENO)[MINIOS_LAB_FS_CGROUP_OOM_HELPERS][MINIOS_LAB_FS_CGROUP_OOM_PIPE_ENDS];
+    Channels gate{{-1, -1}, {-1, -1}, {-1, -1}};
+    Channels ready{{-1, -1}, {-1, -1}, {-1, -1}};
+    Channels command{{-1, -1}, {-1, -1}, {-1, -1}};
+    pid_t children[MINIOS_LAB_FS_CGROUP_OOM_HELPERS]{};
     do {
         if (mkdir(MINIOS_LAB_FS_CGROUP_OOM_DIR, 0755) != 0) {
             result = 1;
@@ -31375,7 +31435,7 @@ int32_t run_cgroup_oom_group_checks() {
             result = 2;
             break;
         }
-        for (size_t index = 0; index < 2; ++index) {
+        for (auto index = 0; index < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++index) {
             if (pipe(gate[index]) != 0) {
                 result = 3;
                 break;
@@ -31392,14 +31452,14 @@ int32_t run_cgroup_oom_group_checks() {
         if (result) {
             break;
         }
-        for (size_t index = 0; index < 2; ++index) {
+        for (auto index = 0; index < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++index) {
             const auto child = fork();
             if (child < 0) {
                 result = 4;
                 break;
             }
             if (!child) {
-                for (size_t peer = 0; peer < 2; ++peer) {
+                for (auto peer = 0; peer < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++peer) {
                     if (peer == index) {
                         if (gate[peer][1] >= 0) {
                             close(gate[peer][1]);
@@ -31427,9 +31487,19 @@ int32_t run_cgroup_oom_group_checks() {
                     !format_decimal(wait_text, sizeof(wait_text), static_cast<uint32_t>(command[index][0]))) {
                     _exit(21);
                 }
-                const char* const args[] = {"/musl", "cgroup-oom-helper", ready_text, wait_text, nullptr};
-                const char* const env[] = {"PATH=/", nullptr};
-                execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(env));
+                if (index == MINIOS_LAB_FS_CGROUP_OOM_PROTECTED &&
+                    !write_text_to_path(MINIOS_LAB_FS_OOM_SCORE_CONTROL, MINIOS_LAB_FS_CGROUP_OOM_IMMUNITY)) {
+                    _exit(1);
+                }
+                char role[sizeof(MINIOS_LAB_FS_CGROUP_OOM_WATCHER)]{};
+                char helper[sizeof(MINIOS_LAB_FS_CGROUP_OOM_HELPER_NAME)]{};
+                memcpy(role, MINIOS_LAB_FS_CGROUP_OOM_WATCHER, sizeof(role));
+                memcpy(helper, MINIOS_LAB_FS_CGROUP_OOM_HELPER_NAME, sizeof(helper));
+                char executable[] = "/musl";
+                char search[] = "PATH=/";
+                char* const args[] = {executable, helper, ready_text, wait_text, index == 1 ? role : nullptr, nullptr};
+                char* const env[] = {search, nullptr};
+                execve(executable, args, env);
                 _exit(22);
             }
             children[index] = static_cast<int32_t>(child);
@@ -31453,7 +31523,7 @@ int32_t run_cgroup_oom_group_checks() {
         if (result) {
             break;
         }
-        for (size_t index = 0; index < 2; ++index) {
+        for (auto index = 0; index < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++index) {
             const char start = 1;
             if (!write_all_fd(gate[index][1], &start, 1)) {
                 result = 6;
@@ -31465,14 +31535,16 @@ int32_t run_cgroup_oom_group_checks() {
         if (result) {
             break;
         }
-        for (size_t index = 0; index < 2; ++index) {
+        for (auto index = 0; index < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++index) {
             char byte = 0;
             if (!read_exact_fd(ready[index][0], &byte, 1) || byte != MINIOS_LAB_FS_CGROUP_PEAK_READY) {
                 result = 7;
                 break;
             }
-            close(ready[index][0]);
-            ready[index][0] = -1;
+            if (index != MINIOS_LAB_FS_CGROUP_OOM_PROTECTED) {
+                close(ready[index][0]);
+                ready[index][0] = -1;
+            }
         }
         if (result) {
             break;
@@ -31524,6 +31596,12 @@ int32_t run_cgroup_oom_group_checks() {
             result = 15;
             break;
         }
+        const auto survivor = MINIOS_LAB_FS_CGROUP_OOM_PROTECTED;
+        if (!terminate_protected_member(children[survivor], command[survivor][1], ready[survivor][0])) {
+            constexpr auto MINIOS_LAB_FS_CGROUP_OOM_PROTECTED_FAILURE = 21;
+            result = MINIOS_LAB_FS_CGROUP_OOM_PROTECTED_FAILURE;
+            break;
+        }
         uint64_t group_kills = 0;
         uint64_t oom_events = 0;
         uint64_t oom_kills = 0;
@@ -31536,7 +31614,8 @@ int32_t run_cgroup_oom_group_checks() {
             result = 17;
             break;
         }
-        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS, "oom_kill", oom_kills) || oom_kills < 1) {
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS, "oom_kill", oom_kills) ||
+            oom_kills != MINIOS_LAB_FS_CGROUP_OOM_VICTIMS) {
             result = 18;
             break;
         }
@@ -31551,7 +31630,7 @@ int32_t run_cgroup_oom_group_checks() {
             break;
         }
     } while (false);
-    for (size_t index = 0; index < 2; ++index) {
+    for (auto index = 0; index < MINIOS_LAB_FS_CGROUP_OOM_HELPERS; ++index) {
         cgroup_close_pipe(gate[index]);
         cgroup_close_pipe(ready[index]);
         cgroup_close_pipe(command[index]);
@@ -45222,7 +45301,7 @@ int32_t run(int32_t argc, char** argv) {
         }
         return cgroup_memory_peak_helper_process(static_cast<int>(command_fd), static_cast<int>(ack_fd));
     }
-    if (argc == 4 && !strcmp(argv[1], "cgroup-oom-helper")) {
+    if (argc >= MINIOS_LAB_FS_CGROUP_OOM_ARGC && !strcmp(argv[1], MINIOS_LAB_FS_CGROUP_OOM_HELPER_NAME)) {
         return cgroup_oom_helper_process(argc, argv);
     }
     if (argc == 4 && !strcmp(argv[1], "cgroup-reclaim-helper")) {

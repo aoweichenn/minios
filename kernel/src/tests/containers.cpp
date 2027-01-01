@@ -439,6 +439,8 @@ void check_fault_limit(Cgroup& parent, Cgroup& leaf) {
     KASSERT(parent.memory_oom_events_local == 1 && parent.memory_oom_group_kills_local == 1,
             "memory: ancestor event source");
     KASSERT(!leaf.memory_oom_events_local && !leaf.memory_oom_group_kills_local, "memory: spurious leaf event");
+    KASSERT(leaf.memory_oom_kills_local == 1 && !parent.memory_oom_kills_local, "memory: wrong victim event source");
+    KASSERT(parent.memory_oom_kills == 1, "memory: victim event did not propagate");
     leaf.memory_oom_group = false;
     leaf.memory_max_pages = 0;
     faulting->oom_killed.store(false);

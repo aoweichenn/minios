@@ -669,6 +669,31 @@ void note_oom_events(Cgroup* group, OomEvents events) {
         cursor = cursor->memory_parent;
     }
 }
+
+// Registry held. A group-directed SIGKILL wakes every member, so count and
+// signal one leader per process even if the fault occurred on a worker.
+void kill_oom_peer(sched::Task* task, void* raw) {
+    if (task->leader || !task->process) {
+        return;
+    }
+    if (task->reap_ready || !task->active_members.load()) {
+        return;
+    }
+    if (task->pid <= sched::MINIOS_SCHED_JOB_INIT_PID) {
+        return;
+    }
+    if (task->group_exit.load() != sched::MINIOS_SCHED_GROUP_RUNNING_STATUS ||
+        task->oom_adjustment() <= -sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT) {
+        return;
+    }
+    const auto* const root = static_cast<const Cgroup*>(raw);
+    if (!cgroup_is_descendant(task->cgroup, root) || task->oom_killed.exchange(true)) {
+        return;
+    }
+    note_oom_events(cgroup_thread_domain(task->cgroup), {.kills = 1});
+    sched::queue_signal_locked(*task->process, sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER,
+                               sched::MINIOS_SCHED_SIGNAL_KERNEL_CODE, 0, 0);
+}
 }  // namespace
 
 bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
@@ -690,13 +715,15 @@ bool cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
             break;
         }
     }
-    task.oom_killed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    if (oom_group) {
-        const auto killed = sched::kill_cgroup_tasks(oom_group);
-        note_oom_events(oom_group, {.groups = 1, .kills = killed ? killed : 1ULL});
-        return true;
+    if (task.group_leader().oom_killed.exchange(true)) {
+        return false;
     }
     note_oom_events(domain, {.kills = 1});
+    if (oom_group) {
+        note_oom_events(oom_group, {.groups = 1});
+        sched::for_each_task(kill_oom_peer, oom_group);
+        return true;
+    }
     return false;
 }
 

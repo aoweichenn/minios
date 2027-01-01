@@ -85,8 +85,14 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND = 62,
     MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND = 63,
     MINIOS_FS_CGROUPFS_IO_LATENCY_KIND = 64,
+    MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND = 65,
+    MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND = 66,
+    MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND = 67,
 };
 
+constexpr char MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_NAME[] = "memory.zswap.current";
+constexpr char MINIOS_FS_CGROUPFS_ZSWAP_MAX_NAME[] = "memory.zswap.max";
+constexpr char MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_NAME[] = "memory.zswap.writeback";
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
 constexpr usize MINIOS_FS_CGROUPFS_PID_LIMIT = 128;
 constexpr usize MINIOS_FS_CGROUPFS_CPU_TICK_US = 10000;
@@ -457,6 +463,18 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND;
         return true;
     }
+    if (!strcmp(name, MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_NAME)) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND;
+        return true;
+    }
+    if (!strcmp(name, MINIOS_FS_CGROUPFS_ZSWAP_MAX_NAME)) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND;
+        return true;
+    }
+    if (!strcmp(name, MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_NAME)) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND;
+        return true;
+    }
     return false;
 }
 
@@ -500,6 +518,9 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND:
@@ -562,6 +583,8 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_KILL_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_EVENTS_KIND:
@@ -700,6 +723,10 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND ||
+        kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND) {
@@ -1371,11 +1398,13 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 slab = 0;
     u64 hugetlb = 0;
     proc::KernelMemoryClasses classes{};
+    proc::ZswapState zswap{};
     {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_current_pages;
         slab = group->memory_slab_bytes;
         classes = group->memory_classes;
+        zswap = group->zswap;
         hugetlb = group->memory_hugetlb_pages;
         pages -= hugetlb + group->memory_kernel_pages;
     }
@@ -1394,7 +1423,9 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     constexpr char MINIOS_FS_CGROUPFS_STAT_STACK_KEY[] = "\nkernel_stack ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_TABLES_KEY[] = "\npagetables ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS[] = "\nsec_pagetables 0\npercpu 0\nsock 0\nvmalloc 0\nshmem ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS[] = "\nzswap 0\nzswapped 0\nfile_mapped 0\nfile_dirty ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY[] = "\nzswap ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY[] = "\nzswapped ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS[] = "\nfile_mapped 0\nfile_dirty ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY[] = "\nfile_writeback ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS[] = "\nswapcached 0\nanon_thp 0\nfile_thp 0\nshmem_thp ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_FIELDS[] = "\ninactive_anon 0\nactive_anon ";
@@ -1404,6 +1435,10 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(classes.table_bytes);
     out.append_text(MINIOS_FS_CGROUPFS_STAT_SHMEM_FIELDS);
     out.append_u64(classes.shmem_bytes());
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWAP_KEY);
+    out.append_u64(zswap.current_bytes);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWAPPED_KEY);
+    out.append_u64(zswap.pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_text(MINIOS_FS_CGROUPFS_STAT_DIRTY_FIELDS);
     out.append_u64(classes.dirty_bytes);
     out.append_text(MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY);
@@ -1426,6 +1461,13 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
         "workingset_activate_file 0\nworkingset_restore_anon 0\nworkingset_restore_file 0\n"
         "workingset_nodereclaim 0\npgscan 0\npgsteal 0\npgscan_direct 0\npgsteal_direct 0\n"
         "pgscan_kswapd 0\npgsteal_kswapd 0\n");
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWPIN_KEY[] = "zswpin ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ZSWPOUT_KEY[] = "\nzswpout ";
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWPIN_KEY);
+    out.append_u64(zswap.loads);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ZSWPOUT_KEY);
+    out.append_u64(zswap.stores);
+    out.append_char('\n');
 }
 
 void render_cgroup_stat(proc::Cgroup* group, CgroupOutput& out) {
@@ -1649,6 +1691,24 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
                 out.append_u64(limit);
                 out.append_char('\n');
             }
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND: {
+            constexpr char MINIOS_FS_CGROUPFS_ZSWAP_UNLIMITED_TEXT[] = "max";
+            sync::IrqLockGuard guard(group->lock);
+            const auto& zswap = group->zswap;
+            if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_KIND) {
+                out.append_u64(zswap.current_bytes);
+            } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND) {
+                out.append_u64(zswap.writeback);
+            } else if (zswap.max_bytes == UINT64_MAX) {
+                out.append_text(MINIOS_FS_CGROUPFS_ZSWAP_UNLIMITED_TEXT);
+            } else {
+                out.append_u64(zswap.max_bytes);
+            }
+            out.append_char('\n');
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND: {
@@ -1971,7 +2031,10 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "memory.swap.max",
                                  "memory.swap.events",
                                  "memory.swap.high",
-                                 "memory.swap.peak"};
+                                 "memory.swap.peak",
+                                 MINIOS_FS_CGROUPFS_ZSWAP_CURRENT_NAME,
+                                 MINIOS_FS_CGROUPFS_ZSWAP_MAX_NAME,
+                                 MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_NAME};
     constexpr usize MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT =
         MINIOS_FS_CGROUPFS_CORE_ENTRY_COUNT + sizeof(MINIOS_FS_CGROUPFS_HUGETLB_FILES) / sizeof(HugeTlbFile);
@@ -2636,7 +2699,8 @@ bool parse_cgroup_control_int(const char* text, usize length, i64& value) {
 }
 
 // Non-negative subset of kstrtoint(..., 0), with optional "max" for tree limits.
-FileError parse_cgroup_bound(const char* text, usize length, bool allow_max, u32& value) {
+FileError parse_cgroup_bound(const char* text, usize length, bool allow_max, u32& value,
+                             FileError invalid_boolean = FileError::MINIOS_FS_ERROR_RANGE_CODE) {
     using enum FileError;
     constexpr u32 MINIOS_FS_CGROUPFS_BOUND_DECIMAL_BASE = 10;
     constexpr u32 MINIOS_FS_CGROUPFS_BOUND_OCTAL_BASE = 8;
@@ -2697,9 +2761,9 @@ FileError parse_cgroup_bound(const char* text, usize length, bool allow_max, u32
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
     if (negative && value) {
-        return MINIOS_FS_ERROR_RANGE_CODE;
+        return invalid_boolean;
     }
-    return !allow_max && value > 1 ? MINIOS_FS_ERROR_RANGE_CODE : MINIOS_FS_ERROR_NONE_CODE;
+    return !allow_max && value > 1 ? invalid_boolean : MINIOS_FS_ERROR_NONE_CODE;
 }
 
 bool parse_memory_oom_group(const char* text, usize length, bool& enabled) {
@@ -3245,6 +3309,21 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->pids_max_set = limited;
         data->group->pids_max = limit;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_MAX_KIND) {
+        u64 pages = 0;
+        if (!parse_memory_limit(text, length, pages)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->zswap.max_bytes = pages == UINT64_MAX ? UINT64_MAX : pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_ZSWAP_WRITEBACK_KIND) {
+        u32 enabled = 0;
+        const auto error = parse_cgroup_bound(text, length, false, enabled, MINIOS_FS_ERROR_INVALID_CODE);
+        if (error != MINIOS_FS_ERROR_NONE_CODE) {
+            return static_cast<isize>(error);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->zswap.writeback = enabled != 0;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND ||
                data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND) {
         u64 pages = 0;

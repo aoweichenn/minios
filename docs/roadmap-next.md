@@ -60,6 +60,8 @@
 
 [`memory.stat` 内核页和缓存分类](next-progress.md#内核页和缓存分类)已接入分层计费与写回状态，待统一验证。
 
+[压缩交换的用量与回退控制](next-progress.md#压缩交换的用量与回退控制)已接入 cgroup v2 的三个 `memory.zswap.*` 文件和 `memory.stat`，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

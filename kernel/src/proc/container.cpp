@@ -450,6 +450,7 @@ void init() {
     reset_pressure_locked(g_root_cgroup.io_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.irq_pressure, pressure_now);
     g_root_cgroup.memory_swap_max_set = false;
+    g_root_cgroup.zswap = {};
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
     g_root_cgroup.memory_swap_peak_pages = 0;
@@ -2438,6 +2439,8 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             child->memory_low_pages = 0;
             child->memory_swap_max_set = false;
             child->memory_swap_high_set = false;
+            child->zswap.max_bytes = UINT64_MAX;
+            child->zswap.writeback = true;
             child->memory_oom_group = false;
         }
     }

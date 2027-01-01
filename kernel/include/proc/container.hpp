@@ -237,6 +237,17 @@ enum class CacheState : u8 {
     MINIOS_PROC_MEMORY_CACHE_WRITEBACK,
 };
 
+// Guarded by Cgroup::lock. Policy is local; usage and events include
+// descendants. A slot holds a reference until its last swap PTE is gone.
+struct ZswapState {
+    u64 max_bytes = UINT64_MAX;
+    u64 current_bytes = 0;
+    u64 pages = 0;
+    u64 stores = 0;
+    u64 loads = 0;
+    bool writeback = true;
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -310,6 +321,7 @@ struct Cgroup {
     u32 io_device_weight = 0;  // Zero inherits the default.
     IoShare io_share{};
     HugeTlbState hugetlb{};
+    ZswapState zswap{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
@@ -367,7 +379,14 @@ struct Cgroup {
     [[nodiscard]] bool try_charge_transparent_huge(u64 pages);
     void uncharge_memory(u64 pages, bool hugetlb = false);
     bool try_charge_swap(u64 pages);
-    void uncharge_swap(u64 pages);
+    // The swap lock serializes publication and final release. O(depth),
+    // IRQ-safe, no allocation. A refused store leaves the reservation intact.
+    // A compressed release covers exactly one slot. Raw or reserved slots
+    // can be released in batches with zero compressed bytes.
+    [[nodiscard]] bool try_charge_zswap(u64 compressed_bytes);
+    [[nodiscard]] bool swap_writeback_allowed();
+    void note_zswap_load();
+    void uncharge_swap(u64 pages, u64 compressed_bytes = 0);
     void note_swap_fail();
     bool account_cpu(u64 ticks);
     // 在定时中断中按当前时间结算一个用户 tick。返回节流至下一周期所需的 tick 数。

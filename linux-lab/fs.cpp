@@ -29621,6 +29621,63 @@ int32_t check_cgroup_io_pressure() {
     return 0;
 }
 
+auto check_zswap_controls() {
+    constexpr char MINIOS_LAB_FS_ZSWAP_ROOT_CURRENT[] = "/tmp/abi/cgroup-mount/memory.zswap.current";
+    constexpr char MINIOS_LAB_FS_ZSWAP_ROOT_MAX[] = "/tmp/abi/cgroup-mount/memory.zswap.max";
+    constexpr char MINIOS_LAB_FS_ZSWAP_ROOT_WRITEBACK[] = "/tmp/abi/cgroup-mount/memory.zswap.writeback";
+    constexpr char MINIOS_LAB_FS_ZSWAP_CURRENT_PATH[] = "/tmp/abi/cgroup-mount/parent/child/memory.zswap.current";
+    constexpr char MINIOS_LAB_FS_ZSWAP_MAX_PATH[] = "/tmp/abi/cgroup-mount/parent/child/memory.zswap.max";
+    constexpr char MINIOS_LAB_FS_ZSWAP_WRITEBACK_PATH[] = "/tmp/abi/cgroup-mount/parent/child/memory.zswap.writeback";
+    constexpr char MINIOS_LAB_FS_ZSWAP_MEMORY_ENABLE[] = "+memory\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_MEMORY_DISABLE[] = "-memory\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_VALUE_ZERO[] = "0\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_VALUE_ONE[] = "1\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_VALUE_MAX[] = "max\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_VALUE_HEX[] = " +0x1\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_VALUE_INVALID[] = "2\n";
+    constexpr char MINIOS_LAB_FS_ZSWAP_STAT_EMPTY[] = "\nzswap 0\nzswapped 0\n";
+    constexpr auto MINIOS_LAB_FS_ZSWAP_VISIBILITY_ERROR = 26;
+    constexpr auto MINIOS_LAB_FS_ZSWAP_POLICY_ERROR = 27;
+    constexpr auto MINIOS_LAB_FS_ZSWAP_RESET_ERROR = 28;
+    const auto* const control = MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL;
+    const auto* const limit = MINIOS_LAB_FS_ZSWAP_MAX_PATH;
+    const auto* const writeback = MINIOS_LAB_FS_ZSWAP_WRITEBACK_PATH;
+    if (!cgroup_path_missing(MINIOS_LAB_FS_ZSWAP_ROOT_CURRENT) || !cgroup_path_missing(MINIOS_LAB_FS_ZSWAP_ROOT_MAX)) {
+        return MINIOS_LAB_FS_ZSWAP_VISIBILITY_ERROR;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_ZSWAP_ROOT_WRITEBACK, MINIOS_LAB_FS_ZSWAP_VALUE_ONE) ||
+        !cgroup_path_missing(writeback)) {
+        return MINIOS_LAB_FS_ZSWAP_VISIBILITY_ERROR;
+    }
+    if (!write_text_to_path(control, MINIOS_LAB_FS_ZSWAP_MEMORY_ENABLE) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_ZSWAP_CURRENT_PATH, MINIOS_LAB_FS_ZSWAP_VALUE_ZERO)) {
+        return MINIOS_LAB_FS_ZSWAP_VISIBILITY_ERROR;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_STAT, MINIOS_LAB_FS_ZSWAP_STAT_EMPTY) ||
+        !cgroup_file_matches(limit, MINIOS_LAB_FS_ZSWAP_VALUE_MAX)) {
+        return MINIOS_LAB_FS_ZSWAP_VISIBILITY_ERROR;
+    }
+    if (!write_text_to_path(limit, MINIOS_LAB_FS_ZSWAP_VALUE_ZERO) || !check_memory_protection_file(limit)) {
+        return MINIOS_LAB_FS_ZSWAP_POLICY_ERROR;
+    }
+    if (!cgroup_cpu_write_matches(writeback, MINIOS_LAB_FS_ZSWAP_VALUE_HEX, writeback, MINIOS_LAB_FS_ZSWAP_VALUE_ONE) ||
+        !write_text_to_path(writeback, MINIOS_LAB_FS_ZSWAP_VALUE_ZERO)) {
+        return MINIOS_LAB_FS_ZSWAP_POLICY_ERROR;
+    }
+    if (!write_text_to_path_errno(writeback, MINIOS_LAB_FS_ZSWAP_VALUE_INVALID, EINVAL) ||
+        !cgroup_file_matches(writeback, MINIOS_LAB_FS_ZSWAP_VALUE_ZERO)) {
+        return MINIOS_LAB_FS_ZSWAP_POLICY_ERROR;
+    }
+    if (!write_text_to_path(control, MINIOS_LAB_FS_ZSWAP_MEMORY_DISABLE) || !cgroup_path_missing(limit)) {
+        return MINIOS_LAB_FS_ZSWAP_RESET_ERROR;
+    }
+    if (!write_text_to_path(control, MINIOS_LAB_FS_ZSWAP_MEMORY_ENABLE) ||
+        !cgroup_file_matches(writeback, MINIOS_LAB_FS_ZSWAP_VALUE_ONE)) {
+        return MINIOS_LAB_FS_ZSWAP_RESET_ERROR;
+    }
+    return cgroup_file_matches(limit, MINIOS_LAB_FS_ZSWAP_VALUE_MAX) ? 0 : MINIOS_LAB_FS_ZSWAP_RESET_ERROR;
+}
+
 bool cgroup_kernel_classes() {
     constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_SELF[] = "0\n";
     constexpr char MINIOS_LAB_FS_KERNEL_MEMORY_STACK[] = "kernel_stack";
@@ -31810,6 +31867,11 @@ int32_t cgroup_mount_child() {
         run_cgroup_resource_checks([]() -> int32_t { return cgroup_io_limit_checks() ? 0 : 21; });
     if (io_limit_result != 0) {
         return 300 + io_limit_result;
+    }
+    const auto zswap_result = run_cgroup_resource_checks(check_zswap_controls);
+    if (zswap_result) {
+        constexpr auto MINIOS_LAB_FS_ZSWAP_ERROR_BASE = 300;
+        return MINIOS_LAB_FS_ZSWAP_ERROR_BASE + zswap_result;
     }
     const auto classes_result = run_cgroup_resource_checks(check_kernel_memory_stats);
     if (classes_result) {

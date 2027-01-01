@@ -93,7 +93,9 @@ void swap_dup_slot(u64 slot);
 void swap_free_slot(u64 slot);
 
 // Write a 4 KiB physical page into `slot` (attempts RLE zswap compression
-// first, falling back to pre-reserved 4 KiB swap frame)
+// first, falling back to a reserved 4 KiB frame only if every ancestor
+// permits writeback). Null owners use root policy. A rejected write leaves
+// the reserved slot unreadable and available for retry.
 // 槽位由引用保护。仅允许在预订成功后写入一次，重复写返回 false，原存储保持不变。
 // 读写期间必须持有槽位引用。最后一次 free 释放压缩存储或归还原始页框。
 [[nodiscard]] bool swap_write(u64 slot, paddr_t src_pa);

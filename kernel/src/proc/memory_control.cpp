@@ -95,6 +95,7 @@ enum class ResidentKind : u8 {
     MINIOS_PROC_MEMORY_CHARGE_KERNEL,
     MINIOS_PROC_MEMORY_CHARGE_HUGETLB,
     MINIOS_PROC_MEMORY_CHARGE_THP,
+    MINIOS_PROC_MEMORY_CHARGE_ZSWAP,
 };
 
 u64& category_bytes(Cgroup& group, mm::KernelPageKind kind) {
@@ -130,8 +131,9 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
                      mm::KernelPageKind category = mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SLAB) {
     const MemoryPath path(owner);
     auto pages = amount;
+    const auto compressed = kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_ZSWAP;
     const auto kernel = kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_KERNEL;
-    if (kernel) {
+    if (kernel || compressed) {
         if (amount > UINT64_MAX - owner.kernel_bytes) {
             reject_memory(owner);
             return false;
@@ -139,26 +141,33 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
         pages = pages_for(owner.kernel_bytes + amount) - pages_for(owner.kernel_bytes);
     }
     for (auto* cursor = &owner; cursor; cursor = cursor->memory_parent) {
+        // Linux tests the pool size before accepting the next object. The
+        // last compressed object may straddle the page-aligned threshold.
+        if (compressed && cursor->zswap.current_bytes >= cursor->zswap.max_bytes) {
+            return false;
+        }
         const auto used = cursor->memory_current_pages;
         const auto limit = cursor->memory_max_pages;
         if (used > limit || pages > limit - used) {
-            if (kind != ResidentKind::MINIOS_PROC_MEMORY_CHARGE_THP) {
+            if (!compressed && kind != ResidentKind::MINIOS_PROC_MEMORY_CHARGE_THP) {
                 reject_memory(*cursor);
             }
             return false;
         }
-        if (kernel) {
+        if (kernel || compressed) {
             const auto& classes = cursor->memory_classes;
-            const auto total =
-                cursor->memory_slab_bytes + classes.stack_bytes + classes.table_bytes + classes.file_bytes();
+            const auto total = cursor->memory_slab_bytes + classes.stack_bytes + classes.table_bytes +
+                               classes.file_bytes() + cursor->zswap.current_bytes;
             if (amount > UINT64_MAX - total) {
                 reject_memory(*cursor);
                 return false;
             }
         }
     }
-    if (kernel) {
+    if (kernel || compressed) {
         owner.kernel_bytes += amount;
+    }
+    if (kernel) {
         container::get_cgroup(&owner);
     }
     const auto local = local_events();
@@ -166,7 +175,12 @@ bool charge_resident(Cgroup& owner, u64 amount, ResidentKind kind,
     bool swap_high = false;
     for (auto* cursor = &owner; cursor; cursor = cursor->memory_parent) {
         cursor->memory_current_pages += pages;
-        if (kernel) {
+        if (compressed) {
+            cursor->zswap.current_bytes += amount;
+            ++cursor->zswap.pages;
+            ++cursor->zswap.stores;
+            cursor->memory_kernel_pages += pages;
+        } else if (kernel) {
             category_bytes(*cursor, category) += amount;
             cursor->memory_kernel_pages += pages;
         } else if (kind == ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB) {
@@ -297,11 +311,45 @@ bool Cgroup::try_charge_swap(u64 pages) {
     return true;
 }
 
-void Cgroup::uncharge_swap(u64 pages) {
+bool Cgroup::try_charge_zswap(u64 compressed_bytes) {
+    return compressed_bytes && charge_resident(*this, compressed_bytes, ResidentKind::MINIOS_PROC_MEMORY_CHARGE_ZSWAP);
+}
+
+bool Cgroup::swap_writeback_allowed() {
     const MemoryPath path(*this);
     for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
-        KASSERT(pages <= cursor->memory_swap_current_pages, "unbalanced swap charge");
-        cursor->memory_swap_current_pages -= pages;
+        if (!cursor->zswap.writeback) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Cgroup::note_zswap_load() {
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        ++cursor->zswap.loads;
+    }
+}
+
+void Cgroup::uncharge_swap(u64 swap_pages, u64 compressed_bytes) {
+    const MemoryPath path(*this);
+    KASSERT(!compressed_bytes || swap_pages == 1, "compressed slot release must be singular");
+    KASSERT(compressed_bytes <= this->kernel_bytes, "unbalanced zswap allocation");
+    const auto pages = pages_for(this->kernel_bytes) - pages_for(this->kernel_bytes - compressed_bytes);
+    this->kernel_bytes -= compressed_bytes;
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        KASSERT(cursor->memory_swap_current_pages >= swap_pages, "unbalanced swap charge");
+        cursor->memory_swap_current_pages -= swap_pages;
+        if (compressed_bytes) {
+            auto& state = cursor->zswap;
+            KASSERT(state.pages && state.current_bytes >= compressed_bytes, "unbalanced compressed slot");
+            KASSERT(cursor->memory_kernel_pages >= pages, "unbalanced zswap charge");
+            --state.pages;
+            state.current_bytes -= compressed_bytes;
+            cursor->memory_kernel_pages -= pages;
+            cursor->memory_current_pages -= pages;
+        }
     }
 }
 

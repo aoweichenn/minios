@@ -155,13 +155,10 @@ void free_slot_storage_locked(SwapSlot& slot) {
     if (slot.state == MINIOS_MM_SWAP_RAW_STATE) {
         g_raw_frame_used[slot.raw_frame_idx] = false;
     }
-    auto* const owner_group = slot.owner_group;
+    slot.owner_group->uncharge_swap(1, slot.comp_len);
     slot = {};
     if (g_swap_used_slots > 0) {
         --g_swap_used_slots;
-    }
-    if (owner_group) {
-        owner_group->uncharge_swap(1);
     }
 }
 
@@ -366,14 +363,15 @@ void rmap_remove_all_mm(MmStruct* mm) {
 }
 
 i64 swap_alloc_slot(proc::Cgroup* owner) {
+    if (!owner) {
+        owner = proc::container::root_cgroup();
+    }
     sync::IrqLockGuard g(g_swap_lock);
     for (usize offset = 0; offset < MINIOS_MM_SWAP_SLOT_LIMIT; ++offset) {
         const auto i = (g_next_slot + offset) % MINIOS_MM_SWAP_SLOT_LIMIT;
         if (g_swap_slots[i].state == MINIOS_MM_SWAP_FREE_STATE) {
-            if (owner) {
-                if (!owner->try_charge_swap(1)) {
-                    return -1;
-                }
+            if (!owner->try_charge_swap(1)) {
+                return -1;
             }
             g_swap_slots[i] = SwapSlot{};
             g_swap_slots[i].state = MINIOS_MM_SWAP_RESERVED_STATE;
@@ -385,9 +383,7 @@ i64 swap_alloc_slot(proc::Cgroup* owner) {
             return static_cast<i64>(i);
         }
     }
-    if (owner) {
-        owner->note_swap_fail();
-    }
+    owner->note_swap_fail();
     return -1;
 }
 
@@ -429,11 +425,14 @@ bool swap_write(u64 slot, paddr_t src_pa) {
 
     // Attempt RLE zswap compression into a small stack buffer (<= 1024 B)
     u8 comp_tmp[MINIOS_MM_ZSWAP_LIMIT_BYTES];
-    usize clen = detail::rle_compress(arch::direct_ptr<const u8>(src_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES, comp_tmp,
-                                      sizeof(comp_tmp));
+    const auto clen = detail::rle_compress(arch::direct_ptr<const u8>(src_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES, comp_tmp,
+                                           sizeof(comp_tmp));
 
     u8* heap_comp = nullptr;
     if (clen > 0) {
+        // The slot charges its owner at publication. A reclaiming task may
+        // be in a different group and must not also pay for this buffer.
+        proc::container::AllocationScope allocation(nullptr);
         heap_comp = static_cast<u8*>(slub::kmalloc(clen));
         if (heap_comp) {
             memcpy(heap_comp, comp_tmp, clen);
@@ -449,7 +448,7 @@ bool swap_write(u64 slot, paddr_t src_pa) {
         return false;
     }
 
-    if (heap_comp != nullptr) {
+    if (heap_comp && s.owner_group->try_charge_zswap(clen)) {
         s.state = MINIOS_MM_SWAP_COMPRESSED_STATE;
         s.comp_len = static_cast<u16>(clen);
         s.comp_buf = heap_comp;
@@ -460,6 +459,10 @@ bool swap_write(u64 slot, paddr_t src_pa) {
         return true;
     }
 
+    slub::kfree(heap_comp);
+    if (!s.owner_group->swap_writeback_allowed()) {
+        return false;
+    }
     // Fallback: copy raw 4 KiB into a pre-reserved swap backing frame
     for (usize i = 0; i < MINIOS_MM_SWAP_RESERVED_FRAMES; ++i) {
         if (!g_raw_frame_used[i] && g_raw_swap_frames[i] != 0) {
@@ -486,8 +489,12 @@ bool swap_read(u64 slot, paddr_t dst_pa) {
     }
 
     if (s.state == MINIOS_MM_SWAP_COMPRESSED_STATE) {
-        return detail::rle_decompress(s.comp_buf, s.comp_len, arch::direct_ptr<u8>(dst_pa),
-                                      mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        const auto restored =
+            detail::rle_decompress(s.comp_buf, s.comp_len, arch::direct_ptr<u8>(dst_pa), mm::MINIOS_MM_PAGE_SIZE_BYTES);
+        if (restored) {
+            s.owner_group->note_zswap_load();
+        }
+        return restored;
     }
     if (s.state == MINIOS_MM_SWAP_RAW_STATE) {
         memcpy(arch::direct_ptr<void>(dst_pa), arch::direct_ptr<const void>(g_raw_swap_frames[s.raw_frame_idx]),
@@ -743,7 +750,11 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
             if (swap_owner) {
                 swap_owner->note_swap_fail();
             }
-            break;
+            // A sibling or a compressible page can still make progress.
+            // max_iters bounds this pass even when all stores are rejected.
+            tp->lru_link.unlink();
+            g_inactive_lru.push_front(&tp->lru_link);
+            continue;
         }
 
         // Pass 3: try_to_unmap — install Swap PTE into every reverse-mapped

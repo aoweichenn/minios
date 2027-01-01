@@ -47,6 +47,67 @@ void check_slot_lifetime() {
     KASSERT(!freed, "swap: released slot still readable");
     buddy::free_page(page);
 }
+__attribute__((noinline)) void check_zswap_limits() {
+    constexpr char MINIOS_TESTS_ZSWAP_GROUP_PARENT[] = "zswap";
+    constexpr char MINIOS_TESTS_ZSWAP_GROUP_CHILD[] = "leaf";
+    constexpr u8 MINIOS_TESTS_ZSWAP_PAGE_PATTERN = 0xA5;
+    const auto before = proc::container::group_count();
+    auto* const parent = proc::container::create_cgroup(MINIOS_TESTS_ZSWAP_GROUP_PARENT, 0, 0);
+    auto* const group = proc::container::cgroup_create_child(parent, MINIOS_TESTS_ZSWAP_GROUP_CHILD);
+    KASSERT(parent && group, "zswap groups");
+    const auto page = buddy::alloc_page(true);
+    KASSERT(page, "zswap source");
+    auto* const data = arch::direct_ptr<u8>(page);
+    const auto id = vmscan::swap_alloc_slot(group);
+    KASSERT(id >= 0, "zswap slot");
+    const auto slot = static_cast<u64>(id);
+    parent->zswap.writeback = false;
+    for (usize i = 0; i < MINIOS_MM_PAGE_SIZE_BYTES; ++i) {
+        data[i] = static_cast<u8>(i);
+    }
+    KASSERT(!vmscan::swap_write(slot, page), "incompressible page bypassed parent writeback control");
+    memset(data, MINIOS_TESTS_ZSWAP_PAGE_PATTERN, MINIOS_MM_PAGE_SIZE_BYTES);
+    parent->zswap.max_bytes = 0;
+    KASSERT(!vmscan::swap_write(slot, page), "compression bypassed parent limit");
+    KASSERT(!group->zswap.current_bytes && !parent->memory_current_pages, "failed store leaked bytes");
+    parent->zswap.max_bytes = MINIOS_MM_PAGE_SIZE_BYTES;
+    {
+        proc::container::AllocationScope reclaimer(parent);
+        KASSERT(vmscan::swap_write(slot, page), "writeback restriction blocked compression");
+    }
+    KASSERT(!parent->kernel_bytes, "reclaiming task paid for a descendant's compression");
+    const auto stored = group->zswap.current_bytes;
+    KASSERT(stored && stored < MINIOS_MM_PAGE_SIZE_BYTES, "compressed payload size");
+    KASSERT(parent->zswap.current_bytes == stored && parent->zswap.pages == 1, "ancestor compressed bytes");
+    KASSERT(parent->memory_current_pages == 1 && !parent->memory_slab_bytes, "compressed bytes charged twice");
+    KASSERT(!vmscan::swap_write(slot, page) && group->zswap.stores == 1, "duplicate store charged");
+    parent->zswap.max_bytes = 0;
+    const auto fallback_id = vmscan::swap_alloc_slot(group);
+    KASSERT(fallback_id >= 0, "raw swap reservation");
+    const auto fallback = static_cast<u64>(fallback_id);
+    parent->zswap.writeback = true;
+    group->zswap.writeback = false;
+    KASSERT(!vmscan::swap_write(fallback, page), "leaf writeback restriction ignored");
+    group->zswap.writeback = true;
+    KASSERT(vmscan::swap_write(fallback, page), "raw swap fallback");
+    KASSERT(group->zswap.current_bytes == stored && parent->zswap.pages == 1, "raw slot counted as compressed");
+    vmscan::swap_free_slot(fallback);
+    vmscan::swap_dup_slot(slot);
+    KASSERT(proc::container::cgroup_remove_child(parent, MINIOS_TESTS_ZSWAP_GROUP_CHILD), "remove zswap owner");
+    proc::container::destroy_cgroup(group);
+    vmscan::swap_free_slot(slot);
+    KASSERT(parent->zswap.current_bytes == stored, "shared zswap released early");
+    data[0] = 0;
+    KASSERT(vmscan::swap_read(slot, page) && data[0] == MINIOS_TESTS_ZSWAP_PAGE_PATTERN, "zswap read after removal");
+    vmscan::swap_free_slot(slot);
+    KASSERT(parent->zswap.loads == 1 && parent->zswap.stores == 1, "zswap event totals");
+    KASSERT(!parent->zswap.current_bytes && !parent->zswap.pages, "compressed charge leaked");
+    KASSERT(!parent->memory_current_pages && !parent->memory_swap_current_pages, "slot charge leaked");
+    buddy::free_page(page);
+    proc::container::destroy_cgroup(parent);
+    KASSERT(proc::container::group_count() == before, "zswap group leak");
+}
+
 void check_swap_slots() {
     constexpr i64 MINIOS_MM_TEST_SWAP_SLOTS = 4096;
     constexpr i64 MINIOS_TEST_SWAP_WORD_BITS = sizeof(u64) * __CHAR_BIT__;
@@ -354,11 +415,18 @@ void check_cgroup_swap_limit() {
     paddr_t still_resident = 0;
     KASSERT(sv39::translate(space->page_table, base, still_resident), "swap: rejected page left mapping");
     group->memory_swap_max_pages = 1;
+    group->zswap.max_bytes = 0;
+    group->zswap.writeback = false;
+    KASSERT(!vmscan::shrink_inactive_list(1), "swap: disabled stores reclaimed a page");
+    KASSERT(!group->memory_swap_current_pages && !group->zswap.pages, "swap: rejected store retained reservation");
+    KASSERT(sv39::translate(space->page_table, base, still_resident), "swap: rejected store lost resident mapping");
+    group->zswap.max_bytes = UINT64_MAX;
     group->memory_swap_high_set = true;
     group->memory_swap_high_pages = 0;
     const auto swapped = vmscan::shrink_inactive_list(1);
     KASSERT(swapped == 1, "swap: allowed page not swapped out");
     KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
+    KASSERT(group->zswap.pages == 1 && group->zswap.current_bytes, "swap: missing compressed charge");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak not recorded");
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak not recorded");
     KASSERT(group->memory_swap_high_events == 1, "swap: high event not counted");
@@ -370,6 +438,7 @@ void check_cgroup_swap_limit() {
     const auto restored = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(restored, "swap: cgroup swap-in failed");
     KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
+    KASSERT(!group->zswap.pages && !group->zswap.current_bytes, "swap: stale compressed charge after fault");
     KASSERT(group->memory_swap_peak_pages == 1, "swap: peak lost after swap-in");
     KASSERT(group->memory_swap_peak_local_pages == 1, "swap: local peak lost after swap-in");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event changed on swap-in");
@@ -1037,6 +1106,7 @@ void check_reclaim() {
     lib::kprintf("[deep-mm] Running Deep Memory Management Self-Tests (B1/B2/B3)\n");
     check_swap_slots();
     check_slot_lifetime();
+    check_zswap_limits();
     check_swap_io();
     check_cgroup_swap_limit();
     check_cgroup_reclaim_protection();

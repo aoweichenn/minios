@@ -80,6 +80,21 @@ Process::Process()
     this->changes.init("process");
 }
 
+u32 Process::exit_notification_locked() const {
+    if (this->parent && this->parent_generation != this->parent->exec_generation) {
+        return MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+    }
+    return this->exit_signal;
+}
+
+bool Process::auto_reap_locked() const {
+    if (!this->parent || this->exit_notification_locked() != MINIOS_SCHED_SIGNAL_CHILD_NUMBER) {
+        return false;
+    }
+    const auto& action = this->parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+    return action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER || (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG);
+}
+
 Process::~Process() {
     fs::keyring_release_process(*this);
     put_sem_undo_context(this->sem_undo);
@@ -277,6 +292,20 @@ bool process_has_tracer_locked(const Process& process) {
 }
 
 bool matches_wait(const Process& parent, const Task& task, const WaitOptions& options) {
+    const auto traced = task.ptrace_tracer == &parent;
+    if (options.own_thread) {
+        const auto owner = traced ? task.ptrace_wait_tid : task.process->parent_tid;
+        if (owner != current()->pid) {
+            return false;
+        }
+    }
+    // Traced workers may already have released their process reference.
+    if (!traced && !options.all_children) {
+        const auto clone = task.process->exit_signal != MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+        if (clone != options.clone_only) {
+            return false;
+        }
+    }
     if (options.identity) {
         return options.identity == task.pid_identity;
     }
@@ -329,9 +358,7 @@ void consume_exit(Process& waiter, Task& task, Task*& retired) {
     if (child.parent && child.parent != &waiter) {
         task.ptrace_tracer = nullptr;
         detail::notify_parent_locked(child, true);
-        const auto& action = child.parent->handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
-        if (action.handler != MINIOS_SCHED_SIGNAL_IGNORE_HANDLER &&
-            !(action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG)) {
+        if (!child.auto_reap_locked()) {
             return;
         }
     }
@@ -474,7 +501,9 @@ Task* find_ptrace_target_locked(lib::ListHead& tasks, Task& caller, i32 pid) {
     return nullptr;
 }
 
-void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting);
+void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting,
+                               u32 number = MINIOS_SCHED_SIGNAL_CHILD_NUMBER);
+bool post_locked(Task& target, const SignalRecord& record, bool directed);
 
 void fill_signal_info_from_record(SignalInfo& info, const SignalRecord& record) {
     info = {};
@@ -954,12 +983,15 @@ bool queue_thread_locked(Task& target, const SignalRecord& record) {
     return true;
 }
 
-void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting) {
+void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent event, bool exiting, u32 number) {
     constexpr u32 MINIOS_SCHED_CHILD_UID_SHIFT = 32;
     constexpr usize MINIOS_SCHED_CHILD_USER_TICKS_INDEX = 2;
     constexpr usize MINIOS_SCHED_CHILD_SYSTEM_TICKS_INDEX = 3;
     detail::notify_change_locked(receiver);
-    const auto& action = receiver.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
+    if (!number || number > MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
+        return;
+    }
+    const auto& action = receiver.handlers->actions[number - 1];
     if (action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
         return;
     }
@@ -970,10 +1002,10 @@ void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent ev
     const auto pid = pid_in_parent_namespace(receiver, task);
     const auto uid = proc::userns::from_kernel_or_overflow(receiver.user_ns, child.uid,
                                                            proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
-    SignalRecord record{MINIOS_SCHED_SIGNAL_CHILD_NUMBER, static_cast<i32>(event.cause), pid, uid};
+    SignalRecord record{number, static_cast<i32>(event.cause), pid, uid};
     record.custom_payload = true;
     auto& info = record.info;
-    info.number = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+    info.number = static_cast<i32>(number);
     info.code = record.code;
     info.payload[0] = pid | (static_cast<u64>(uid) << MINIOS_SCHED_CHILD_UID_SHIFT);
     info.payload[1] = static_cast<u32>(event.status);
@@ -982,7 +1014,7 @@ void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent ev
         task.user_ticks.load() + (group_exit ? child.retired_usage.user_ticks : 0);
     info.payload[MINIOS_SCHED_CHILD_SYSTEM_TICKS_INDEX] =
         task.system_ticks.load() + (group_exit ? child.retired_usage.system_ticks : 0);
-    (void)queue_process_locked(receiver, record);
+    (void)post_locked(*receiver.owner, record, false);
 }
 
 void transition_locked(Process& p, u32 number) {
@@ -1584,7 +1616,8 @@ void detail::notify_parent_locked(Process& child, bool exiting) {
     } else {
         event = {MINIOS_SCHED_WAIT_CAUSE_STOPPED, static_cast<i32>(child.stop_event)};
     }
-    notify_child_event_locked(*child.parent, *child.owner, event, exiting);
+    const auto number = exiting ? child.exit_notification_locked() : MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+    notify_child_event_locked(*child.parent, *child.owner, event, exiting, number);
 }
 
 void detail::notify_tracer_exit_locked(Task& task) {
@@ -1666,6 +1699,8 @@ i64 ptrace_traceme(Task& caller) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
     caller.ptrace_tracer = parent;
+    caller.ptrace_wait_tid = caller.process->parent_tid;
+    parent->may_have_tracees = true;
     caller.ptrace_options = 0;
     caller.ptrace_seized = false;
     caller.ptrace_pending_stop = 0;
@@ -2118,6 +2153,8 @@ i64 ptrace_attach(Task& caller, i32 pid, bool seize, u64 options, u64 address) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
     target->ptrace_tracer = caller.process;
+    target->ptrace_wait_tid = caller.pid;
+    caller.process->may_have_tracees = true;
     target->ptrace_options = seize ? static_cast<u32>(options) : 0;
     target->ptrace_seized = seize;
     target->ptrace_syscall_trace = false;

@@ -55,6 +55,7 @@ struct PidfdOutput {
 };
 struct ForkOptions {
     PidfdOutput pidfd{};
+    u32 exit_signal = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;  // Zero suppresses notification, not waitability.
     bool same_parent = false;
     bool inherit_ptrace = false;
     bool untraced = false;

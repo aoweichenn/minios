@@ -44,6 +44,7 @@ constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB ker
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
 constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
 constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
+constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_BYTES = 128;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS = 14;
 
@@ -333,6 +334,7 @@ struct Task {
 
     // Linux ptrace 状态按线程独立。tracer 进程对象在跟踪关系存续期间由任务表保护。
     Process* ptrace_tracer = nullptr;
+    u32 ptrace_wait_tid = 0;  // Global TID of the attaching thread; registry protected.
     u32 ptrace_options = 0;
     bool ptrace_seized = false;
     bool ptrace_initial_stop = false;

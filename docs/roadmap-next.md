@@ -28,6 +28,8 @@
 
 [`waitid` 子进程事件](next-progress.md#waitid-子进程事件)可按进程、进程组或 pidfd 选择目标，支持保留事件及读取用量，待统一验证。
 
+[子进程类别与等待线程](next-progress.md#子进程类别与等待线程)已接入 `clone` 退出信号、`wait4` 和 `waitid` 的三项扩展选择标志，待统一验证。
+
 [`SIGCHLD` 通知](next-progress.md#sigchld-通知)已接入子进程事件、命名空间身份和处理器时间，待统一验证。
 
 [信号发送权限](next-progress.md#信号发送权限)覆盖 `CAP_KILL`、UID、会话、进程组和 pidfd，待统一验证。

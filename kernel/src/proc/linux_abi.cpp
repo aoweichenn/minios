@@ -219,6 +219,11 @@ constexpr u64 MINIOS_PROC_LINUX_WAIT_UNTRACED = 2;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_EXITED = 4;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_CONTINUED = 8;
 constexpr u64 MINIOS_PROC_LINUX_WAIT_NOWAIT = 0x01000000;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_NOTHREAD = 0x20000000;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_ALL = 0x40000000;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_CLONE = 0x80000000;
+constexpr u64 MINIOS_PROC_LINUX_WAIT_SELECTION_MASK =
+    MINIOS_PROC_LINUX_WAIT_NOTHREAD | MINIOS_PROC_LINUX_WAIT_ALL | MINIOS_PROC_LINUX_WAIT_CLONE;
 constexpr i64 MINIOS_PROC_LINUX_EAGAIN_CODE = -11;
 constexpr u64 MINIOS_PROC_LINUX_CLONE_NUMBER = 220;
 constexpr u64 MINIOS_PROC_LINUX_CLONE3_NUMBER = 435;
@@ -3513,8 +3518,9 @@ bool validate_clone_parent(const sched::Task& task, u64 flags) {
     return task.process->parent != nullptr;
 }
 
-sched::ForkOptions clone_fork_options(u64 flags) {
+sched::ForkOptions clone_fork_options(u64 flags, u64 exit_signal) {
     sched::ForkOptions options{};
+    options.exit_signal = static_cast<u32>(exit_signal);
     options.same_parent = (flags & MINIOS_PROC_LINUX_CLONE_PARENT_FLAG) != 0;
     options.inherit_ptrace = (flags & MINIOS_PROC_LINUX_CLONE_PTRACE_FLAG) != 0;
     options.untraced = (flags & MINIOS_PROC_LINUX_CLONE_UNTRACED_FLAG) != 0;
@@ -3522,11 +3528,11 @@ sched::ForkOptions clone_fork_options(u64 flags) {
     return options;
 }
 
-u32 fork_ptrace_event(const sched::ForkOptions& options, u64 exit_signal) {
+u32 fork_ptrace_event(const sched::ForkOptions& options) {
     if (options.vfork) {
         return proc::ptrace::MINIOS_PROC_PTRACE_EVENT_VFORK;
     }
-    if (exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER) {
+    if (options.exit_signal == MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER) {
         return proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK;
     }
     return proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
@@ -3746,7 +3752,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     if (thread_mode) {
         return pidfd.finish(clone3_thread_call(frame, args, user_stack, pidfd.output(), target_cgroup, request));
     }
-    auto options = clone_fork_options(fork_flags);
+    auto options = clone_fork_options(fork_flags, args.exit_signal);
     options.pidfd = pidfd.output();
     options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
     options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
@@ -3756,7 +3762,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     options.share_sysvsem = (effective_flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0;
     options.clear_sighand = clear_sighand_requested;
     options.user_stack = user_stack;
-    const auto event = fork_ptrace_event(options, args.exit_signal);
+    const auto event = fork_ptrace_event(options);
     if (!namespace_flags) {
         return pidfd.finish(sched::fork_current_task(&frame, false, target_cgroup, request, event, options));
     }
@@ -4478,11 +4484,27 @@ i32 wait4_status(const sched::WaitEvent& event) {
     return 0;
 }
 
+sched::WaitOptions wait_selection(u64 options, sched::ResourceUsage* usage) {
+    sched::WaitOptions selection{};
+    selection.nonblocking = (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0;
+    selection.stopped = (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0;
+    selection.continued = (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0;
+    selection.clone_only = (options & MINIOS_PROC_LINUX_WAIT_CLONE) != 0;
+    selection.all_children = (options & MINIOS_PROC_LINUX_WAIT_ALL) != 0;
+    selection.own_thread = (options & MINIOS_PROC_LINUX_WAIT_NOTHREAD) != 0;
+    selection.usage = usage;
+    return selection;
+}
+
 i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
-    constexpr u64 MINIOS_PROC_LINUX_WAIT_FLAGS =
-        MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
+    constexpr u64 MINIOS_PROC_LINUX_WAIT_FLAGS = MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_UNTRACED |
+                                                 MINIOS_PROC_LINUX_WAIT_CONTINUED |
+                                                 MINIOS_PROC_LINUX_WAIT_SELECTION_MASK;
     if (options & ~MINIOS_PROC_LINUX_WAIT_FLAGS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (pid == INT32_MIN) {
+        return MINIOS_PROC_LINUX_ESRCH_CODE;
     }
     if (dst) {
         const auto ready = syscall::prepare_user_write(dst, sizeof(i32));
@@ -4492,9 +4514,8 @@ i64 wait_process(i32 pid, vaddr_t dst, u64 options, vaddr_t usage) {
     }
     sched::ResourceUsage reported{};
     sched::WaitEvent event{};
-    const sched::WaitOptions selection{pid, (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0,
-                                       (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0,
-                                       (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0, usage ? &reported : nullptr};
+    auto selection = wait_selection(options, usage ? &reported : nullptr);
+    selection.pid = pid;
     const auto result = sched::wait_process(selection, event);
     if (result <= 0) {
         return result;
@@ -4572,19 +4593,16 @@ i64 select_wait_id(i32 which, i32 id, sched::WaitOptions& selection, detail::Fil
 i64 waitid_call(i32 which, i32 id, vaddr_t dst, u64 options, vaddr_t usage) {
     constexpr u64 MINIOS_PROC_LINUX_WAITID_EVENTS =
         MINIOS_PROC_LINUX_WAIT_EXITED | MINIOS_PROC_LINUX_WAIT_UNTRACED | MINIOS_PROC_LINUX_WAIT_CONTINUED;
-    constexpr u64 MINIOS_PROC_LINUX_WAITID_FLAGS =
-        MINIOS_PROC_LINUX_WAITID_EVENTS | MINIOS_PROC_LINUX_WAIT_NOHANG | MINIOS_PROC_LINUX_WAIT_NOWAIT;
+    constexpr u64 MINIOS_PROC_LINUX_WAITID_FLAGS = MINIOS_PROC_LINUX_WAITID_EVENTS | MINIOS_PROC_LINUX_WAIT_NOHANG |
+                                                   MINIOS_PROC_LINUX_WAIT_NOWAIT |
+                                                   MINIOS_PROC_LINUX_WAIT_SELECTION_MASK;
     if (!(options & MINIOS_PROC_LINUX_WAITID_EVENTS) || (options & ~MINIOS_PROC_LINUX_WAITID_FLAGS)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     sched::ResourceUsage reported{};
-    sched::WaitOptions selection{};
-    selection.nonblocking = (options & MINIOS_PROC_LINUX_WAIT_NOHANG) != 0;
+    auto selection = wait_selection(options, usage ? &reported : nullptr);
     selection.exited = (options & MINIOS_PROC_LINUX_WAIT_EXITED) != 0;
-    selection.stopped = (options & MINIOS_PROC_LINUX_WAIT_UNTRACED) != 0;
-    selection.continued = (options & MINIOS_PROC_LINUX_WAIT_CONTINUED) != 0;
     selection.keep = (options & MINIOS_PROC_LINUX_WAIT_NOWAIT) != 0;
-    selection.usage = usage ? &reported : nullptr;
     detail::FileRef file(nullptr);
     const auto error = select_wait_id(which, id, selection, file);
     if (error) {
@@ -5915,7 +5933,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                                       MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
                                       MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_IO_FLAG |
                                       MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
-            if (signal != 0 && (non_signal & ~fork_allowed) == 0) {
+            if ((non_signal & ~fork_allowed) == 0) {
                 if (signal > MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
@@ -5953,7 +5971,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 if (!validate_clone_parent(*task, fork_flags)) {
                     return MINIOS_PROC_LINUX_EINVAL_CODE;
                 }
-                auto options = clone_fork_options(fork_flags);
+                auto options = clone_fork_options(fork_flags, signal);
                 options.share_vm = vm_share;
                 options.share_files = files_share;
                 options.share_fs = fs_share;
@@ -5961,7 +5979,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 options.share_io = io_share;
                 options.share_sysvsem = sysvsem_share;
                 options.user_stack = vm_share ? b : 0;
-                const auto event = fork_ptrace_event(options, signal);
+                const auto event = fork_ptrace_event(options);
                 if (namespace_flags == 0) {
                     return sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);
                 }
@@ -5988,7 +6006,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return syscall::detail::exec_linux(*task, frame, a, b, c);
         }
         case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
-            return wait_process(static_cast<i32>(a), b, c, d);
+            return wait_process(static_cast<i32>(a), b, static_cast<u32>(c), d);
         }
         case MINIOS_PROC_LINUX_WAITID_NUMBER: {
             return waitid_call(static_cast<i32>(a), static_cast<i32>(b), c, static_cast<u32>(d), e);

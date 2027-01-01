@@ -315,7 +315,9 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进程组）和 `P_PIDFD`。至少选择 `WEXITED`、`WSTOPPED`、`WCONTINUED` 之一，可组合 `WNOWAIT` 和 `WNOHANG`。成功返回 0，`siginfo_t` 提供 `SIGCHLD`、`CLD_*` 原因、可见 PID、调用者用户命名空间中的实际 UID 和未编码状态。第五个参数可接收 `rusage`。`WNOHANG` 无事件时清零事件字段，不写用量；只设置 pidfd 的 `O_NONBLOCK` 时无事件返回 `EAGAIN`。收割后再等返回 `ECHILD`。
 
-`wait4` 的编码状态同步提供内核完成转储标志。`__WALL`、`__WCLONE` 和 `__WNOTHREAD` 等内部选择标志尚未支持。
+`wait4` 的编码状态同步提供内核完成转储标志。`wait4` 和 `waitid` 默认只选择退出信号为 `SIGCHLD` 的子进程；`__WCLONE` 只选择其他退出信号（含 0），`__WALL` 优先并允许两类，跟踪者等待被跟踪任务时忽略类别。`__WNOTHREAD` 只允许当前父线程或跟踪线程等待。`wait4` 的 PID 为 `INT32_MIN` 时返回 `ESRCH`。
+
+`clone` 和 `clone3` 的退出信号为 0 时只唤醒等待者。自定义信号随退出事件发送，`waitid` 成功报告的 `si_signo` 仍是 `SIGCHLD`。`/proc/<pid>/stat` 第 38 项报告退出信号，非组长线程为 -1。待统一验证。
 
 ### pidfd 生命周期（待验证）
 

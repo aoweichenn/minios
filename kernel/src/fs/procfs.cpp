@@ -186,6 +186,7 @@ struct StatusInfo {
     u32 pid = 0;
     u32 tgid = 0;
     u32 ppid = 0;
+    i32 exit_signal = 0;
     u32 tracer = 0;
     bool tracing_stop = false;
     bool job_stop = false;
@@ -323,6 +324,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     if (!process) {
         return;
     }
+    info.exit_signal = task->leader ? -1 : static_cast<i32>(process->exit_signal);
     auto* ns = task->pid_ns;
     for (auto index = info.levels; index; --index) {
         info.namespace_pgids[index - 1] = process->pgid.visible(ns);
@@ -808,6 +810,8 @@ usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
 
 usize render_pid_stat(char* tmp, usize capacity, u32 pid, bool thread) {
     constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_FIRST = 10;
+    constexpr u32 MINIOS_FS_PROCFS_STAT_EXIT_SIGNAL_FIELD = 38;
+    constexpr char MINIOS_FS_PROCFS_STAT_SIGNED_FORMAT[] = "%d";
     StatUsage usage{thread};
     StatusInfo info{};
     info.usage = &usage;
@@ -854,6 +858,8 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid, bool thread) {
             append("%lu", ~0ULL);
         } else if (field == 32) {
             append("%lu", info.blocked);
+        } else if (field == MINIOS_FS_PROCFS_STAT_EXIT_SIGNAL_FIELD) {
+            append(MINIOS_FS_PROCFS_STAT_SIGNED_FORMAT, info.exit_signal);
         } else if (field == 39) {
             append("%u", info.last_cpu);
         } else if (field == 52 && info.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {

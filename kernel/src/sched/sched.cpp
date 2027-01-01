@@ -194,16 +194,43 @@ bool child_exit_ready(const Process& child) {
     return child.owner && child.owner->reap_ready;
 }
 
-bool reaper_reaps_automatically(const Process& reaper) {
-    const auto& action = reaper.handlers->actions[MINIOS_SCHED_SIGNAL_CHILD_NUMBER - 1];
-    if (action.handler == MINIOS_SCHED_SIGNAL_IGNORE_HANDLER) {
-        return true;
+Task* remaining_parent_locked(Process& process, const Task* exiting) {
+    if (process.owner != exiting && !process.leader_done) {
+        return process.owner;
     }
-    return (action.flags & MINIOS_SCHED_SIGNAL_NOCHLDWAIT_FLAG) != 0;
+    auto& list = process.members;
+    for (auto* node = list.next; node != &list; node = node->next) {
+        auto* const member = lib::container_of(node, &Task::member_link);
+        if (member != exiting) {
+            return member;
+        }
+    }
+    return nullptr;
+}
+
+void transfer_children_locked(Task& exiting, Task& replacement) {
+    auto& parent = *exiting.process;
+    auto& list = parent.children;
+    for (auto* node = list.next; node != &list; node = node->next) {
+        auto& child = *lib::container_of(node, &Process::sibling);
+        if (child.parent_tid != exiting.pid) {
+            continue;
+        }
+        child.parent_tid = replacement.pid;
+        if (child.owner->pdeath_signal && !child.owner->reap_ready) {
+            const auto sender = proc::container::pid_in_namespace(*parent.owner, child.owner->pid_ns);
+            queue_signal_locked(child, child.owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender, parent.uid);
+        }
+    }
+    detail::notify_change_locked(parent);
 }
 
 void reparent_child_locked(Process& child, Process& reaper) {
     child.parent = &reaper;
+    const auto* const thread = remaining_parent_locked(reaper, nullptr);
+    child.parent_tid = thread ? thread->pid : reaper.owner->pid;
+    child.parent_generation = reaper.exec_generation;
+    child.exit_signal = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
     child.adopted = false;
     if (child.owner) {
         child.owner->ppid = reaper.owner->pid;
@@ -233,12 +260,12 @@ void adopt_locked(Process& parent, lib::ListHead& retired) {
                                 parent.uid);
         }
         if (reaper && reaper != &parent) {
-            if (child_exit_ready(*child) && reaper_reaps_automatically(*reaper)) {
+            reparent_child_locked(*child, *reaper);
+            if (child_exit_ready(*child) && child->auto_reap_locked()) {
                 child->owner->all_link.unlink();
                 retired.push_back(&child->owner->all_link);
                 continue;
             }
-            reparent_child_locked(*child, *reaper);
             reaper->children.push_back(&child->sibling);
             if (child_exit_ready(*child)) {
                 detail::notify_parent_locked(*child, true);
@@ -287,13 +314,19 @@ void terminate_pid_namespace_locked(Task& pid1_task) {
     }
 }
 
-// 跟踪者进程最后一个线程退出时解除全部跟踪关系；已停止的跟踪对象恢复执行，
-// 已退出的被跟踪线程僵尸随 retired 一并释放。
-void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
+// Detach only the exiting tracer thread's targets. A zero TID selects all
+// remaining bindings during final process cleanup.
+void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired, u32 tid = 0) {
+    if (!tracer.may_have_tracees) {
+        return;
+    }
     for (auto* link = g_all_tasks.next; link != &g_all_tasks;) {
         auto* const task = lib::container_of(link, &Task::all_link);
         link = link->next;
         if (task->ptrace_tracer != &tracer) {
+            continue;
+        }
+        if (tid && task->ptrace_wait_tid != tid) {
             continue;
         }
         const auto exitkill = (task->ptrace_options & proc::ptrace::MINIOS_PROC_PTRACE_OPTION_EXITKILL) != 0;
@@ -319,7 +352,7 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
             if (child.parent && child.parent != &tracer) {
                 detail::notify_parent_locked(child, true);
             }
-            const auto automatic = child.parent ? reaper_reaps_automatically(*child.parent) : child.adopted;
+            const auto automatic = child.parent ? child.auto_reap_locked() : child.adopted;
             if (automatic) {
                 child.sibling.unlink();
                 task->all_link.unlink();
@@ -343,7 +376,8 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
     while (node != &g_ptrace_zombies) {
         auto* const next = node->next;
         auto* const task = lib::container_of(node, &Task::ptrace_zombie_link);
-        if (task->ptrace_tracer == &tracer) {
+        const auto owned = !tid || task->ptrace_wait_tid == tid;
+        if (owned && task->ptrace_tracer == &tracer) {
             node->unlink();
             task->ptrace_tracer = nullptr;
             task->all_link.init();
@@ -351,6 +385,43 @@ void release_ptrace_tracer_locked(Process& tracer, lib::ListHead& retired) {
         }
         node = next;
     }
+}
+
+void release_wait_owner_locked(Task& task, lib::ListHead& retired) {
+    auto* const process = task.process;
+    if (!process) {
+        return;
+    }
+    auto* const replacement = remaining_parent_locked(*process, &task);
+    if (!replacement) {
+        return;
+    }
+    release_ptrace_tracer_locked(*process, retired, task.pid);
+    if (!process->children.empty()) {
+        transfer_children_locked(task, *replacement);
+    }
+}
+
+// All peers have left. Children and tracees follow the sole survivor as
+// it takes the group leader's TID. No parent-death signal for a renumbering.
+void rename_wait_owner_locked(Process& process, u32 tid) {
+    auto& children = process.children;
+    for (auto* node = children.next; node != &children; node = node->next) {
+        lib::container_of(node, &Process::sibling)->parent_tid = tid;
+    }
+    if (!process.may_have_tracees) {
+        return;
+    }
+    const auto rename = [&](lib::ListHead& list, auto member) {
+        for (auto* node = list.next; node != &list; node = node->next) {
+            auto* const target = lib::container_of(node, member);
+            if (target->ptrace_tracer == &process) {
+                target->ptrace_wait_tid = tid;
+            }
+        }
+    };
+    rename(g_all_tasks, &Task::all_link);
+    rename(g_ptrace_zombies, &Task::ptrace_zombie_link);
 }
 
 bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
@@ -386,7 +457,7 @@ bool finalize_locked(Task& task, bool worker, lib::ListHead& retired) {
     }
     if (p->parent) {
         detail::notify_parent_locked(*p, true);
-        if (!reaper_reaps_automatically(*p->parent)) {
+        if (!p->auto_reap_locked()) {
             return false;
         }
     } else if (!p->adopted) {
@@ -408,6 +479,7 @@ void put_traced_worker(Task* worker) {
 }
 
 void finish_exit(Task* prev, Task* leader) {
+    lib::ListHead retired;
     if (change_live_user(*prev, false)) {
         notify_activity();
     }
@@ -415,6 +487,7 @@ void finish_exit(Task* prev, Task* leader) {
         bool traced_zombie = false;
         {
             sync::IrqLockGuard registry(g_all_tasks_lock);
+            release_wait_owner_locked(*prev, retired);
             auto* const tracer = prev->ptrace_tracer;
             traced_zombie = tracer != nullptr;
             const auto usage = prev->resource_usage();
@@ -459,11 +532,13 @@ void finish_exit(Task* prev, Task* leader) {
             release_thread(prev);
         }
     }
-    lib::ListHead retired;
     bool kernel_waiter = false;
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const owner = leader ? leader : prev;
+        if (!leader) {
+            release_wait_owner_locked(*prev, retired);
+        }
         kernel_waiter = finalize_locked(*owner, leader != nullptr, retired);
         if (owner->pid_identity && (!leader || owner->reap_ready)) {
             owner->pid_identity->changes.wake_all();
@@ -1339,6 +1414,9 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
                 }
                 process.owner = child;
                 process.parent = actual_parent;
+                process.parent_tid = options.same_parent ? parent->parent_tid : parent_task->pid;
+                process.parent_generation = options.same_parent ? parent->parent_generation : parent->exec_generation;
+                process.exit_signal = options.same_parent ? parent->exit_signal : options.exit_signal;
                 parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
@@ -1443,6 +1521,7 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
             if (options.inherit_ptrace || event_trace) {
                 if (parent_task->ptrace_tracer) {
                     child->ptrace_tracer = parent_task->ptrace_tracer;
+                    child->ptrace_wait_tid = parent_task->ptrace_wait_tid;
                     child->ptrace_options = parent_task->ptrace_options;
                     child->ptrace_seized = parent_task->ptrace_seized;
                     child->ptrace_initial_stop = true;
@@ -1730,6 +1809,7 @@ bool begin_exec() {
                     if (old_tid) {
                         old_tid->changes.wake_all();
                     }
+                    rename_wait_owner_locked(p, owner->pid);
                     self->pid = owner->pid;
                     self->ns_pid = owner->ns_pid;
                     self->ns_ppid = owner->ns_ppid;
@@ -1764,6 +1844,8 @@ void finish_exec() {
     }
     p.executing = nullptr;
     p.executed = true;
+    ++p.exec_generation;
+    p.exit_signal = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
     p.owner->signals->alt_stack = 0;
     p.owner->signals->alt_size = 0;
 }

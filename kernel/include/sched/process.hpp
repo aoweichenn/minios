@@ -57,7 +57,6 @@ constexpr u64 MINIOS_SCHED_JOB_SETSID_NUMBER = 157;
 constexpr usize MINIOS_SCHED_SIGNAL_NUMBER_LIMIT = 64;
 constexpr u32 MINIOS_SCHED_SIGNAL_KILL_NUMBER = 9;
 constexpr u32 MINIOS_SCHED_SIGNAL_TRAP_NUMBER = 5;
-constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr u32 MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER = 18;
 constexpr u32 MINIOS_SCHED_SIGNAL_STOP_NUMBER = 19;
 constexpr u32 MINIOS_SCHED_SIGNAL_TSTP_NUMBER = 20;
@@ -220,6 +219,17 @@ struct Process {
     lib::ListHead job_link;
     Task* owner = nullptr;
     Process* parent = nullptr;
+    // Registry protected. The parent TID follows reparenting within a group.
+    // Preserve the requested signal for wait classification across parent exec.
+    u32 parent_tid = 0;
+    u32 exit_signal = MINIOS_SCHED_SIGNAL_CHILD_NUMBER;
+    u64 exec_generation = 0;
+    u64 parent_generation = 0;
+    bool may_have_tracees = false;
+    // Registry held. No allocation, O(1). Only SIGCHLD notifications can
+    // trigger automatic reaping by the real parent.
+    [[nodiscard]] u32 exit_notification_locked() const;
+    [[nodiscard]] bool auto_reap_locked() const;
     lib::ListHead members;
     lib::ListHead children;
     WaitQueueHead changes;
@@ -304,6 +314,9 @@ struct WaitOptions {
     bool keep = false;
     u32 explicit_pgid = 0;                  // Positive P_PGID, including group 1.
     const PidIdentity* identity = nullptr;  // Caller pins the pidfd for the entire wait.
+    bool clone_only = false;
+    bool all_children = false;
+    bool own_thread = false;
 };
 
 // Linux SIGCHLD si_code values. The status is the exit byte, signal, or

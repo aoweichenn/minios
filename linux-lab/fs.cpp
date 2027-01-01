@@ -10893,6 +10893,7 @@ struct StatUsage {
     uint_least64_t system_ticks = 0;
     uint_least64_t child_user_ticks = 0;
     uint_least64_t child_system_ticks = 0;
+    uint_least64_t exit_signal = 0;
 };
 
 bool read_stat_usage(const char* path, StatUsage& usage) {
@@ -10901,6 +10902,7 @@ bool read_stat_usage(const char* path, StatUsage& usage) {
     constexpr auto MINIOS_LAB_FS_STAT_USAGE_TAIL_COUNT = 49;
     // parse_proc_stat returns field 4 at index zero.
     constexpr auto MINIOS_LAB_FS_STAT_USAGE_FIRST_INDEX = 6;
+    constexpr auto MINIOS_LAB_FS_STAT_EXIT_SIGNAL_INDEX = 34;
     char text[MINIOS_LAB_FS_STAT_USAGE_BUFFER_BYTES]{};
     decltype(sizeof(text)) length = 0;
     if (!read_status_text(path, text, sizeof(text), length)) {
@@ -10922,6 +10924,7 @@ bool read_stat_usage(const char* path, StatUsage& usage) {
     usage.system_ticks = values[index++];
     usage.child_user_ticks = values[index++];
     usage.child_system_ticks = values[index];
+    usage.exit_signal = values[MINIOS_LAB_FS_STAT_EXIT_SIGNAL_INDEX];
     return true;
 }
 
@@ -11283,6 +11286,112 @@ bool procinfo_waitid() {
     const auto restored = sigaction(SIGCHLD, &saved, nullptr) == 0;
     const auto unblocked = sigprocmask(SIG_SETMASK, &saved_mask, nullptr) == 0;
     return (events && suppressed) && (restored && unblocked);
+}
+
+constexpr auto MINIOS_LAB_FS_WAIT_OWN_FLAG = UINT32_C(0x20000000);
+constexpr auto MINIOS_LAB_FS_WAIT_ALL_FLAG = UINT32_C(0x40000000);
+constexpr auto MINIOS_LAB_FS_WAIT_CLONE_FLAG = UINT32_C(0x80000000);
+
+bool wait_clone_exit(decltype(SIGCHLD) signal) {
+    LabCloneArgs args{};
+    args.exit_signal = static_cast<decltype(args.exit_signal)>(signal);
+    const auto child =
+        static_cast<pid_t>(signal ? syscall(SYS_clone3, &args, sizeof(args)) : syscall(SYS_clone, 0, 0, 0, 0, 0));
+    if (!child) {
+        StatUsage usage{};
+        const auto read = read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, usage);
+        _exit(read && usage.exit_signal == args.exit_signal ? MINIOS_LAB_FS_WAITID_CHILD_STATUS : 1);
+    }
+    if (child < 0) {
+        return false;
+    }
+    const auto excluded = syscall(SYS_wait4, child, nullptr, WNOHANG, nullptr) == -1 && errno == ECHILD;
+    siginfo_t info{};
+    const auto peek =
+        syscall(SYS_waitid, P_PID, child, &info, WEXITED | WNOWAIT | MINIOS_LAB_FS_WAIT_CLONE_FLAG, nullptr);
+    const auto event = !peek && waitid_event(info, child, CLD_EXITED, MINIOS_LAB_FS_WAITID_CHILD_STATUS);
+    const auto mask = signal ? MINIOS_LAB_FS_WAIT_CLONE_FLAG : MINIOS_LAB_FS_WAIT_ALL_FLAG;
+    auto status = 0;
+    const auto reaped = syscall(SYS_wait4, child, &status, mask, nullptr);
+    if (reaped != child) {
+        (void)syscall(SYS_wait4, child, nullptr, MINIOS_LAB_FS_WAIT_ALL_FLAG, nullptr);
+        return false;
+    }
+    if (!excluded || !event) {
+        return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != MINIOS_LAB_FS_WAITID_CHILD_STATUS) {
+        return false;
+    }
+    sigset_t pending{};
+    sigemptyset(&pending);
+    sigaddset(&pending, SIGCHLD);
+    sigaddset(&pending, SIGUSR1);
+    const timespec immediate{};
+    const auto delivered = sigtimedwait(&pending, &info, &immediate);
+    if (!signal) {
+        return delivered == -1 && errno == EAGAIN;
+    }
+    return delivered == signal && info.si_pid == child;
+}
+
+struct WaitOwnerCheck {
+    pid_t child = -1;
+    bool excluded = false;
+    bool observed = false;
+};
+
+void* wait_from_peer(void* raw) {
+    auto& check = *static_cast<WaitOwnerCheck*>(raw);
+    siginfo_t info{};
+    const auto own = WEXITED | WNOHANG | MINIOS_LAB_FS_WAIT_OWN_FLAG | MINIOS_LAB_FS_WAIT_ALL_FLAG;
+    const auto result = syscall(SYS_waitid, P_PID, check.child, &info, own, nullptr);
+    check.excluded = result == -1 && errno == ECHILD;
+    const auto both = WEXITED | WNOWAIT | MINIOS_LAB_FS_WAIT_ALL_FLAG | MINIOS_LAB_FS_WAIT_CLONE_FLAG;
+    const auto peek = syscall(SYS_waitid, P_PID, check.child, &info, both, nullptr);
+    check.observed = !peek && waitid_event(info, check.child, CLD_EXITED, 0);
+    return nullptr;
+}
+
+bool wait_thread_selection() {
+    WaitOwnerCheck check{fork()};
+    if (!check.child) {
+        _exit(0);
+    }
+    if (check.child < 0) {
+        return false;
+    }
+    const auto clone_only = WNOHANG | MINIOS_LAB_FS_WAIT_CLONE_FLAG;
+    const auto skipped = syscall(SYS_wait4, check.child, nullptr, clone_only, nullptr) == -1 && errno == ECHILD;
+    pthread_t peer{};
+    const auto started = !pthread_create(&peer, nullptr, wait_from_peer, &check);
+    const auto joined = started && !pthread_join(peer, nullptr);
+    const auto reaped = syscall(SYS_wait4, check.child, nullptr, MINIOS_LAB_FS_WAIT_OWN_FLAG, nullptr);
+    const auto visible = check.excluded && check.observed;
+    const auto collected = skipped && reaped == check.child;
+    return (joined && visible) && collected;
+}
+
+bool procinfo_wait_selection() {
+    const auto helper = fork();
+    if (helper) {
+        return helper > 0 && waited_child_ok(helper);
+    }
+    sigset_t blocked{};
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    sigaddset(&blocked, SIGCHLD);
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR1, &action, nullptr) || sigaction(SIGCHLD, &action, nullptr)) {
+        _exit(1);
+    }
+    if (sigprocmask(SIG_BLOCK, &blocked, nullptr)) {
+        _exit(1);
+    }
+    const auto classes = wait_clone_exit(0) && wait_clone_exit(SIGUSR1);
+    _exit(classes && wait_thread_selection() ? 0 : 1);
 }
 
 bool procinfo_schedule_views(uint32_t pid) {
@@ -18682,6 +18791,11 @@ int32_t procinfo() {
         constexpr auto MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE = 151;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_WAITID_FAILURE;
+    }
+    if (!procinfo_wait_selection()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_WAIT_SELECTION_FAILURE = 152;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_WAIT_SELECTION_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);

@@ -56,12 +56,24 @@ int32_t check_pipes() {
     }
     close(ends[1]);
     char result[16]{};
-    const auto received = read(ends[0], result, sizeof(result));
+    constexpr auto MINIOS_LAB_PIPE_SCATTER_FIRST_BYTES = 3;
+    constexpr auto MINIOS_LAB_PIPE_SCATTER_PARTS = 3;
+    const iovec input[] = {{result, MINIOS_LAB_PIPE_SCATTER_FIRST_BYTES},
+                           {nullptr, 0},
+                           {result + MINIOS_LAB_PIPE_SCATTER_FIRST_BYTES,
+                            sizeof(result) - MINIOS_LAB_PIPE_SCATTER_FIRST_BYTES}};
+    const auto positioned = syscall(SYS_preadv, ends[0], input, MINIOS_LAB_PIPE_SCATTER_PARTS, 0, 0);
+    const auto rejected = positioned == -1 && errno == ESPIPE;
+    const auto received = readv(ends[0], input, MINIOS_LAB_PIPE_SCATTER_PARTS);
     char extra{};
     const auto eof = read(ends[0], &extra, 1);
     close(ends[0]);
     int32_t status{};
     const auto waited = waitpid(child, &status, 0);
+    if (!rejected) {
+        constexpr auto MINIOS_LAB_PIPE_POSITION_FAILURE = 40;
+        return MINIOS_LAB_PIPE_POSITION_FAILURE;
+    }
     if (waited != child || !WIFEXITED(status)) {
         return 36;
     }

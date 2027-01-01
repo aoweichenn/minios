@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fs/vfs.hpp>
+#include <lib/receive_copy.hpp>
 #include <lib/types.hpp>
 #include <net/skbuff.hpp>
 
@@ -255,7 +256,7 @@ enum class AcceptStatus : u8 {
 [[nodiscard]] bool wait_writable(fs::File& file);
 // 半关闭不转移文件所有权。发送 FIN 需要分配重传记录。
 [[nodiscard]] bool shutdown_stream(fs::File& file, bool read_end, bool write_end);
-using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
+using ReceiveCopy = lib::ReceiveCopy;
 constexpr isize MINIOS_NET_RECEIVE_RETRY_RESULT = -2;
 constexpr isize MINIOS_NET_RECEIVE_FAULT_RESULT = -3;
 // copy 在套接字锁下执行，要求不睡眠、不分配。失败保留数据。UDP 一次至多消费一个报文。

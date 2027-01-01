@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fs/vfs.hpp>
+#include <lib/receive_copy.hpp>
 
 namespace fs {
 
@@ -17,7 +18,7 @@ struct WatchQueue;
 
 // 调用者持有读端引用。等待时不持锁。锁内向回调借出连续前缀，回调不得阻塞、缺页或保留指针。
 // 回调失败不消费数据。返回实际字节数或负 errno，O(len)，不分配。
-using PipeSink = bool (*)(vaddr_t, const void*, usize);
+using PipeSink = lib::ReceiveCopy;
 [[nodiscard]] isize read_pipe(File& file, usize len, vaddr_t dst, PipeSink publish);
 
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <lib/receive_copy.hpp>
 #include <lib/types.hpp>
 
 namespace fs {
@@ -25,7 +26,7 @@ constexpr isize MINIOS_NET_PFKEY_RECEIVE_RETRY_RESULT = -2;
 constexpr isize MINIOS_NET_PFKEY_RECEIVE_FAULT_RESULT = -3;
 constexpr isize MINIOS_NET_PFKEY_RECEIVE_INTERRUPTED_RESULT = -4;
 
-using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
+using ReceiveCopy = lib::ReceiveCopy;
 
 [[nodiscard]] fs::File* create(usize protocol, i64& error);
 [[nodiscard]] bool is(const fs::File& file);

@@ -357,6 +357,10 @@ MiniFS 在页面第一次从干净变脏时固定写入者所在组。页回收�
 
 `/proc/<pid>/stat` 第 10～17 字段现按线程组汇总实际缺页与处理器节拍。`task/<tid>/stat` 的自身计数只含指定线程。线程退出和非组长执行 exec 时保留历史，父进程最终收割子进程后合并子树用量。`procinfo_stat_usage` 分别在当前进程和子进程写入 8 个新匿名页，比较收割前后的计数及处理器时间。待统一验证。
 
+### 向量读写
+
+`readv`、`writev`、`preadv` 和 `pwritev` 先取得完整向量表。`check_vector_io` 覆盖空段、EOF 短读、dup 共享位置、定位操作保留位置、目标覆盖向量表、1,024 段上限、非法长度及地址。`pipe` 用不同的读写分段检查重组和 `ESPIPE`，`ipv6` 连续发送两个 UDP 报文，检查分散读取只消费第一个。`test_scatter_wrap_and_retry` 覆盖环形缓冲区回绕和复制失败后重读。仍为 43 项 ABI 对照，待统一验证。
+
 ### 进程和线程的 I/O 计数
 
 `/proc/<pid>/io` 汇总线程组、已退出线程和已收割子进程。`/proc/<pid>/task/<tid>/io` 只报告指定线程。`read`、`write`、`writev`、定位读写和 `sendfile` 按调用结果计数。块读取取自成功的 VirtIO 完成事件，MiniFS 写脏、直接写和取消写回单独统计。

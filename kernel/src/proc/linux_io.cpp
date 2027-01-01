@@ -4,6 +4,7 @@
 #include <lib/kprintf.hpp>
 #include <mm/buddy.hpp>
 #include <mm/page.hpp>
+#include <mm/vma.hpp>
 #include <proc/detail/linux_io.hpp>
 #include <proc/detail/linux_lock.hpp>
 #include <proc/detail/linux_socket.hpp>
@@ -31,8 +32,111 @@ constexpr i32 MINIOS_PROC_LINUX_STDERR_FD = 2;
 constexpr usize MINIOS_PROC_LINUX_IO_BYTES = INT32_MAX & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
 constexpr i64 MINIOS_PROC_LINUX_EISDIR_CODE = -21;
 constexpr i32 MINIOS_PROC_LINUX_STDIN_FD = 0;
-using detail::IoVec;
 using detail::MINIOS_PROC_LINUX_IOV_LIMIT;
+using lib::IoBuffers;
+using lib::IoVec;
+constexpr usize MINIOS_PROC_LINUX_IOV_INLINE_COUNT = 8;
+constexpr usize MINIOS_PROC_LINUX_IOV_ABI_BYTES = 16;
+constexpr usize MINIOS_PROC_LINUX_IO_CHUNK_BYTES = 512;
+static_assert(sizeof(IoVec) == MINIOS_PROC_LINUX_IOV_ABI_BYTES);
+
+void release_vectors(IoVec* vectors) {
+    delete[] vectors;
+}
+
+// Snapshot the entire list before any transfer. The read destinations may
+// themselves overlap the user iovec table.
+class VectorList {
+public:
+    [[nodiscard]] i64 load(vaddr_t list, usize count) {
+        if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        auto* data = this->local_;
+        if (count > MINIOS_PROC_LINUX_IOV_INLINE_COUNT) {
+            this->storage_.reset(new IoVec[count]);
+            data = this->storage_.get();
+            if (!data) {
+                return MINIOS_PROC_LINUX_ENOMEM_CODE;
+            }
+        }
+        if (!copy_from_user(data, list, count * sizeof(IoVec))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        usize total = 0;
+        for (usize i = 0; i < count; ++i) {
+            auto& vec = data[i];
+            if (vec.length > static_cast<usize>(INT64_MAX)) {
+                return MINIOS_PROC_LINUX_EINVAL_CODE;
+            }
+            if (!vec.length) {
+                continue;
+            }
+            const auto end = mm::MINIOS_MM_USER_SPACE_END;
+            if (vec.base >= end || vec.length > end - vec.base) {
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            const auto left = MINIOS_PROC_LINUX_IO_BYTES - total;
+            if (vec.length > left) {
+                vec.length = left;
+            }
+            total += vec.length;
+        }
+        this->buffers_ = {data, count, total};
+        return 0;
+    }
+    [[nodiscard]] const IoBuffers& buffers() const { return this->buffers_; }
+
+private:
+    IoVec local_[MINIOS_PROC_LINUX_IOV_INLINE_COUNT];
+    lib::ScopedOwner<IoVec, release_vectors> storage_{nullptr};
+    IoBuffers buffers_{};
+};
+
+// Regular file position lock held until destruction. An explicit offset
+// is local to this operation, including on a short transfer or error.
+class FilePosition {
+public:
+    FilePosition(fs::File& file, const u64* offset) : file_(file), restore_(offset != nullptr) {
+        if (offset) {
+            this->saved_ = file.offset;
+            file.offset = *offset;
+        }
+    }
+    FilePosition(const FilePosition&) = delete;
+    FilePosition& operator=(const FilePosition&) = delete;
+    ~FilePosition() {
+        if (this->restore_) {
+            this->file_.offset = this->saved_;
+        }
+    }
+
+private:
+    fs::File& file_;
+    bool restore_;
+    u64 saved_ = 0;
+};
+
+template<typename Transfer>
+i64 transfer_segments(const IoBuffers& buffers, Transfer transfer) {
+    i64 total = 0;
+    for (usize i = 0; i < buffers.count; ++i) {
+        const auto& part = buffers.data[i];
+        if (!part.length) {
+            continue;
+        }
+        const auto amount = transfer(part);
+        if (amount < 0) {
+            return total ? total : amount;
+        }
+        total += amount;
+        if (static_cast<usize>(amount) < part.length) {
+            break;
+        }
+    }
+    return total;
+}
+
 isize write_stdout(fs::File*, const void* buffer, usize bytes) {
     const auto sent = fs::output::write(static_cast<const char*>(buffer), bytes);
     return sent ? static_cast<isize>(bytes) : MINIOS_PROC_LINUX_EIO_CODE;
@@ -104,11 +208,8 @@ private:
     u8* data_;
 };
 
-i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
-    if (vectored && count > MINIOS_PROC_LINUX_IOV_LIMIT) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (!count) {
+i64 pipe_output(fs::File& file, const IoBuffers& buffers) {
+    if (!buffers.bytes) {
         return 0;
     }
     auto* const buffer = detail::io_buffer();
@@ -116,22 +217,13 @@ i64 pipe_output(fs::File& file, vaddr_t source, usize count, bool vectored) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
     PipeWrite batch(file, buffer);
-    const auto parts = vectored ? count : 1;
-    for (usize i = 0; i < parts; ++i) {
-        IoVec part{source, count};
-        if (vectored) {
-            const auto loaded = copy_from_user(&part, source + i * sizeof(part), sizeof(part));
-            if (!loaded) {
-                const auto progress = batch.result();
-                return progress ? progress : MINIOS_PROC_LINUX_EFAULT_CODE;
-            }
-        }
-        const auto appended = batch.append(part);
+    for (usize i = 0; i < buffers.count; ++i) {
+        const auto appended = batch.append(buffers.data[i]);
         if (!appended) {
             return batch.result();
         }
     }
-    batch.flush();
+    (void)batch.flush();
     return batch.result();
 }
 
@@ -139,7 +231,7 @@ i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes, bool wri
     if (bytes > MINIOS_PROC_LINUX_IO_BYTES) {
         bytes = MINIOS_PROC_LINUX_IO_BYTES;
     }
-    char buf[512];
+    u8 buf[MINIOS_PROC_LINUX_IO_CHUNK_BYTES];
     usize written = 0;
     while (written < bytes) {
         const auto count = bytes - written < sizeof(buf) ? bytes - written : sizeof(buf);
@@ -160,44 +252,30 @@ i64 output_buffer(fs::FileWriter& writer, vaddr_t address, usize bytes, bool wri
     return static_cast<i64>(written);
 }
 
-i64 output_vec(fs::FileWriter& writer, vaddr_t list, usize count, bool write_returns_errno) {
-    if (count > MINIOS_PROC_LINUX_IOV_LIMIT) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
+i64 write_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset) {
+    if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+        return pipe_output(file, buffers);
     }
-    i64 total = 0;
-    for (usize i = 0; i < count; ++i) {
-        const auto remaining = MINIOS_PROC_LINUX_IO_BYTES - static_cast<usize>(total);
-        if (!remaining) {
-            break;
-        }
-        IoVec vec{};
-        const auto copied = copy_from_user(&vec, list + i * sizeof(vec), sizeof(vec));
-        if (!copied) {
-            return total ? total : MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        const auto request = vec.length < remaining ? vec.length : remaining;
-        const auto amount = output_buffer(writer, vec.base, request, write_returns_errno);
-        if (amount < 0) {
-            return total ? total : amount;
-        }
-        total += amount;
-        if (static_cast<u64>(amount) < request) {
-            break;
-        }
+    if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return detail::socket_write(file, buffers);
     }
-    return total;
+    fs::FileWriter writer(file);
+    FilePosition position(file, offset);
+    const auto returns_errno = file.fops && file.fops->write_returns_errno;
+    return transfer_segments(buffers, [&](const IoVec& vec) {
+        return output_buffer(writer, vec.base, vec.length, returns_errno);
+    });
 }
 
-i64 pipe_input(fs::File& file, vaddr_t dst, usize count) {
-    if (!count) {
+i64 pipe_input(fs::File& file, const IoBuffers& buffers) {
+    if (!buffers.bytes) {
         return 0;
     }
-    const auto size = count < fs::MINIOS_FS_PIPE_ATOMIC_BYTES ? count : fs::MINIOS_FS_PIPE_ATOMIC_BYTES;
-    const auto prepared = syscall::prepare_user_write(dst, size);
-    if (!prepared) {
+    const auto size = buffers.bytes < fs::MINIOS_FS_PIPE_ATOMIC_BYTES ? buffers.bytes : fs::MINIOS_FS_PIPE_ATOMIC_BYTES;
+    if (!detail::prepare_input(buffers, size)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    return fs::read_pipe(file, size, dst, syscall::copy_to_present_user);
+    return fs::read_pipe(file, size, 0, {syscall::copy_to_present_user, buffers});
 }
 
 }  // namespace
@@ -369,67 +447,32 @@ i64 control_fd(fs::FdTable& table, i32 fd, u64 command, u64 value) {
     return slot;
 }
 
-i64 output(i32 fd, vaddr_t source, usize count, bool vectored) {
+bool prepare_input(const IoBuffers& buffers, usize bytes) {
+    for (usize i = 0; i < buffers.count && bytes; ++i) {
+        const auto& part = buffers.data[i];
+        const auto size = part.length < bytes ? part.length : bytes;
+        if (!syscall::prepare_user_write(part.base, size)) {
+            return false;
+        }
+        bytes -= size;
+    }
+    return !bytes;
+}
+
+i64 output(i32 fd, vaddr_t source, usize count) {
     const auto file = lookup(static_cast<u64>(fd));
     if (!file || !(file->flags & MINIOS_PROC_LINUX_ACCESS_MASK)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
-        return pipe_output(*file, source, count, vectored);
-    }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
-        return socket_write(*file, source, count, vectored);
-    }
-    fs::FileWriter writer(*file);
-    const auto write_returns_errno = file->fops && file->fops->write_returns_errno;
-    if (vectored) {
-        return output_vec(writer, source, count, write_returns_errno);
-    }
-    return output_buffer(writer, source, count, write_returns_errno);
+    const IoVec part{source, count};
+    return write_buffers(*file, {&part, 1, count}, nullptr);
 }
 
-i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
-    if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
-        return MINIOS_PROC_LINUX_EBADF_CODE;
-    }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return MINIOS_PROC_LINUX_EISDIR_CODE;
-    }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
-        return socket_read(*file, dst, count);
-    }
-    if (!console && file->inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
-        return pipe_input(*file, dst, count);
-    }
-    if (!console && file->fops == &MINIOS_PROC_LINUX_STDIN_OPS) {
-        return 0;  // 非交互实验没有输入终端，初始 stdin 始终为 EOF。
-    }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE) {
-        if (!file->fops || !file->fops->read) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        if (!count) {
-            return 0;
-        }
-        char buf[512];
-        const auto limit = count < sizeof(buf) ? count : sizeof(buf);
-        const auto n = fs::read(file, buf, limit);
-        if (n < 0) {
-            return n == -1 ? MINIOS_PROC_LINUX_EIO_CODE : n;
-        }
-        if (!n) {
-            return 0;
-        }
-        const auto stored = copy_to_user(dst, buf, static_cast<usize>(n));
-        return stored ? n : MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
-    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    char buf[512];
+namespace {
+i64 read_segment(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
+    u8 buf[MINIOS_PROC_LINUX_IO_CHUNK_BYTES];
     const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
     usize received = 0;
-    sync::IrqLockGuard position(file->position_lock);
     while (received < limit) {
         const auto left = limit - received;
         const auto length = left < sizeof(buf) ? left : sizeof(buf);
@@ -464,91 +507,94 @@ i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
     return static_cast<i64>(received);
 }
 
-i64 file_read_at(fs::File* file, vaddr_t dst, usize count, u64 offset) {
-    if (!file || (file->flags & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
+i64 read_buffers(fs::File& file, const IoBuffers& buffers, const u64* offset, fs::File* console = nullptr) {
+    if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_SOCKET_TYPE) {
+        return socket_read(file, buffers);
+    }
+    if (!console && file.inode->type == fs::InodeType::MINIOS_FS_INODE_PIPE_TYPE) {
+        return pipe_input(file, buffers);
+    }
+    if (!console && file.fops == &MINIOS_PROC_LINUX_STDIN_OPS) {
+        return 0;
+    }
+    if (file.inode->type == fs::InodeType::MINIOS_FS_INODE_CHAR_DEV_TYPE) {
+        if (!file.fops || !file.fops->read) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!buffers.bytes) {
+            return 0;
+        }
+        u8 buf[MINIOS_PROC_LINUX_IO_CHUNK_BYTES];
+        const auto limit = buffers.bytes < sizeof(buf) ? buffers.bytes : sizeof(buf);
+        const auto n = fs::read(&file, buf, limit);
+        if (n <= 0) {
+            return n == -1 ? MINIOS_PROC_LINUX_EIO_CODE : n;
+        }
+        const lib::ReceiveCopy publish(copy_to_user, buffers);
+        return publish(0, buf, static_cast<usize>(n)) ? n : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (file.inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    sync::IrqLockGuard guard(file.position_lock);
+    FilePosition position(file, offset);
+    return transfer_segments(buffers,
+                             [&](const IoVec& part) { return read_segment(&file, part.base, part.length, console); });
+}
+
+i64 check_access(const fs::File* file, bool write, const u64* offset) {
+    if (offset && *offset > static_cast<u64>(INT64_MAX)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (!file) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    const auto access = file->flags & MINIOS_PROC_LINUX_ACCESS_MASK;
+    if (write ? !access : (access & fs::MINIOS_FS_OPEN_WRONLY_MODE)) {
         return MINIOS_PROC_LINUX_EBADF_CODE;
     }
     if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_PROC_LINUX_EISDIR_CODE;
     }
-    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+    if (offset && file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         return MINIOS_PROC_LINUX_ESPIPE_CODE;
     }
-    if (!count) {
-        return 0;
-    }
-    char buf[512];
-    const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
-    usize received = 0;
-    sync::IrqLockGuard position(file->position_lock);
-    const auto saved = file->offset;
-    file->offset = offset;
-    while (received < limit) {
-        const auto left = limit - received;
-        const auto length = left < sizeof(buf) ? left : sizeof(buf);
-        const auto amount = fs::read(file, buf, length);
-        if (amount < 0) {
-            file->offset = saved;
-            const auto error = amount == -1 ? MINIOS_PROC_LINUX_EIO_CODE : amount;
-            return received ? static_cast<i64>(received) : error;
-        }
-        if (!amount) {
-            break;
-        }
-        const auto bytes = static_cast<usize>(amount);
-        if (!copy_to_user(dst + received, buf, bytes)) {
-            file->offset = saved;
-            return received ? static_cast<i64>(received) : MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        received += bytes;
-        if (bytes < length) {
-            break;
-        }
-    }
-    file->offset = saved;
-    return static_cast<i64>(received);
+    return 0;
+}
+}  // namespace
+
+i64 file_read(fs::File* file, vaddr_t dst, usize count, fs::File* console) {
+    const auto error = check_access(file, false, nullptr);
+    const IoVec part{dst, count};
+    return error ? error : read_buffers(*file, {&part, 1, count}, nullptr, console);
+}
+
+i64 file_read_at(fs::File* file, vaddr_t dst, usize count, u64 offset) {
+    const auto error = check_access(file, false, &offset);
+    const IoVec part{dst, count};
+    return error ? error : read_buffers(*file, {&part, 1, count}, &offset);
 }
 
 i64 file_write_at(fs::File* file, vaddr_t src, usize count, u64 offset) {
-    if (!file || !(file->flags & (fs::MINIOS_FS_OPEN_WRONLY_MODE | fs::MINIOS_FS_OPEN_RDWR_MODE))) {
-        return MINIOS_PROC_LINUX_EBADF_CODE;
+    const auto error = check_access(file, true, &offset);
+    const IoVec part{src, count};
+    return error ? error : write_buffers(*file, {&part, 1, count}, &offset);
+}
+
+i64 vector_io(fs::File* file, vaddr_t list, usize count, bool write, const u64* offset) {
+    const auto error = check_access(file, write, offset);
+    if (error || !count) {
+        return error;
     }
-    if (file->inode->type == fs::InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
-        return MINIOS_PROC_LINUX_EISDIR_CODE;
+    VectorList vectors;
+    const auto loaded = vectors.load(list, count);
+    if (loaded || !vectors.buffers().bytes) {
+        return loaded;
     }
-    if (file->inode->type != fs::InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
-        return MINIOS_PROC_LINUX_ESPIPE_CODE;
+    if (write) {
+        return write_buffers(*file, vectors.buffers(), offset);
     }
-    if (!count) {
-        return 0;
-    }
-    char buf[512];
-    const auto limit = count < MINIOS_PROC_LINUX_IO_BYTES ? count : MINIOS_PROC_LINUX_IO_BYTES;
-    usize sent = 0;
-    sync::IrqLockGuard position(file->position_lock);
-    const auto saved = file->offset;
-    file->offset = offset;
-    while (sent < limit) {
-        const auto left = limit - sent;
-        const auto length = left < sizeof(buf) ? left : sizeof(buf);
-        if (!copy_from_user(buf, src + sent, length)) {
-            file->offset = saved;
-            return sent ? static_cast<i64>(sent) : MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        const auto amount = fs::write(file, buf, length);
-        if (amount < 0) {
-            file->offset = saved;
-            const auto error = amount == -1 ? MINIOS_PROC_LINUX_EIO_CODE : amount;
-            return sent ? static_cast<i64>(sent) : error;
-        }
-        const auto bytes = static_cast<usize>(amount);
-        sent += bytes;
-        if (bytes < length) {
-            break;
-        }
-    }
-    file->offset = saved;
-    return static_cast<i64>(sent);
+    return read_buffers(*file, vectors.buffers(), offset);
 }
 
 }  // namespace detail

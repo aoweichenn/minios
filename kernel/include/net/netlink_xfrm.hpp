@@ -1,5 +1,6 @@
 #pragma once
 
+#include <lib/receive_copy.hpp>
 #include <lib/types.hpp>
 
 namespace fs {
@@ -38,7 +39,7 @@ constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_RETRY = -2;
 constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_FAULT = -3;
 constexpr isize MINIOS_NET_NETLINK_XFRM_RECEIVE_INTERRUPTED = -4;
 
-using ReceiveCopy = bool (*)(vaddr_t, const void*, usize);
+using ReceiveCopy = lib::ReceiveCopy;
 
 [[nodiscard]] fs::File* create(usize protocol);
 [[nodiscard]] bool is(const fs::File& file);

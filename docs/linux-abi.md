@@ -337,6 +337,10 @@ RV64 系统调用 `getrusage`（165）接受 `RUSAGE_SELF`、`RUSAGE_THREAD` 和
 
 依次为 `minflt`、`cminflt`、`majflt`、`cmajflt`、`utime`、`stime`、`cutime` 和 `cstime`。以 `c` 开头的字段累计已收割的子进程及其已收割后代，等待停止和继续事件不重复累计。`utime` 和 `stime` 分别按 100 Hz 报告用户态和内核态时间。
 
+### 向量读写（待验证）
+
+RV64 `readv`（65）、`writev`（66）、`preadv`（69）、`pwritev`（70）按顺序处理向量，一次调用只计一次 `syscr` 或 `syscw`。零段返回 0，超过 1,024 段或单段长度超出有符号范围返回 `EINVAL`。定位调用以第四个参数作为完整 64 位偏移，负值返回 `EINVAL`，管道和套接字返回 `ESPIPE`，成功和短传输均保留原位置。普通文件遇到 EOF 或后续数据复制错误时返回已有进度。
+
 ### 进程和线程的 `io` 文件（待验证）
 
 `/proc/self/io` 和 `/proc/<tgid>/io` 报告进程汇总，`/proc/<tgid>/task/<tid>/io` 和非组长的 `/proc/<tid>/io` 报告单个线程。打开和生成新快照时按文件系统凭证、可转储状态和目标用户命名空间中的 `CAP_SYS_PTRACE` 检查权限。目标消失后尝试刷新返回 `ESRCH`。

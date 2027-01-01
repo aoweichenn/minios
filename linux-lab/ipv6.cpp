@@ -12,6 +12,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 
 #include <linux-lab/ipv6.hpp>
@@ -216,6 +217,37 @@ bool bind_loopback(int32_t fd, sockaddr_in6& address) {
            memcmp(&address.sin6_addr, &in6addr_loopback, sizeof(address.sin6_addr)) == 0;
 }
 
+bool udp_vectors(decltype(STDIN_FILENO) client, decltype(STDIN_FILENO) server) {
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_PAIR_COUNT = 2;
+    constexpr char MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT[] = "next";
+    constexpr char MINIOS_LAB_IPV6_VECTOR_FULL_TEXT[] = "scatter";
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_FULL_BYTES = sizeof(MINIOS_LAB_IPV6_VECTOR_FULL_TEXT) - 1;
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_HEAD_BYTES = 4;
+    char payload[sizeof(MINIOS_LAB_IPV6_VECTOR_FULL_TEXT)]{};
+    memcpy(payload, MINIOS_LAB_IPV6_VECTOR_FULL_TEXT, sizeof(payload));
+    const iovec parts[] = {{payload, MINIOS_LAB_IPV6_VECTOR_HEAD_BYTES},
+                           {payload + MINIOS_LAB_IPV6_VECTOR_HEAD_BYTES,
+                            MINIOS_LAB_IPV6_VECTOR_FULL_BYTES - MINIOS_LAB_IPV6_VECTOR_HEAD_BYTES}};
+    if (writev(client, parts, MINIOS_LAB_IPV6_VECTOR_PAIR_COUNT) != MINIOS_LAB_IPV6_VECTOR_FULL_BYTES) {
+        return false;
+    }
+    if (!send_text(client, MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT)) {
+        return false;
+    }
+    char text[sizeof(MINIOS_LAB_IPV6_VECTOR_FULL_TEXT)]{};
+    const iovec target[] = {{text, 1}, {text + 1, sizeof(text) - 1}};
+    if (readv(server, target, MINIOS_LAB_IPV6_VECTOR_PAIR_COUNT) != MINIOS_LAB_IPV6_VECTOR_FULL_BYTES) {
+        return false;
+    }
+    if (memcmp(text, MINIOS_LAB_IPV6_VECTOR_FULL_TEXT, sizeof(text))) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES = sizeof(MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT) - 1;
+    const auto remaining = recv(server, text, sizeof(text), MSG_DONTWAIT);
+    return remaining == MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES &&
+           !memcmp(text, MINIOS_LAB_IPV6_VECTOR_NEXT_TEXT, MINIOS_LAB_IPV6_VECTOR_NEXT_BYTES);
+}
+
 int32_t udp() {
     const auto server = socket(AF_INET6, SOCK_DGRAM, 0);
     if (server < 0) {
@@ -285,6 +317,12 @@ int32_t udp() {
         close(server);
         close(client);
         return 11;
+    }
+    if (!udp_vectors(client, server)) {
+        close(server);
+        close(client);
+        constexpr auto MINIOS_LAB_IPV6_UDP_VECTOR_FAILURE = 16;
+        return MINIOS_LAB_IPV6_UDP_VECTOR_FAILURE;
     }
     const uint32_t socket_mark = MINIOS_LAB_IPV6_UDP_SOCKET_MARK;
     if (setsockopt(client, SOL_SOCKET, SO_MARK, &socket_mark, sizeof(socket_mark)) != 0) {

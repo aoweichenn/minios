@@ -9,6 +9,7 @@
 
 #include <sys/auxv.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
@@ -76,6 +77,96 @@ bool check_file_io() {
     }
     return result[sizeof(payload)] == tail && result[sizeof(payload) + 1] == marker;
 }
+constexpr auto MINIOS_LAB_VECTOR_PAIR_COUNT = 2;
+constexpr auto MINIOS_LAB_VECTOR_TRIPLE_COUNT = 3;
+constexpr auto MINIOS_LAB_VECTOR_LIMIT_COUNT = 1024;
+constexpr char MINIOS_LAB_VECTOR_CONTENT[] = "abcdef";
+constexpr auto MINIOS_LAB_VECTOR_CONTENT_BYTES = sizeof(MINIOS_LAB_VECTOR_CONTENT) - 1;
+
+bool vector_positions(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_VECTOR_SPLIT_BYTES = 2;
+    char payload[sizeof(MINIOS_LAB_VECTOR_CONTENT)]{};
+    memcpy(payload, MINIOS_LAB_VECTOR_CONTENT, sizeof(payload));
+    const iovec source[] = {{payload, MINIOS_LAB_VECTOR_SPLIT_BYTES},
+                            {nullptr, 0},
+                            {payload + MINIOS_LAB_VECTOR_SPLIT_BYTES,
+                             MINIOS_LAB_VECTOR_CONTENT_BYTES - MINIOS_LAB_VECTOR_SPLIT_BYTES}};
+    if (lseek(fd, 1, SEEK_SET) != 1) {
+        return false;
+    }
+    if (syscall(SYS_pwritev, fd, source, MINIOS_LAB_VECTOR_TRIPLE_COUNT, 0, 0) != MINIOS_LAB_VECTOR_CONTENT_BYTES) {
+        return false;
+    }
+    char data[sizeof(payload)]{};
+    const iovec target[] = {{data, 1}, {data + 1, sizeof(data) - 1}};
+    if (syscall(SYS_preadv, fd, target, MINIOS_LAB_VECTOR_PAIR_COUNT, 0, 0) != MINIOS_LAB_VECTOR_CONTENT_BYTES) {
+        return false;
+    }
+    if (memcmp(data, payload, sizeof(data)) || lseek(fd, 0, SEEK_CUR) != 1) {
+        return false;
+    }
+    const auto shared = dup(fd);
+    if (shared < 0) {
+        return false;
+    }
+    const auto count = readv(shared, target, MINIOS_LAB_VECTOR_PAIR_COUNT);
+    close(shared);
+    constexpr auto MINIOS_LAB_VECTOR_REMAINING_BYTES = MINIOS_LAB_VECTOR_CONTENT_BYTES - 1;
+    if (count != MINIOS_LAB_VECTOR_REMAINING_BYTES || memcmp(data, payload + 1, MINIOS_LAB_VECTOR_REMAINING_BYTES)) {
+        return false;
+    }
+    return lseek(fd, 0, SEEK_CUR) == MINIOS_LAB_VECTOR_CONTENT_BYTES &&
+           !readv(fd, target, MINIOS_LAB_VECTOR_PAIR_COUNT);
+}
+
+bool vector_snapshot(decltype(STDIN_FILENO) fd) {
+    // The first byte overwrites the length of the second user entry.
+    // Only the initial length may be used for the second transfer.
+    iovec parts[MINIOS_LAB_VECTOR_PAIR_COUNT]{};
+    char data[MINIOS_LAB_VECTOR_CONTENT_BYTES]{};
+    parts[0] = {&parts[1].iov_len, 1};
+    parts[1] = {data, 1};
+    if (lseek(fd, 0, SEEK_SET) || readv(fd, parts, MINIOS_LAB_VECTOR_PAIR_COUNT) != MINIOS_LAB_VECTOR_PAIR_COUNT) {
+        return false;
+    }
+    if (data[0] != MINIOS_LAB_VECTOR_CONTENT[1] || data[1]) {
+        return false;
+    }
+    static iovec many[MINIOS_LAB_VECTOR_LIMIT_COUNT]{};
+    many[MINIOS_LAB_VECTOR_LIMIT_COUNT - 1] = {data, 1};
+    if (readv(fd, many, MINIOS_LAB_VECTOR_LIMIT_COUNT) != 1 ||
+        data[0] != MINIOS_LAB_VECTOR_CONTENT[MINIOS_LAB_VECTOR_PAIR_COUNT]) {
+        return false;
+    }
+    if (syscall(SYS_readv, fd, 1, MINIOS_LAB_VECTOR_LIMIT_COUNT + 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_readv, fd, 1, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (syscall(SYS_pwritev, fd, parts, 1, -1, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    parts[1] = {data, SIZE_MAX};
+    if (syscall(SYS_writev, fd, parts, MINIOS_LAB_VECTOR_PAIR_COUNT) != -1 || errno != EINVAL) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_VECTOR_FINAL_OFFSET = MINIOS_LAB_VECTOR_PAIR_COUNT + 1;
+    return syscall(SYS_readv, fd, 1, 0) == 0 && lseek(fd, 0, SEEK_CUR) == MINIOS_LAB_VECTOR_FINAL_OFFSET;
+}
+
+bool check_vector_io() {
+    constexpr char MINIOS_LAB_VECTOR_TEST_PATH[] = "/tmp/vector-io";
+    const auto fd = open(MINIOS_LAB_VECTOR_TEST_PATH, O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return false;
+    }
+    const auto passed = vector_positions(fd) && vector_snapshot(fd);
+    const auto closed = close(fd);
+    const auto removed = unlink(MINIOS_LAB_VECTOR_TEST_PATH);
+    return passed && !(closed || removed);
+}
+
 bool expect_open_error(const char* path, int32_t flags, int32_t expected) {
     const auto fd = open(path, flags, 0600);
     if (fd >= 0) {
@@ -594,6 +685,10 @@ int main(int32_t argc, char** argv) {
     const auto passed = check_file_io();
     if (!passed) {
         return 8;
+    }
+    if (!check_vector_io()) {
+        constexpr auto MINIOS_LAB_VECTOR_TEST_FAILURE = 11;
+        return MINIOS_LAB_VECTOR_TEST_FAILURE;
     }
     const auto created = check_create_truncate(current);
     if (!created) {

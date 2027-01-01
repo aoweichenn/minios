@@ -1154,25 +1154,15 @@ i64 get_option(fs::File& file, u64 level, u64 option, vaddr_t dst, vaddr_t len) 
 }
 
 // TCP 在一页边界允许短写。UDP 的整个向量必须放入同一个报文。
-i64 gather(u8* buffer, vaddr_t src, usize count, bool vectored, bool udp) {
-    if (vectored && count > MINIOS_PROC_LINUX_IOV_LIMIT) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
+i64 gather(u8* buffer, const lib::IoBuffers& buffers, bool udp) {
     const auto limit = udp ? MINIOS_PROC_SOCKET_DATAGRAM_BYTES : mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    if (udp && buffers.bytes > limit) {
+        return MINIOS_PROC_SOCKET_EMSGSIZE_CODE;
+    }
     usize done = 0;
-    const auto parts = vectored ? count : 1;
-    for (usize i = 0; i < parts; ++i) {
-        IoVec vec{src, count};
-        if (vectored) {
-            const auto loaded = syscall::copy_from_user(&vec, src + i * sizeof(vec), sizeof(vec));
-            if (!loaded) {
-                return MINIOS_PROC_LINUX_EFAULT_CODE;
-            }
-        }
+    for (usize i = 0; i < buffers.count; ++i) {
+        const auto& vec = buffers.data[i];
         const auto left = limit - done;
-        if (vec.length > left && udp) {
-            return MINIOS_PROC_SOCKET_EMSGSIZE_CODE;
-        }
         const auto size = vec.length < left ? vec.length : left;
         if (!size) {
             continue;
@@ -1189,8 +1179,7 @@ i64 gather(u8* buffer, vaddr_t src, usize count, bool vectored, bool udp) {
     return static_cast<i64>(done);
 }
 
-i64 transmit_netlink(fs::File& file, vaddr_t src, usize count, u64 flags, vaddr_t address, u64 address_length,
-                     bool vectored) {
+i64 transmit_netlink(fs::File& file, const lib::IoBuffers& buffers, u64 flags, vaddr_t address, u64 address_length) {
     if (flags & ~(MINIOS_PROC_SOCKET_DONTWAIT_FLAG | MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
@@ -1206,22 +1195,15 @@ i64 transmit_netlink(fs::File& file, vaddr_t src, usize count, u64 flags, vaddr_
     if (!buffer) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto size = gather(buffer, src, count, vectored, false);
+    const auto size = gather(buffer, buffers, false);
     if (size < 0) {
         return size;
     }
     return net::netlink_xfrm::send(file, buffer, static_cast<usize>(size), destination_pid, destination_groups);
 }
 
-i64 receive_netlink(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, vaddr_t length) {
-    if (flags & ~MINIOS_PROC_SOCKET_DONTWAIT_FLAG) {
-        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
-    }
-    const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    const auto bytes = count < limit ? count : limit;
-    if (bytes && !syscall::prepare_user_write(dst, bytes)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
+i64 receive_netlink(fs::File& file, const lib::ReceiveCopy& copy, usize bytes, u64 flags, vaddr_t name,
+                    vaddr_t length) {
     if (name || length) {
         if (!name || !length) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -1234,8 +1216,7 @@ i64 receive_netlink(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
-    const auto received =
-        net::netlink_xfrm::receive_into(file, dst, bytes, syscall::copy_to_present_user, nonblocking(file, flags));
+    const auto received = net::netlink_xfrm::receive_into(file, 0, bytes, copy, nonblocking(file, flags));
     if (received == net::netlink_xfrm::MINIOS_NET_NETLINK_XFRM_RECEIVE_RETRY) {
         return MINIOS_PROC_SOCKET_EAGAIN_CODE;
     }
@@ -1257,7 +1238,7 @@ i64 receive_netlink(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t
     return received;
 }
 
-i64 transmit_pfkey(fs::File& file, vaddr_t src, usize count, u64 flags, bool vectored) {
+i64 transmit_pfkey(fs::File& file, const lib::IoBuffers& buffers, u64 flags) {
     if (flags & ~(MINIOS_PROC_SOCKET_DONTWAIT_FLAG | MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
@@ -1265,22 +1246,14 @@ i64 transmit_pfkey(fs::File& file, vaddr_t src, usize count, u64 flags, bool vec
     if (!buffer) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto size = gather(buffer, src, count, vectored, false);
+    const auto size = gather(buffer, buffers, false);
     if (size < 0) {
         return size;
     }
     return net::pfkey::send(file, buffer, static_cast<usize>(size));
 }
 
-i64 receive_pfkey(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, vaddr_t length) {
-    if (flags & ~MINIOS_PROC_SOCKET_DONTWAIT_FLAG) {
-        return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
-    }
-    const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    const auto bytes = count < limit ? count : limit;
-    if (bytes && !syscall::prepare_user_write(dst, bytes)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
-    }
+i64 receive_pfkey(fs::File& file, const lib::ReceiveCopy& copy, usize bytes, u64 flags, vaddr_t name, vaddr_t length) {
     if (name || length) {
         if (!name || !length) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -1293,8 +1266,7 @@ i64 receive_pfkey(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t n
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
-    const auto received =
-        net::pfkey::receive_into(file, dst, bytes, syscall::copy_to_present_user, nonblocking(file, flags));
+    const auto received = net::pfkey::receive_into(file, 0, bytes, copy, nonblocking(file, flags));
     if (received == net::pfkey::MINIOS_NET_PFKEY_RECEIVE_RETRY_RESULT) {
         return MINIOS_PROC_SOCKET_EAGAIN_CODE;
     }
@@ -1316,22 +1288,22 @@ i64 receive_pfkey(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t n
     return received;
 }
 
-i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr target, bool vectored) {
+i64 transmit(fs::File& file, const lib::IoBuffers& buffers, u64 flags, net::SockAddr target) {
     if (flags & ~(MINIOS_PROC_SOCKET_DONTWAIT_FLAG | MINIOS_PROC_SOCKET_NOSIGNAL_FLAG)) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
     if (net::pfkey::is(file)) {
-        return transmit_pfkey(file, src, count, flags, vectored);
+        return transmit_pfkey(file, buffers, flags);
     }
     if (net::netlink_xfrm::is(file)) {
-        return transmit_netlink(file, src, count, flags, 0, 0, vectored);
+        return transmit_netlink(file, buffers, flags, 0, 0);
     }
     if (net::unix_socket::is_unix(file)) {
         auto* const buffer = io_buffer();
         if (!buffer) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
-        const auto size = gather(buffer, src, count, vectored, false);
+        const auto size = gather(buffer, buffers, false);
         if (size < 0) {
             return size;
         }
@@ -1375,7 +1347,7 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
     if (!buffer) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto size = gather(buffer, src, count, vectored, udp);
+    const auto size = gather(buffer, buffers, udp);
     if (size < 0) {
         return size;
     }
@@ -1410,15 +1382,21 @@ i64 transmit(fs::File& file, vaddr_t src, usize count, u64 flags, net::SockAddr 
     }
 }
 
-i64 receive(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, vaddr_t length) {
+i64 receive(fs::File& file, const lib::IoBuffers& buffers, u64 flags, vaddr_t name, vaddr_t length) {
     if (flags & ~MINIOS_PROC_SOCKET_DONTWAIT_FLAG) {
         return MINIOS_PROC_SOCKET_EOPNOTSUPP_CODE;
     }
-    if (net::pfkey::is(file)) {
-        return receive_pfkey(file, dst, count, flags, name, length);
-    }
-    if (net::netlink_xfrm::is(file)) {
-        return receive_netlink(file, dst, count, flags, name, length);
+    const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    const auto bytes = buffers.bytes < limit ? buffers.bytes : limit;
+    const lib::ReceiveCopy copy(syscall::copy_to_present_user, buffers);
+    if (net::pfkey::is(file) || net::netlink_xfrm::is(file)) {
+        if (!prepare_input(buffers, bytes)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (net::pfkey::is(file)) {
+            return receive_pfkey(file, copy, bytes, flags, name, length);
+        }
+        return receive_netlink(file, copy, bytes, flags, name, length);
     }
     if (net::unix_socket::is_unix(file)) {
         const auto state = net::unix_socket::info(file);
@@ -1429,13 +1407,10 @@ i64 receive(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, v
         if (prepared) {
             return prepared;
         }
-        const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        const auto bytes = count < limit ? count : limit;
-        if (bytes && !syscall::prepare_user_write(dst, bytes)) {
+        if (!prepare_input(buffers, bytes)) {
             return MINIOS_PROC_LINUX_EFAULT_CODE;
         }
-        const auto received =
-            net::unix_socket::receive_into(file, dst, bytes, syscall::copy_to_present_user, nonblocking(file, flags));
+        const auto received = net::unix_socket::receive_into(file, 0, bytes, copy, nonblocking(file, flags));
         if (received == net::MINIOS_NET_RECEIVE_RETRY_RESULT) {
             return MINIOS_PROC_SOCKET_EAGAIN_CODE;
         }
@@ -1462,17 +1437,11 @@ i64 receive(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, v
     if (error) {
         return error;
     }
-    const auto limit = mm::MINIOS_MM_PAGE_SIZE_BYTES;
-    const auto bytes = count < limit ? count : limit;
-    if (bytes) {
-        const auto prepared = syscall::prepare_user_write(dst, bytes);
-        if (!prepared) {
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
+    if (!prepare_input(buffers, bytes)) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     auto source = state.peer;
-    const auto received =
-        net::receive_into(file, dst, bytes, syscall::copy_to_present_user, &source, nonblocking(file, flags));
+    const auto received = net::receive_into(file, 0, bytes, copy, &source, nonblocking(file, flags));
     if (received == net::MINIOS_NET_RECEIVE_RETRY_RESULT) {
         return MINIOS_PROC_SOCKET_EAGAIN_CODE;
     }
@@ -1490,12 +1459,12 @@ i64 receive(fs::File& file, vaddr_t dst, usize count, u64 flags, vaddr_t name, v
 }
 }  // namespace
 
-i64 socket_write(fs::File& file, vaddr_t src, usize count, bool vectored) {
-    return transmit(file, src, count, 0, {}, vectored);
+i64 socket_write(fs::File& file, const lib::IoBuffers& buffers) {
+    return transmit(file, buffers, 0, {});
 }
 
-i64 socket_read(fs::File& file, vaddr_t dst, usize count) {
-    return receive(file, dst, count, 0, 0, 0);
+i64 socket_read(fs::File& file, const lib::IoBuffers& buffers) {
+    return receive(file, buffers, 0, 0, 0);
 }
 
 i64 socket_call(const arch::trap::TrapFrame& frame) {
@@ -1562,11 +1531,13 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
             return set_option(*file, b, c, d, e);
         }
         case MINIOS_PROC_LINUX_SENDTO_NUMBER: {
+            const lib::IoVec part{b, c};
+            const lib::IoBuffers buffers{&part, 1, c};
             if (net::pfkey::is(*file)) {
-                return transmit_pfkey(*file, b, c, d, false);
+                return transmit_pfkey(*file, buffers, d);
             }
             if (net::netlink_xfrm::is(*file)) {
-                return transmit_netlink(*file, b, c, d, e, f, false);
+                return transmit_netlink(*file, buffers, d, e, f);
             }
             net::SockAddr to{};
             if (e) {
@@ -1575,10 +1546,11 @@ i64 socket_call(const arch::trap::TrapFrame& frame) {
                     return err;
                 }
             }
-            return transmit(*file, b, c, d, to, false);
+            return transmit(*file, buffers, d, to);
         }
         case MINIOS_PROC_LINUX_RECVFROM_NUMBER: {
-            return receive(*file, b, c, d, e, f);
+            const lib::IoVec part{b, c};
+            return receive(*file, {&part, 1, c}, d, e, f);
         }
         case MINIOS_PROC_LINUX_SHUTDOWN_NUMBER: {
             if (b > MINIOS_PROC_SOCKET_SHUT_BOTH) {

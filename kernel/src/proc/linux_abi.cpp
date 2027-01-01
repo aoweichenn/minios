@@ -182,7 +182,10 @@ constexpr u64 MINIOS_PROC_LINUX_CLOSE_NUMBER = 57;
 constexpr u64 MINIOS_PROC_LINUX_GETDENTS64_NUMBER = 61;
 constexpr u64 MINIOS_PROC_LINUX_READ_NUMBER = 63;
 constexpr u64 MINIOS_PROC_LINUX_WRITE_NUMBER = 64;
+constexpr u64 MINIOS_PROC_LINUX_READV_NUMBER = 65;
 constexpr u64 MINIOS_PROC_LINUX_WRITEV_NUMBER = 66;
+constexpr u64 MINIOS_PROC_LINUX_PREADV_NUMBER = 69;
+constexpr u64 MINIOS_PROC_LINUX_PWRITEV_NUMBER = 70;
 constexpr u64 MINIOS_PROC_LINUX_SENDFILE_NUMBER = 71;
 constexpr u64 MINIOS_PROC_LINUX_NEWFSTATAT_NUMBER = 79;
 constexpr u64 MINIOS_PROC_LINUX_FSTAT_NUMBER = 80;
@@ -5084,6 +5087,9 @@ bool can_restart(u64 nr) {
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
             [[fallthrough]];
         }
+        case MINIOS_PROC_LINUX_READV_NUMBER: {
+            [[fallthrough]];
+        }
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
             [[fallthrough]];
         }
@@ -5797,6 +5803,16 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             const auto file = detail::lookup(a);
             return account_write(*task, detail::file_write_at(file.get(), b, c, d));
         }
+        // RV64 pos_l already holds all 64 bits. The extra pos_h word is
+        // only significant on architectures with 32-bit syscall arguments.
+        case MINIOS_PROC_LINUX_PREADV_NUMBER: {
+            const auto file = detail::lookup(a);
+            return account_read(*task, detail::vector_io(file.get(), b, c, false, &d));
+        }
+        case MINIOS_PROC_LINUX_PWRITEV_NUMBER: {
+            const auto file = detail::lookup(a);
+            return account_write(*task, detail::vector_io(file.get(), b, c, true, &d));
+        }
         case MINIOS_PROC_LINUX_TIMERFD_CREATE_NUMBER: {
             return detail::timerfd_create_call(*task, a, b);
         }
@@ -5863,10 +5879,15 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return account_read(*task, detail::file_read(detail::lookup(a).get(), b, c, nullptr));
         }
         case MINIOS_PROC_LINUX_WRITE_NUMBER: {
-            return account_write(*task, detail::output(fd, b, c, false));
+            return account_write(*task, detail::output(fd, b, c));
+        }
+        case MINIOS_PROC_LINUX_READV_NUMBER: {
+            const auto file = detail::lookup(a);
+            return account_read(*task, detail::vector_io(file.get(), b, c, false));
         }
         case MINIOS_PROC_LINUX_WRITEV_NUMBER: {
-            return account_write(*task, detail::output(fd, b, c, true));
+            const auto file = detail::lookup(a);
+            return account_write(*task, detail::vector_io(file.get(), b, c, true));
         }
         case MINIOS_PROC_LINUX_SENDFILE_NUMBER: {
             const auto sink = detail::lookup(a);

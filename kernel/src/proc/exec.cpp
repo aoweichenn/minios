@@ -16,6 +16,7 @@
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
 #include <sched/sched.hpp>
+#include <sync/spinlock.hpp>
 
 namespace proc::elf {
 namespace {
@@ -559,7 +560,8 @@ public:
     void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count, const ExecArgs& args) {
         auto* const previous = task.mm;
         {
-            arch::IrqGuard guard;
+            // Procfs pins the published address space under the same lock.
+            sync::IrqLockGuard guard(task.state_lock);
             this->space_->cpu_mask.add(arch::current_cpu().cpu_index);
             task.mm = this->space_.release();
             arch::write_satp(mm::sv39::make_satp(task.mm->page_table));

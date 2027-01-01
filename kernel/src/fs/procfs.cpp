@@ -100,7 +100,9 @@ enum class ProcEntryKind : u8 {
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
-constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / 1024;
+constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
+constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
+constexpr u64 MINIOS_FS_PROCFS_PAGE_KIB = mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
 constexpr usize MINIOS_FS_PROCFS_FD_ENTRY_LIMIT = 128;
 constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
@@ -110,7 +112,6 @@ constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
 constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
 constexpr u64 MINIOS_FS_PROCFS_KEY_AUX_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
 constexpr u64 MINIOS_FS_PROCFS_TIME_NS_PER_HUNDREDTH = 10'000'000ULL;
-constexpr u64 MINIOS_FS_PROCFS_PAGE_BYTES = 4096ULL;
 struct Snapshot {
     char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
     usize size = 0;
@@ -178,7 +179,14 @@ struct StatusInfo {
     u32 seccomp = 0;
     u32 seccomp_filters = 0;
     arch::CpuMask cpus{};
+    mm::MappingStats memory{};
+    u64 rss_pages = 0;
+    u64 swap_pages = 0;
     u64 hugetlb_kib = 0;
+    u64 runtime_ticks = 0;
+    u64 start_tick = 0;
+    u32 last_cpu = 0;
+    i32 exit_code = 0;
     sched::ScheduleStats schedule{};
 };
 
@@ -227,18 +235,23 @@ void capture_signals(const sched::Task& task, StatusInfo& info, const proc::PidN
     }
 }
 
-void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespace* viewer_ns) {
+void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespace* viewer_ns, mm::MmStruct** space) {
     if (!task) {
         return;
     }
     info.present = true;
     info.cpus = proc::container::task_cpus(*task);
-    if (task->mm) {
-        info.hugetlb_kib = task->mm->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
-    }
-    memcpy(info.name, task->name, sizeof(info.name));
     {
         sync::IrqLockGuard guard(task->state_lock);
+        if (space) {
+            *space = task->mm;
+            mm::mm_get(*space);
+        }
+        memcpy(info.name, task->name, sizeof(info.name));
+        info.runtime_ticks = task->runtime_ticks;
+        info.start_tick = task->start_tick;
+        info.last_cpu = task->last_cpu;
+        info.exit_code = task->exit_code;
         info.state = task->state;
         info.schedule = task->schedule_stats;
         info.schedule.running_us = info.schedule.runtime_us(arch::timer::microseconds());
@@ -294,6 +307,7 @@ struct StatusSearch {
     const proc::PidNamespace* pid_ns = nullptr;
     sched::Task* task = nullptr;
     StatusInfo* info = nullptr;
+    mm::MmStruct** space = nullptr;
 };
 
 void find_status_task(sched::Task* task, void* raw) {
@@ -306,7 +320,11 @@ void find_status_task(sched::Task* task, void* raw) {
     }
     search.task = task;
     if (search.info) {
-        capture_status(task, *search.info, search.pid_ns);
+        capture_status(task, *search.info, search.pid_ns, search.space);
+    } else if (search.space) {
+        sync::IrqLockGuard guard(task->state_lock);
+        *search.space = task->mm;
+        mm::mm_get(*search.space);
     }
 }
 
@@ -320,19 +338,41 @@ bool status_task_exists(u32 pid) {
     return search.task != nullptr;
 }
 
+// Take the reference under the task registry and publication locks, but
+// acquire the address space lock only after both have been released.
+using AddressSpace = lib::ScopedOwner<mm::MmStruct, mm::mm_put>;
+AddressSpace pin_address_space(u32 pid, StatusInfo* info = nullptr) {
+    const auto* const viewer = sched::current();
+    if (!pid && viewer) {
+        pid = viewer->visible_pid();
+    }
+    mm::MmStruct* space = nullptr;
+    StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, info, &space};
+    sched::for_each_task(find_status_task, &search);
+    return AddressSpace(space);
+}
+
 void read_task_status(u32 pid, StatusInfo& info) {
+    const auto space = pin_address_space(pid, &info);
+    if (!space) {
+        return;
+    }
+    sync::IrqLockGuard guard(space->lock);
+    info.memory = space->mappings;
+    info.rss_pages = space->rss_pages;
+    info.swap_pages = space->swap_pages;
+    info.hugetlb_kib = space->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
+}
+
+usize render_schedstat(char* tmp, usize capacity, u32 pid) {
+    constexpr u64 MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US = 1000;
+    StatusInfo info{};
     const auto* const viewer = sched::current();
     if (!pid && viewer) {
         pid = viewer->visible_pid();
     }
     StatusSearch search{pid, viewer ? viewer->pid_ns : nullptr, nullptr, &info};
     sched::for_each_task(find_status_task, &search);
-}
-
-usize render_schedstat(char* tmp, usize capacity, u32 pid) {
-    constexpr u64 MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US = 1000;
-    StatusInfo info{};
-    read_task_status(pid, info);
     if (!info.present) {
         return 0;
     }
@@ -430,6 +470,20 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("Seccomp:\t%u\n", info.seccomp);
     append("Seccomp_filters:\t%u\n", info.seccomp_filters);
     append("Threads:\t%u\n", info.threads);
+    const auto& memory = info.memory;
+    const auto cached = memory.file_pages + memory.shmem_pages;
+    const auto anonymous = info.rss_pages >= cached ? info.rss_pages - cached : 0;
+    append("VmPeak:\t%lu kB\n", memory.peak_virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmSize:\t%lu kB\n", memory.virtual_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmHWM:\t%lu kB\n", memory.peak_rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmRSS:\t%lu kB\n", info.rss_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("RssAnon:\t%lu kB\n", anonymous * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("RssFile:\t%lu kB\n", memory.file_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("RssShmem:\t%lu kB\n", memory.shmem_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmData:\t%lu kB\n", memory.data_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmStk:\t%lu kB\n", memory.stack_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmExe:\t%lu kB\n", memory.text_pages * MINIOS_FS_PROCFS_PAGE_KIB);
+    append("VmSwap:\t%lu kB\n", info.swap_pages * MINIOS_FS_PROCFS_PAGE_KIB);
     append("HugetlbPages:\t%lu kB\n", info.hugetlb_kib);
     constexpr usize MINIOS_FS_PROCFS_CPU_HEX_BITS = 4;
     constexpr usize MINIOS_FS_PROCFS_CPU_GROUP_BITS = 32;
@@ -485,12 +539,12 @@ usize render_maps(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->mm) {
+    const auto space = pin_address_space(pid);
+    if (!space) {
         return 0;
     }
-    sync::IrqLockGuard guard(task->mm->lock);
-    for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
+    sync::IrqLockGuard guard(space->lock);
+    for (auto* node = space->vmas.next; node != &space->vmas; node = node->next) {
         auto* const area = lib::container_of(node, &mm::VmArea::link);
         char permissions[5] = {'-', '-', '-', '-', '\0'};
         if (area->flags & mm::MINIOS_MM_VMA_READ_MASK) {
@@ -614,19 +668,20 @@ usize render_wchan(char* tmp, usize capacity, u32 pid) {
 }
 
 usize render_statm(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task || !task->mm) {
+    const auto space = pin_address_space(pid);
+    if (!space) {
         return 0;
     }
-    u64 virtual_pages = 0;
+    mm::MappingStats memory{};
+    u64 resident = 0;
     {
-        sync::IrqLockGuard guard(task->mm->lock);
-        for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
-            const auto* const area = lib::container_of(node, &mm::VmArea::link);
-            virtual_pages += (area->end - area->start) / mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        }
+        sync::IrqLockGuard guard(space->lock);
+        memory = space->mappings;
+        resident = space->rss_pages;
     }
-    return lib::ksnprintf(tmp, capacity, "%lu %lu 0 0 0 0 0\n", virtual_pages, task->mm->rss_pages);
+    return lib::ksnprintf(tmp, capacity, "%lu %lu %lu %lu 0 %lu 0\n", memory.virtual_pages, resident,
+                          memory.file_pages + memory.shmem_pages, memory.text_pages,
+                          memory.data_pages + memory.stack_pages);
 }
 
 usize render_oom_score(char* tmp, usize capacity, u32 pid) {
@@ -646,23 +701,10 @@ usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
 }
 
 usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
+    StatusInfo info{};
+    read_task_status(pid, info);
+    if (!info.present) {
         return 0;
-    }
-    const auto* const process = task->process;
-    const auto* const viewer = sched::current();
-    const auto* const viewer_ns = viewer ? viewer->pid_ns : nullptr;
-    u32 pgid = 0;
-    u32 sid = 0;
-    if (process) {
-        sync::IrqLockGuard guard(process->job_lock);
-        pgid = process->pgid.visible(viewer_ns);
-        sid = process->sid.visible(viewer_ns);
-    }
-    auto threads = 1U;
-    if (process && process->owner) {
-        threads = process->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) + 1;
     }
     usize used = 0;
     auto append = [&](const char* format, const auto&... values) {
@@ -675,43 +717,31 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
             used = capacity - 1;
         }
     };
-    u64 virtual_pages = 0;
-    u64 rss_pages = 0;
-    if (task->mm) {
-        sync::IrqLockGuard guard(task->mm->lock);
-        for (auto* node = task->mm->vmas.next; node != &task->mm->vmas; node = node->next) {
-            const auto* const area = lib::container_of(node, &mm::VmArea::link);
-            virtual_pages += (area->end - area->start) / mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        }
-        rss_pages = task->mm->rss_pages;
-    }
-    const auto blocked = task->signals ? task->signals->signal_mask.load() : 0;
-    const auto pid_in_view = proc::container::pid_in_namespace(*task, viewer_ns);
-    const auto ppid_in_view = task_parent_pid(task, viewer_ns);
-    append("%u (%s) %c %u %u %u ", pid_in_view, task->name, task_state_char(task->state), ppid_in_view, pgid, sid);
+    append("%u (%s) %c %u %u %u ", info.pid, info.name, task_state_char(info.state), info.ppid, info.namespace_pgids[0],
+           info.namespace_sids[0]);
     for (u32 field = 7; field <= 52; ++field) {
         if (field == 8) {
             append("%s", "-1");
         } else if (field == 14) {
-            append("%lu", task->runtime_ticks);
+            append("%lu", info.runtime_ticks);
         } else if (field == 18) {
             append("%s", "20");
         } else if (field == 20) {
-            append("%u", threads);
+            append("%u", info.threads);
         } else if (field == 22) {
-            append("%lu", task->start_tick);
+            append("%lu", info.start_tick);
         } else if (field == 23) {
-            append("%lu", virtual_pages * MINIOS_FS_PROCFS_PAGE_BYTES);
+            append("%lu", info.memory.virtual_pages * mm::MINIOS_MM_PAGE_SIZE_BYTES);
         } else if (field == 24) {
-            append("%lu", rss_pages);
+            append("%lu", info.rss_pages);
         } else if (field == 25) {
             append("%lu", ~0ULL);
         } else if (field == 32) {
-            append("%lu", blocked);
+            append("%lu", info.blocked);
         } else if (field == 39) {
-            append("%u", task->last_cpu);
-        } else if (field == 52 && task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
-            append("%d", task->exit_code >= 0 ? (task->exit_code & 0xff) << 8 : -task->exit_code);
+            append("%u", info.last_cpu);
+        } else if (field == 52 && info.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
+            append("%d", info.exit_code >= 0 ? (info.exit_code & 0xff) << 8 : -info.exit_code);
         } else {
             append("%s", "0");
         }

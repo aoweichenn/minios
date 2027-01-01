@@ -92,7 +92,7 @@ paddr_t install_zero_page(mm::MmStruct* mm, vaddr_t va, u64 flags) {
     }
     // Only newly installed pages count. Overlapping segment bytes can
     // reuse an existing page without publishing a second reverse mapping.
-    ++mm->rss_pages;
+    mm->add_resident_pages(1);
     return pa;
 }
 bool map_segment_page(mm::MmStruct* mm, const u8* elf_data, const Elf64Phdr& segment, vaddr_t va, u64 pte_flags,
@@ -128,7 +128,8 @@ bool map_segment_page(mm::MmStruct* mm, const u8* elf_data, const Elf64Phdr& seg
 bool map_initial_stack(mm::MmStruct* mm) {
     vaddr_t stack_bottom = mm::MINIOS_MM_USER_STACK_TOP - mm::MINIOS_MM_USER_STACK_BYTES;
     if (!mm::mm_add_vma(mm, stack_bottom, mm::MINIOS_MM_USER_STACK_TOP,
-                        mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK | mm::MINIOS_MM_VMA_ANON_MASK)) {
+                        mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK | mm::MINIOS_MM_VMA_ANON_MASK |
+                            mm::MINIOS_MM_VMA_STACK_MASK)) {
         return false;
     }
     for (usize i = 1; i <= MINIOS_PROC_ELF_STACK_INITIAL_PAGES; ++i) {

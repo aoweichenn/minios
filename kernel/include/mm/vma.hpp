@@ -38,6 +38,8 @@ constexpr u32 MINIOS_MM_VMA_READONLY_SHARED_MASK = 1U << 7;  // File access ceil
 constexpr u32 MINIOS_MM_VMA_FILE_MASK = 1U << 6;             // File-backed Page Cache zero-copy mmap
 constexpr u32 MINIOS_MM_VMA_GROWSDOWN_MASK = 1U << 8;        // Linux MAP_GROWSDOWN 自动向下扩张
 constexpr u32 MINIOS_MM_VMA_HUGETLB_MASK = 1U << 9;          // Explicit pages never fall back to base pages.
+constexpr u32 MINIOS_MM_VMA_SHMEM_MASK = 1U << 10;           // tmpfs page-cache mappings, including SysV shmem.
+constexpr u32 MINIOS_MM_VMA_STACK_MASK = 1U << 11;           // Initial ELF stack, preserved across splits.
 constexpr usize MINIOS_MM_VMA_ANON_NAME_BYTES = 80;          // 含结尾零字节，Linux ANON_VMA_NAME_MAX_LEN
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_EBADF_CODE = -9;
 constexpr i64 MINIOS_MM_VMA_ANON_NAME_ENOMEM_CODE = -12;
@@ -94,6 +96,27 @@ using VmaIndex = lib::RbTree<VmArea, &VmArea::rb_node, VmaIndexKey>;
 }  // namespace detail
 #endif
 
+// Counts 4 KiB mappings, including distinct aliases of the same frame.
+// Protected by MmStruct::lock after publication. Splits and merges preserve
+// totals. Only committed mappings and resident pages affect high water marks.
+struct MappingStats {
+    u64 virtual_pages = 0;
+    u64 peak_virtual_pages = 0;
+    u64 peak_rss_pages = 0;
+    u64 data_pages = 0;
+    u64 stack_pages = 0;
+    u64 text_pages = 0;
+    u64 file_pages = 0;
+    u64 shmem_pages = 0;
+
+    // Constant time, no allocation. Removes require a previously accounted
+    // range with matching flags. Call once per change of address coverage.
+    void change_range(u32 flags, usize bytes, bool added);
+    [[nodiscard]] u64& cache_pages(u32 flags) {
+        return (flags & MINIOS_MM_VMA_SHMEM_MASK) ? this->shmem_pages : this->file_pages;
+    }
+};
+
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
 struct MmStruct {
     // 多个非线程进程可通过 CLONE_VM 共享地址空间，最后一个引用释放页表。
@@ -124,6 +147,14 @@ struct MmStruct {
     // Per-process RSS & Deep-MM telemetry counters
     proc::Cgroup* group = nullptr;  // 持有引用，按驻留映射计费，换出后归还。
     u64 rss_pages = 0;
+    MappingStats mappings{};
+    // Called with the address space locked or before its initial publication.
+    void add_resident_pages(u64 pages) {
+        this->rss_pages += pages;
+        if (this->rss_pages > this->mappings.peak_rss_pages) {
+            this->mappings.peak_rss_pages = this->rss_pages;
+        }
+    }
     // Mapped explicit 2 MiB leaves; procfs reads this without taking the VMA lock.
     lib::Atomic<u64> hugetlb_pages{0};
     u64 swap_pages = 0;

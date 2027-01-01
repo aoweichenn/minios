@@ -16,6 +16,31 @@
 #include <proc/container.hpp>
 
 namespace mm {
+void MappingStats::change_range(u32 flags, usize bytes, bool added) {
+    const auto pages = bytes >> MINIOS_MM_PAGE_OFFSET_BITS;
+    const auto change = [&](u64& total) {
+        if (added) {
+            total += pages;
+        } else {
+            KASSERT(total >= pages, "mapping count underflow");
+            total -= pages;
+        }
+    };
+    change(this->virtual_pages);
+    if (this->virtual_pages > this->peak_virtual_pages) {
+        this->peak_virtual_pages = this->virtual_pages;
+    }
+    if (flags & (MINIOS_MM_VMA_STACK_MASK | MINIOS_MM_VMA_GROWSDOWN_MASK)) {
+        change(this->stack_pages);
+    } else if ((flags & MINIOS_MM_VMA_WRITE_MASK) && !(flags & MINIOS_MM_VMA_SHARED_MASK)) {
+        change(this->data_pages);
+    } else if ((flags & MINIOS_MM_VMA_EXEC_MASK) && !(flags & (MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_FILE_MASK))) {
+        // ELF load segments are installed directly, unlike the anonymous
+        // signal trampoline and later mmap() regions.
+        change(this->text_pages);
+    }
+}
+
 MappedInode::MappedInode(fs::Inode* inode) : inode_(inode) {
     fs::inode_get_ref(this->inode_);
 }
@@ -200,6 +225,9 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         dst->brk_start = src->brk_start;
         dst->brk = src->brk;
         dst->rss_pages = src->rss_pages;
+        dst->mappings = src->mappings;
+        dst->mappings.peak_virtual_pages = dst->mappings.virtual_pages;
+        dst->mappings.peak_rss_pages = dst->rss_pages;
         dst->hugetlb_pages.store(src->hugetlb_pages.load());
         dst->swap_pages = src->swap_pages;
         const auto charged = bind_memory_group(dst.get(), src->group);
@@ -542,6 +570,7 @@ vaddr_t insert_locked(MmStruct* mm, const VmArea& area, vaddr_t hint, usize byte
     node->start = start;
     node->end = start + bytes;
     pos->push_back(&node->link);
+    mm->mappings.change_range(area.flags, bytes, true);
 #ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
     const auto index_active = !mm->vma_index.empty();
 #endif
@@ -650,6 +679,13 @@ void unmap_range_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
                 }
                 buddy::put_huge_page(pa);
             } else {
+                if (buddy::pa_to_page(pa)->flags & MINIOS_MM_PAGE_CACHE_MASK) {
+                    const auto* const area = mm_find_vma(mm, va);
+                    KASSERT(area, "cache page without a mapping");
+                    auto& cached = mm->mappings.cache_pages(area->flags);
+                    KASSERT(cached, "cache mapping count underflow");
+                    --cached;
+                }
                 vmscan::rmap_remove(pa, mm, va);
                 buddy::put_page(pa);
             }
@@ -755,11 +791,14 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     }
     detail::discard_hugetlb_locked(*mm, start, end);
     unmap_range_locked(mm, start, end);
+    // Looking up cache pages during unmap may have rebuilt the index.
+    clear_index(*mm);
     auto* cur = mm->vmas.next;
     while (cur != &mm->vmas) {
         auto* const vma = area_of(cur);
         cur = cur->next;
         if (vma->start >= start && vma->end <= end) {
+            mm->mappings.change_range(vma->flags, vma->end - vma->start, false);
             vma->link.unlink();
             delete vma;
         }
@@ -916,6 +955,7 @@ VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va) {
             }
         }
         clear_index(*mm);
+        mm->mappings.change_range(candidate->flags, candidate->start - page_va, true);
         candidate->start = page_va;
         return candidate;
     }
@@ -1207,6 +1247,10 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     VmArea area{};
     area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_FILE_MASK |
                  (shared ? MINIOS_MM_VMA_SHARED_MASK : 0U);
+    constexpr char MINIOS_MM_VMA_SHMEM_TYPE[] = "tmpfs";
+    if (ino->sb && !strcmp(ino->sb->fs_type, MINIOS_MM_VMA_SHMEM_TYPE)) {
+        area.flags |= MINIOS_MM_VMA_SHMEM_MASK;
+    }
     if (readonly_shared) {
         area.flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
     }
@@ -1240,6 +1284,7 @@ vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool rese
     area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_ANON_MASK | MINIOS_MM_VMA_HUGETLB_MASK;
     const auto bytes = align_down_mega(length + MINIOS_MM_VMA_HUGETLB_BYTES - 1);
     sync::IrqLockGuard guard(space.lock);
+    const auto previous_peak = space.mappings.peak_virtual_pages;
     const auto start = insert_locked(&space, area, 0, bytes, MINIOS_MM_VMA_HUGETLB_BYTES, MINIOS_MM_VMA_MAP_END);
     if (!start || !reserve) {
         return start;
@@ -1250,6 +1295,7 @@ vaddr_t mm_mmap_hugetlb(MmStruct& space, usize length, u32 prot_flags, bool rese
         // allocate split descriptors or encounter a partially mapped leaf.
         const auto removed = erase_locked(&space, start, start + bytes);
         KASSERT(removed, "hugetlb reservation rollback failed");
+        space.mappings.peak_virtual_pages = previous_peak;
         return 0;
     }
     return start;
@@ -1291,7 +1337,9 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot) {
     for (auto* cur = mm->vmas.next; cur != &mm->vmas; cur = cur->next) {
         auto* const area = area_of(cur);
         if (area->start >= start && area->end <= end) {
+            mm->mappings.change_range(area->flags, area->end - area->start, false);
             area->flags = (area->flags & ~MINIOS_MM_VMA_PERMISSION_MASK) | prot;
+            mm->mappings.change_range(area->flags, area->end - area->start, true);
         }
     }
     merge_neighbors(mm);

@@ -200,6 +200,8 @@ void test_sparse_8mib() {
     KASSERT(area->start == base, "sparse 8 MiB VMA start");
     KASSERT(area->end == base + MINIOS_PROC_TEST_SPARSE8_BYTES, "sparse 8 MiB VMA end");
     KASSERT(space->rss_pages == 0, "sparse 8 MiB eager data allocation");
+    KASSERT(space->mappings.virtual_pages == MINIOS_PROC_TEST_SPARSE8_PAGES, "sparse virtual pages");
+    KASSERT(space->mappings.data_pages == MINIOS_PROC_TEST_SPARSE8_PAGES, "sparse writable pages");
     const auto tables_before = count_user_page_tables(space->page_table);
     KASSERT(tables_before == 1, "sparse 8 MiB eager page tables");
     const vaddr_t probes[] = {base, base + MINIOS_PROC_TEST_SPARSE8_BYTES / 2,
@@ -214,6 +216,9 @@ void test_sparse_8mib() {
     KASSERT(mm::mm_munmap(space, base, MINIOS_PROC_TEST_SPARSE8_BYTES), "sparse 8 MiB unmap");
     const auto tables_unmapped = count_user_page_tables(space->page_table);
     KASSERT(space->rss_pages == 0, "sparse 8 MiB data pages after unmap");
+    KASSERT(!space->mappings.virtual_pages && !space->mappings.data_pages, "sparse mapping counters after unmap");
+    KASSERT(space->mappings.peak_virtual_pages == MINIOS_PROC_TEST_SPARSE8_PAGES, "sparse virtual peak");
+    KASSERT(space->mappings.peak_rss_pages == sizeof(probes) / sizeof(probes[0]), "sparse RSS peak");
     KASSERT(mm::sv39::next_populated(space->page_table, base, base + MINIOS_PROC_TEST_SPARSE8_BYTES) ==
                 base + MINIOS_PROC_TEST_SPARSE8_BYTES,
             "sparse 8 MiB translation after unmap");

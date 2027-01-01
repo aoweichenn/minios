@@ -55,7 +55,7 @@ public:
     }
     explicit operator bool() const { return this->reserved_; }
     void commit() {
-        this->space_.rss_pages += this->pages_;
+        this->space_.add_resident_pages(this->pages_);
         this->reserved_ = false;
     }
 
@@ -136,6 +136,7 @@ bool install_file_page_locked(MmStruct* mm, vaddr_t va, const FileMapping& mappi
         return false;
     }
     charge.commit();
+    ++mm->mappings.cache_pages(mapping.flags);
     if (write) {
         fs::page_cache::mark_dirty(page);
     }
@@ -317,6 +318,13 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
             return false;
         }
         *pte = sv39::pa_to_pte(new_pa, new_flags);
+        if (old_page->flags & MINIOS_MM_PAGE_CACHE_MASK) {
+            const auto* const area = mm_find_vma(mm, page_va);
+            KASSERT(area, "private cache page without a mapping");
+            auto& cached = mm->mappings.cache_pages(area->flags);
+            KASSERT(cached, "private cache mapping count underflow");
+            --cached;
+        }
         vmscan::rmap_remove(old_pa, mm, page_va);
         arch::smp::tlb_shootdown_mask(mm->cpu_mask, page_va, MINIOS_MM_PAGE_SIZE_BYTES);
         buddy::put_page(old_pa);

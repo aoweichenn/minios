@@ -10264,7 +10264,84 @@ bool procinfo_schedule_views(uint32_t pid) {
     return true;
 }
 
+struct ProcMemory {
+    uint64_t size = 0;
+    uint64_t peak = 0;
+    uint64_t rss = 0;
+    uint64_t high_water = 0;
+    uint64_t anonymous = 0;
+    uint64_t file = 0;
+    uint64_t shmem = 0;
+    uint64_t data = 0;
+    uint64_t stack = 0;
+    uint64_t executable = 0;
+    uint64_t swap = 0;
+};
+
+bool proc_memory_snapshot(ProcMemory& memory) {
+    constexpr size_t MINIOS_LAB_FS_MEMORY_STATUS_BYTES = 4096;
+    constexpr size_t MINIOS_LAB_FS_MEMORY_FIELD_BYTES = 48;
+    constexpr char MINIOS_LAB_FS_MEMORY_UNITS[] = " kB";
+    constexpr char MINIOS_LAB_FS_MEMORY_STATUS_PATH[] = "/proc/self/status";
+    char text[MINIOS_LAB_FS_MEMORY_STATUS_BYTES]{};
+    size_t length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_MEMORY_STATUS_PATH, text, sizeof(text), length)) {
+        return false;
+    }
+    struct Field {
+        const char* key;
+        uint64_t* value;
+    };
+    const Field fields[] = {{"VmSize:", &memory.size},      {"VmPeak:", &memory.peak},       {"VmRSS:", &memory.rss},
+                            {"VmHWM:", &memory.high_water}, {"RssAnon:", &memory.anonymous}, {"RssFile:", &memory.file},
+                            {"RssShmem:", &memory.shmem},   {"VmData:", &memory.data},       {"VmStk:", &memory.stack},
+                            {"VmExe:", &memory.executable}, {"VmSwap:", &memory.swap}};
+    for (const auto& field : fields) {
+        char value[MINIOS_LAB_FS_MEMORY_FIELD_BYTES]{};
+        if (!status_line(text, field.key, value, sizeof(value))) {
+            return false;
+        }
+        auto* const suffix = strstr(value, MINIOS_LAB_FS_MEMORY_UNITS);
+        if (!suffix || strcmp(suffix, MINIOS_LAB_FS_MEMORY_UNITS)) {
+            return false;
+        }
+        *suffix = 0;
+        if (!parse_status_numbers(value, field.value, 1)) {
+            return false;
+        }
+    }
+    if (memory.peak < memory.size || memory.high_water < memory.rss) {
+        return false;
+    }
+    return memory.rss == memory.anonymous + memory.file + memory.shmem;
+}
+
+bool proc_memory_matches(const ProcMemory& memory, const uint64_t* fields) {
+    constexpr uint64_t MINIOS_LAB_FS_MEMORY_PAGE_KIB = 4;
+    constexpr size_t MINIOS_LAB_FS_MEMORY_SHARED_INDEX = 2;
+    constexpr size_t MINIOS_LAB_FS_MEMORY_TEXT_INDEX = 3;
+    constexpr size_t MINIOS_LAB_FS_MEMORY_DATA_INDEX = 5;
+    if (fields[0] * MINIOS_LAB_FS_MEMORY_PAGE_KIB != memory.size ||
+        fields[1] * MINIOS_LAB_FS_MEMORY_PAGE_KIB != memory.rss) {
+        return false;
+    }
+    if (fields[MINIOS_LAB_FS_MEMORY_SHARED_INDEX] * MINIOS_LAB_FS_MEMORY_PAGE_KIB != memory.file + memory.shmem) {
+        return false;
+    }
+    if (fields[MINIOS_LAB_FS_MEMORY_TEXT_INDEX] * MINIOS_LAB_FS_MEMORY_PAGE_KIB != memory.executable) {
+        return false;
+    }
+    return fields[MINIOS_LAB_FS_MEMORY_DATA_INDEX] * MINIOS_LAB_FS_MEMORY_PAGE_KIB == memory.data + memory.stack;
+}
+
 int32_t procinfo_memory_views() {
+    constexpr int32_t MINIOS_LAB_FS_MEMORY_STATUS_ERROR = 31;
+    constexpr int32_t MINIOS_LAB_FS_MEMORY_PEAK_ERROR = 32;
+    const auto minios = running_minios();
+    ProcMemory initial{};
+    if (!proc_memory_snapshot(initial)) {
+        return MINIOS_LAB_FS_MEMORY_STATUS_ERROR;
+    }
     char text[256]{};
     size_t length = 0;
     if (!read_status_text("/proc/self/statm", text, sizeof(text), length)) {
@@ -10299,7 +10376,24 @@ int32_t procinfo_memory_views() {
         munmap(mapped, MINIOS_LAB_FS_PROC_GROW_BYTES);
         return 6;
     }
+    ProcMemory current{};
+    const auto snapshot = proc_memory_snapshot(current);
     munmap(mapped, MINIOS_LAB_FS_PROC_GROW_BYTES);
+    if (!snapshot || current.size <= initial.size) {
+        return MINIOS_LAB_FS_MEMORY_STATUS_ERROR;
+    }
+    if (minios) {
+        if (!proc_memory_matches(current, grown) || current.anonymous <= initial.anonymous) {
+            return MINIOS_LAB_FS_MEMORY_STATUS_ERROR;
+        }
+        ProcMemory released{};
+        if (!proc_memory_snapshot(released) || released.size != initial.size) {
+            return MINIOS_LAB_FS_MEMORY_STATUS_ERROR;
+        }
+        if (released.high_water < current.rss || released.peak < current.size) {
+            return MINIOS_LAB_FS_MEMORY_PEAK_ERROR;
+        }
+    }
     if (grown[0] < fields[0] + 2) {
         return 7;
     }

@@ -402,6 +402,7 @@ __attribute__((noinline)) void check_mixed_reclaim(proc::Cgroup& parent, MmStruc
     KASSERT(cache->memory_low_pages, "protect: cache page has no owner");
     KASSERT(vmscan::reclaim_cgroup_pages(&parent, 1) == 1, "protect: unprotected page unavailable");
     KASSERT(space.swap_pages == 1 && !inode.cached_pages.empty(), "protect: low cache evicted before unprotected RSS");
+    KASSERT(space.mappings.peak_rss_pages > space.rss_pages, "swap must preserve the RSS high water mark");
     KASSERT(cache->memory_low_events == 0, "protect: premature low event");
     cache->memory_min_pages = cache->memory_low_pages;
     KASSERT(!vmscan::reclaim_cgroup_pages(&parent, 1), "protect: minimum cache evicted");
@@ -520,6 +521,10 @@ void check_inherited_mappings(MmStruct* fmm, vaddr_t shared_va, paddr_t shared_p
     KASSERT(read_only, "read-only private mapping");
     auto* const child = mm_clone_cow(fmm);
     KASSERT(child, "file mapping fork");
+    KASSERT(child->mappings.peak_rss_pages == child->rss_pages, "fork RSS peak");
+    KASSERT(child->mappings.peak_virtual_pages == child->mappings.virtual_pages, "fork virtual peak");
+    KASSERT(child->mappings.shmem_pages == fmm->mappings.shmem_pages, "fork cached pages");
+    KASSERT(!child->mappings.data_pages, "read-only and shared mappings counted as writable private data");
     paddr_t child_pa = 0;
     u64 child_flags = 0;
     const auto inherited = sv39::translate(child->page_table, shared_va, child_pa, &child_flags);
@@ -528,6 +533,7 @@ void check_inherited_mappings(MmStruct* fmm, vaddr_t shared_va, paddr_t shared_p
     const auto writable =
         mm_mprotect(child, priv_va, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
     KASSERT(writable, "child private mapping: writable");
+    KASSERT(child->mappings.data_pages == 1 && !fmm->mappings.data_pages, "mprotect changed parent accounting");
     const auto copied = do_page_fault(child, priv_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(copied, "child private mapping: copied");
     const auto mapped = sv39::translate(child->page_table, priv_va, child_pa);
@@ -619,9 +625,13 @@ void check_file_mappings() {
     const auto private_mapped = sv39::translate(fmm->page_table, priv_va, priv_ro_pa);
     KASSERT(private_mapped, "deep-mm: private read translate failed");
     KASSERT(priv_ro_pa == shared_pa, "deep-mm: MAP_PRIVATE read should share Page Cache zero-copy!");
+    constexpr u64 MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT = 2;
+    KASSERT(fmm->mappings.shmem_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT, "tmpfs aliases counted per mapping");
 
     const auto private_copied = do_page_fault(fmm, priv_va, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE);
     KASSERT(private_copied, "deep-mm: private file COW write fault failed");
+    KASSERT(fmm->mappings.shmem_pages == 1 && fmm->rss_pages == MINIOS_TESTS_RECLAIM_FILE_ALIAS_COUNT,
+            "private COW must move one cached page to anonymous RSS");
     paddr_t priv_rw_pa = 0;
     const auto copy_mapped = sv39::translate(fmm->page_table, priv_va, priv_rw_pa);
     KASSERT(copy_mapped, "deep-mm: private write translate failed");
@@ -675,6 +685,7 @@ void check_file_mappings() {
     KASSERT(trimmed, "truncate mapped file");
     const auto stale = sv39::translate(fmm->page_table, shared_va, shared_pa);
     KASSERT(!stale, "truncate retained stale shared PTE");
+    KASSERT(!fmm->mappings.shmem_pages && fmm->rss_pages == 1, "truncate must retain only private RSS");
     const auto beyond = do_page_fault(fmm, shared_va, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(!beyond, "mapped fault beyond EOF");
     const auto removed = fs::unlink(fpath);

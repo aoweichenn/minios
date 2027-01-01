@@ -87,8 +87,45 @@ struct Process;
 struct ThreadSignals;
 using ThreadEntryFn = void (*)(void* arg);
 
-// Process / Kernel-Thread Control Block (analogous to Linux `struct
-// task_struct`)
+// Per-thread accounting, protected by Task::state_lock. Caller supplies
+// monotonic timestamps. A yield that resumes the same task is not a switch.
+struct ScheduleStats {
+    u64 running_us = 0;
+    u64 waiting_us = 0;
+    u64 dispatches = 0;
+    u64 voluntary = 0;
+    u64 involuntary = 0;
+    u64 entered_us = 0;
+    bool running = false;
+
+    void enter(u64 now_us, u64 ready_us) {
+        if (ready_us && now_us > ready_us) {
+            this->waiting_us += now_us - ready_us;
+        }
+        this->entered_us = now_us;
+        this->running = true;
+        ++this->dispatches;
+    }
+
+    [[nodiscard]] u64 runtime_us(u64 now_us) const {
+        if (this->running && now_us > this->entered_us) {
+            return this->running_us + (now_us - this->entered_us);
+        }
+        return this->running_us;
+    }
+
+    void leave(u64 now_us, bool runnable) {
+        this->running_us = this->runtime_us(now_us);
+        this->running = false;
+        if (runnable) {
+            ++this->involuntary;
+        } else {
+            ++this->voluntary;
+        }
+    }
+};
+
+// Process / Kernel-Thread Control Block (analogous to Linux `struct task_struct`)
 struct Task {
     u32 pid = 0;
     u32 ppid = 0;
@@ -120,7 +157,8 @@ struct Task {
     u64 runtime_ticks = 0;
     u64 start_tick = 0;
     u64 wake_tick = 0;
-    u64 psi_ready_since_us = 0;          // 进入运行队列时的单调时间，用于 CPU PSI some 统计。
+    u64 psi_ready_since_us = 0;  // 进入运行队列时的单调时间，用于 CPU PSI some 统计。
+    ScheduleStats schedule_stats{};
     const char* wait_channel = nullptr;  // 当前睡眠等待通道（由 state_lock 保护）。
 
     // Context & kernel stack

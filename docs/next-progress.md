@@ -4,6 +4,10 @@
 
 ## 已开发，待统一验证
 
+### 每线程调度统计
+
+`sched.cpp` 在实际切换的边界累计运行时间、排队时间、调入次数和两类切出次数。`/proc/<pid>/schedstat` 以及对应的 `task/<tid>/schedstat` 输出运行纳秒、等待纳秒和调入次数。`status` 增加 `voluntary_ctxt_switches` 与 `nonvoluntary_ctxt_switches`。`procinfo` 新增目录、字段格式和计数单调性用例；`scripts/test_fair.py` 使用给定时间戳区分阻塞、排队和运行。尚未运行。
+
 ### 独占 CPU 与分区根（待验证）
 
 `kernel/src/proc/cpuset.cpp` 处理兄弟组独占请求冲突、分区根分配和撤销、隔离列表与跨普通成员的远端分区。配置变更后在层级锁内重算分配，解锁后刷新已发布任务的可运行集合。普通任务不能使用分区已取走的 CPU。隔离分区保留允许范围内的首选核，不参与跨核窃取。

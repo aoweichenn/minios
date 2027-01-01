@@ -554,6 +554,12 @@ void schedule_irqoff(bool prev_stays_runnable) {
         arch::cpu_relax();
     }
 
+    u64 switched_us = 0;
+    {
+        sync::IrqLockGuard g(prev->state_lock);
+        switched_us = arch::timer::microseconds();
+        prev->schedule_stats.leave(switched_us, prev_stays_runnable);
+    }
     u64 ready_since_us = 0;
     {
         sync::IrqLockGuard g(next->state_lock);
@@ -563,14 +569,12 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next->last_cpu = cpu;
         ready_since_us = next->psi_ready_since_us;
         next->psi_ready_since_us = 0;
+        next->schedule_stats.enter(switched_us, ready_since_us);
     }
     next->slice_remaining = next->slice_ticks;
-    if (ready_since_us) {
-        const auto now_us = arch::timer::microseconds();
-        if (now_us > ready_since_us) {
-            proc::container::cgroup_note_pressure(*next, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
-                                                  now_us - ready_since_us, 0);
-        }
+    if (ready_since_us && switched_us > ready_since_us) {
+        proc::container::cgroup_note_pressure(*next, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
+                                              switched_us - ready_since_us, 0);
     }
 
     if (prev->is_idle != next->is_idle) {
@@ -613,6 +617,7 @@ void secondary_sched_loop(u64 cpu_index) {
     idle->last_cpu = static_cast<u32>(cpu_index);
     idle->kstack_top = pcpu.boot_stack_top;
     idle->on_cpu.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    idle->schedule_stats.enter(arch::timer::microseconds(), 0);
 
     rq.idle_task = idle;
     pcpu.current_task = idle;
@@ -756,6 +761,7 @@ void init() {
     init_task->weight.store(MINIOS_SCHED_TASK_NICE0_WEIGHT);
     init_task->kstack_top = pcpu.boot_stack_top;
     init_task->on_cpu.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    init_task->schedule_stats.enter(arch::timer::microseconds(), 0);
     init_task->rq_link.init();
     init_task->all_link.init();
     init_task->sleep_link.init();

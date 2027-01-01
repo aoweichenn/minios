@@ -10150,6 +10150,56 @@ int32_t procinfo_auxv() {
     return 0;
 }
 
+bool procinfo_schedule_views(uint32_t pid) {
+    constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT = 3;
+    constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_BUFFER_BYTES = 4096;
+    constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_PATH_BYTES = 96;
+    constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_COUNTER_BYTES = 32;
+    constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_RUN_INDEX = 2;
+    constexpr char MINIOS_LAB_FS_SCHEDSTAT_KEYS[][MINIOS_LAB_FS_SCHEDSTAT_COUNTER_BYTES] = {
+        "voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"};
+    char text[MINIOS_LAB_FS_SCHEDSTAT_BUFFER_BYTES]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/status", text, sizeof(text), length)) {
+        return false;
+    }
+    for (const auto& key : MINIOS_LAB_FS_SCHEDSTAT_KEYS) {
+        char value[MINIOS_LAB_FS_SCHEDSTAT_COUNTER_BYTES]{};
+        uint64_t parsed = 0;
+        if (!status_line(text, key, value, sizeof(value)) || !parse_decimal_fields(value, &parsed, 1)) {
+            return false;
+        }
+    }
+    // Distribution kernels can omit schedstat at build time.
+    if (!directory_has_entry("/proc/self", "schedstat")) {
+        return !running_minios();
+    }
+    uint64_t first[MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT]{};
+    uint64_t second[MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT]{};
+    if (!read_status_text("/proc/self/schedstat", text, sizeof(text), length) ||
+        !parse_decimal_fields(text, first, MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT)) {
+        return false;
+    }
+    sched_yield();
+    char path[MINIOS_LAB_FS_SCHEDSTAT_PATH_BYTES]{};
+    if (!format_pid_task_subpath(path, sizeof(path), pid, pid, "/schedstat")) {
+        return false;
+    }
+    if (!read_status_text(path, text, sizeof(text), length) ||
+        !parse_decimal_fields(text, second, MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT)) {
+        return false;
+    }
+    for (size_t index = 0; index < MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT; ++index) {
+        if (second[index] < first[index]) {
+            return false;
+        }
+    }
+    if (running_minios()) {
+        return second[0] > 0 && second[MINIOS_LAB_FS_SCHEDSTAT_RUN_INDEX] > 0;
+    }
+    return true;
+}
+
 int32_t procinfo_memory_views() {
     char text[256]{};
     size_t length = 0;
@@ -17119,6 +17169,11 @@ int32_t procinfo() {
     if (!directory_has_entry("/proc/self", "statm")) {
         umask(saved_mask);
         return 121;
+    }
+    if (!procinfo_schedule_views(static_cast<uint32_t>(pid))) {
+        constexpr int32_t MINIOS_LAB_FS_PROCINFO_SCHEDSTAT_FAILURE = 147;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_SCHEDSTAT_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);

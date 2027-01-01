@@ -4,6 +4,31 @@ from host_cpp import run_cpp
 
 
 class QueueTests(unittest.TestCase):
+    def test_per_thread_dispatch_and_sleep_accounting(self):
+        run_cpp(r"""
+#include <assert.h>
+#include <sched/task.hpp>
+
+int main() {
+    constexpr u64 MINIOS_TEST_SCHED_QUANTUM_US = 10;
+    const auto tick = MINIOS_TEST_SCHED_QUANTUM_US;
+    sched::ScheduleStats stats{};
+    stats.enter(tick, 1);
+    assert(stats.dispatches == 1 && stats.waiting_us == tick - 1);
+    assert(stats.runtime_us(tick + 1) == 1);
+    stats.leave(tick + tick, false);
+    assert(stats.voluntary == 1 && !stats.involuntary);
+    const auto wake = tick + tick + tick;
+    assert(stats.runtime_us(wake) == tick);
+    stats.enter(wake + 1, wake);
+    assert(stats.waiting_us == tick);
+    stats.leave(wake + tick, true);
+    assert(stats.voluntary == 1 && stats.involuntary == 1);
+    assert(stats.dispatches == stats.voluntary + stats.involuntary);
+    assert(stats.running_us == tick + tick - 1);
+}
+""")
+
     def test_eligibility_deadline_steal_and_reentry(self):
         run_cpp(r"""
 #include <assert.h>

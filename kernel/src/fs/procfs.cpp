@@ -95,7 +95,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_NET_DIR_KIND = 64,
     MINIOS_FS_PROCFS_XFRM_STATE_KIND = 65,
     MINIOS_FS_PROCFS_SYS_YAMA_DIR_KIND = 66,
-    MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND = 67
+    MINIOS_FS_PROCFS_YAMA_PTRACE_SCOPE_KIND = 67,
+    MINIOS_FS_PROCFS_SCHEDSTAT_KIND = 68,
 };
 
 constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
@@ -165,6 +166,7 @@ struct StatusInfo {
     u32 seccomp_filters = 0;
     arch::CpuMask cpus{};
     u64 hugetlb_kib = 0;
+    sched::ScheduleStats schedule{};
 };
 
 u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns) {
@@ -194,7 +196,13 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         info.hugetlb_kib = task->mm->hugetlb_pages.load() * MINIOS_FS_PROCFS_HUGETLB_KIB;
     }
     memcpy(info.name, task->name, sizeof(info.name));
-    info.state = task->state;
+    {
+        sync::IrqLockGuard guard(task->state_lock);
+        info.state = task->state;
+        info.schedule = task->schedule_stats;
+        info.schedule.running_us = info.schedule.runtime_us(arch::timer::microseconds());
+        info.schedule.running = false;
+    }
     info.pid = proc::container::pid_in_namespace(*task, viewer_ns);
     info.tgid = proc::container::pid_in_namespace(task->group_leader(), viewer_ns);
     info.ppid = task_parent_pid(task, viewer_ns);
@@ -254,8 +262,7 @@ bool status_task_exists(u32 pid) {
     return search.info.present;
 }
 
-usize render_status(char* tmp, usize capacity, u32 pid) {
-    StatusInfo info{};
+void read_task_status(u32 pid, StatusInfo& info) {
     const auto* const viewer_task_for_self = sched::current();
     const auto* const viewer_ns_for_self = viewer_task_for_self ? viewer_task_for_self->pid_ns : nullptr;
     if (pid == 0) {
@@ -266,6 +273,23 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
         sched::for_each_task(find_status_task, &search);
         info = search.info;
     }
+}
+
+usize render_schedstat(char* tmp, usize capacity, u32 pid) {
+    constexpr u64 MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US = 1000;
+    StatusInfo info{};
+    read_task_status(pid, info);
+    if (!info.present) {
+        return 0;
+    }
+    return lib::ksnprintf(tmp, capacity, "%lu %lu %lu\n",
+                          info.schedule.running_us * MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US,
+                          info.schedule.waiting_us * MINIOS_FS_PROCFS_SCHEDSTAT_NS_PER_US, info.schedule.dispatches);
+}
+
+usize render_status(char* tmp, usize capacity, u32 pid) {
+    StatusInfo info{};
+    read_task_status(pid, info);
     if (!info.present) {
         return lib::ksnprintf(tmp, capacity, "Name:\t-\n");
     }
@@ -358,6 +382,8 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
         }
     });
     append("%s", "\nMems_allowed:\t1\nMems_allowed_list:\t0\n");
+    append("voluntary_ctxt_switches:\t%lu\n", info.schedule.voluntary);
+    append("nonvoluntary_ctxt_switches:\t%lu\n", info.schedule.involuntary);
     return used;
 }
 
@@ -786,6 +812,9 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
         return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+    }
+    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND) {
+        return render_schedstat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND) {
         return render_oom_score_adj(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
@@ -2175,6 +2204,8 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
     } else if (strcmp(name, "stat") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID;
+    } else if (strcmp(name, "schedstat") == 0) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND;
     } else if (strcmp(name, "oom_score_adj") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_OOM_SCORE_ADJ_KIND;
     } else if (strcmp(name, "timerslack_ns") == 0) {
@@ -2250,6 +2281,7 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
 isize proc_pid_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const char* const names[] = {"status",
                                  "stat",
+                                 "schedstat",
                                  "cmdline",
                                  "environ",
                                  "comm",

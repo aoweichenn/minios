@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### 线程调度统计（待验证）
+
+`/proc/self/schedstat`、`/proc/<pid>/schedstat` 和 `/proc/<pid>/task/<tid>/schedstat` 使用三个空格分隔的十进制字段：运行纳秒、运行队列等待纳秒、调入次数。`status` 中的 `voluntary_ctxt_switches` 统计阻塞等离开可运行状态的切换，`nonvoluntary_ctxt_switches` 统计仍可运行时被换出的次数。参考内核若未编译 `schedstat`，仍检查 `status` 字段。
+
 ### cpuset 分区（待验证）
 
 非根组在父组委派 cpuset 后可读写 `cpuset.cpus.exclusive` 和 `cpuset.cpus.partition`，可读取 `cpuset.cpus.exclusive.effective`。分区状态接受 `member`、`root` 和 `isolated`。单独声明独占请求保留分配资格；有效分区才从上级可运行集合中取走 CPU。没有显式独占请求时，分区采用 `cpuset.cpus`。无法成立的分区保留请求，并返回带原因的 `root invalid (…)` 或 `isolated invalid (…)`。根组 `cpuset.cpus.isolated` 列出隔离 CPU。跨普通成员建立远端分区要求沿途委派独占 CPU，并要求初始用户命名空间的 `CAP_SYS_ADMIN`。分区变更通知、热插拔和逐 CPU 中断隔离尚未实现。

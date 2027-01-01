@@ -1151,6 +1151,7 @@ struct LabStatxTimestamp {
     uint32_t reserved;
 };
 
+constexpr auto MINIOS_LAB_FS_STATX_RESERVED_WORDS = 13U;
 struct LabStatx {
     uint32_t mask;
     uint32_t block_size;
@@ -1172,7 +1173,8 @@ struct LabStatx {
     uint32_t rdevice_minor;
     uint32_t device_major;
     uint32_t device_minor;
-    uint64_t reserved[14];
+    decltype(LabCloneArgs::flags) mount_id;
+    decltype(LabCloneArgs::flags) reserved[MINIOS_LAB_FS_STATX_RESERVED_WORDS];
 };
 static_assert(sizeof(LabStatx) == 256);
 
@@ -23033,6 +23035,163 @@ bool mount_file_matches() {
     return length == expected && memcmp(text, MINIOS_LAB_FS_MOUNT_TEXT, expected) == 0;
 }
 
+constexpr auto MINIOS_LAB_FS_STATX_MOUNT_ID = 0x1000U;
+constexpr auto MINIOS_LAB_FS_STATX_UNIQUE_ID = 0x4000U;
+constexpr auto MINIOS_LAB_FS_STATX_MOUNT_ROOT = 0x2000U;
+constexpr auto MINIOS_LAB_FS_STATX_EMPTY_FLAG = 0x1000U;
+constexpr char MINIOS_LAB_FS_STATX_EMPTY_NAME[] = "";
+struct LabMountIds {
+    decltype(LabStatx::mount_id) legacy = 0;
+    decltype(LabStatx::mount_id) unique = 0;
+    bool root = false;
+};
+
+bool mount_ids(decltype(STDIN_FILENO) fd, const char* path, LabMountIds& ids) {
+    const auto flags = path && path[0] ? 0U : MINIOS_LAB_FS_STATX_EMPTY_FLAG;
+    constexpr auto MINIOS_LAB_FS_STATX_BOTH_IDS = MINIOS_LAB_FS_STATX_MOUNT_ID | MINIOS_LAB_FS_STATX_UNIQUE_ID;
+    LabStatx legacy{};
+    LabStatx unique{};
+    if (syscall(SYS_statx, fd, path, flags, MINIOS_LAB_FS_STATX_MOUNT_ID, &legacy) ||
+        syscall(SYS_statx, fd, path, flags, MINIOS_LAB_FS_STATX_BOTH_IDS, &unique)) {
+        return false;
+    }
+    if ((legacy.mask & MINIOS_LAB_FS_STATX_BOTH_IDS) != MINIOS_LAB_FS_STATX_MOUNT_ID ||
+        (unique.mask & MINIOS_LAB_FS_STATX_BOTH_IDS) != MINIOS_LAB_FS_STATX_UNIQUE_ID) {
+        return false;
+    }
+    if (!(legacy.attributes_mask & MINIOS_LAB_FS_STATX_MOUNT_ROOT) || legacy.attributes != unique.attributes) {
+        return false;
+    }
+    ids = {legacy.mount_id, unique.mount_id, (legacy.attributes & MINIOS_LAB_FS_STATX_MOUNT_ROOT) != 0};
+    return ids.legacy && ids.unique > UINT32_MAX;
+}
+
+bool mount_fdinfo_matches(decltype(STDIN_FILENO) fd, const LabMountIds& ids) {
+    constexpr auto MINIOS_LAB_FS_STATX_FDINFO_PATH_BYTES = 96;
+    constexpr auto MINIOS_LAB_FS_STATX_FDINFO_TEXT_BYTES = 256;
+    constexpr char MINIOS_LAB_FS_STATX_FDINFO_COMPONENT[] = "/fdinfo/";
+    constexpr char MINIOS_LAB_FS_STATX_FDINFO_KEY[] = "mnt_id:";
+    char path[MINIOS_LAB_FS_STATX_FDINFO_PATH_BYTES]{};
+    char text[MINIOS_LAB_FS_STATX_FDINFO_TEXT_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!format_pid_fd_subpath(path, sizeof(path), getpid(), MINIOS_LAB_FS_STATX_FDINFO_COMPONENT, fd)) {
+        return false;
+    }
+    return read_status_text(path, text, sizeof(text), length) &&
+           status_number_equals(text, MINIOS_LAB_FS_STATX_FDINFO_KEY, ids.legacy);
+}
+
+bool mountinfo_ids(const LabMountIds& expected) {
+    constexpr char MINIOS_LAB_FS_STATX_INFO_PATH[] = "/proc/self/mountinfo";
+    constexpr char MINIOS_LAB_FS_STATX_BIND_ENTRY[] = " /tmp/abi/fs-bind-target ";
+    constexpr auto MINIOS_LAB_FS_STATX_INFO_CAPACITY = 4096U;
+    constexpr auto MINIOS_LAB_FS_STATX_INFO_ID_COUNT = 2U;
+    constexpr char MINIOS_LAB_FS_STATX_INFO_NEWLINE = '\n';
+    char text[MINIOS_LAB_FS_STATX_INFO_CAPACITY]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_STATX_INFO_PATH, text, sizeof(text), length)) {
+        return false;
+    }
+    const auto* line = strstr(text, MINIOS_LAB_FS_STATX_BIND_ENTRY);
+    if (!line) {
+        return false;
+    }
+    while (line > text && line[-1] != MINIOS_LAB_FS_STATX_INFO_NEWLINE) {
+        --line;
+    }
+    decltype(expected.legacy) ids[MINIOS_LAB_FS_STATX_INFO_ID_COUNT]{};
+    LabMountIds parent{};
+    constexpr char MINIOS_LAB_FS_STATX_BIND_PARENT[] = "/tmp/abi";
+    if (!parse_leading_numbers(line, ids, MINIOS_LAB_FS_STATX_INFO_ID_COUNT) ||
+        !mount_ids(AT_FDCWD, MINIOS_LAB_FS_STATX_BIND_PARENT, parent)) {
+        return false;
+    }
+    return ids[0] == expected.legacy && ids[1] == parent.legacy;
+}
+
+bool relative_mount_ids(const char* path, const LabMountIds& expected) {
+    constexpr char MINIOS_LAB_FS_STATX_BIND_VALUE[] = "value";
+    const auto dir = open(path, O_RDONLY | O_DIRECTORY);
+    if (dir < 0) {
+        return false;
+    }
+    LabMountIds relative{};
+    const auto found = mount_ids(dir, MINIOS_LAB_FS_STATX_BIND_VALUE, relative);
+    close(dir);
+    return found && relative.unique == expected.unique;
+}
+
+bool mount_id_errors(decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_FS_STATX_RESERVED_MASK = 0x80000000U;
+    constexpr auto MINIOS_LAB_FS_STATX_INVALID_SYNC = 0x6000U;
+    LabStatx out{};
+    if (syscall(SYS_statx, fd, MINIOS_LAB_FS_STATX_EMPTY_NAME, 0, 0, &out) != -1 || errno != ENOENT) {
+        return false;
+    }
+    if (syscall(SYS_statx, fd, MINIOS_LAB_FS_STATX_EMPTY_NAME, MINIOS_LAB_FS_STATX_EMPTY_FLAG,
+                MINIOS_LAB_FS_STATX_RESERVED_MASK, &out) != -1 ||
+        errno != EINVAL) {
+        return false;
+    }
+    return syscall(SYS_statx, AT_FDCWD, MINIOS_LAB_FS_BIND_TARGET, MINIOS_LAB_FS_STATX_INVALID_SYNC, 0, &out) == -1 &&
+           errno == EINVAL;
+}
+
+bool bind_mount_identity(decltype(STDIN_FILENO) fd) {
+    if (!mount_id_errors(fd)) {
+        return false;
+    }
+    LabMountIds source{};
+    LabMountIds target{};
+    LabMountIds child{};
+    LabMountIds opened{};
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_BIND_SOURCE, source) ||
+        !mount_ids(AT_FDCWD, MINIOS_LAB_FS_BIND_TARGET, target)) {
+        return false;
+    }
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_BIND_TARGET_FILE, child) ||
+        !mount_ids(fd, MINIOS_LAB_FS_STATX_EMPTY_NAME, opened)) {
+        return false;
+    }
+    if (source.root || !target.root) {
+        return false;
+    }
+    if (child.root || opened.root) {
+        return false;
+    }
+    if (source.legacy == target.legacy || source.unique == target.unique) {
+        return false;
+    }
+    if (target.legacy != child.legacy || target.unique != child.unique) {
+        return false;
+    }
+    if (opened.legacy != child.legacy || opened.unique != child.unique) {
+        return false;
+    }
+    if (!mount_fdinfo_matches(fd, opened) || !mountinfo_ids(target)) {
+        return false;
+    }
+    if (!relative_mount_ids(MINIOS_LAB_FS_BIND_SOURCE, source) ||
+        !relative_mount_ids(MINIOS_LAB_FS_BIND_TARGET, target)) {
+        return false;
+    }
+    const auto forked = fork();
+    if (!forked) {
+        if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG)) {
+            _exit(1);
+        }
+        LabMountIds inherited{};
+        LabMountIds copied{};
+        if (!mount_ids(fd, nullptr, inherited) || !mount_ids(AT_FDCWD, MINIOS_LAB_FS_BIND_TARGET_FILE, copied)) {
+            _exit(1);
+        }
+        const auto retained = inherited.unique == opened.unique && inherited.legacy == opened.legacy;
+        const auto distinct = copied.unique != opened.unique && copied.legacy != opened.legacy;
+        _exit(retained && distinct ? 0 : 1);
+    }
+    return forked > 0 && waited_child_ok(forked);
+}
+
 int32_t mount_bind_check() {
     (void)mkdir(MINIOS_LAB_FS_BIND_TARGET, 0755);
     (void)mkdir(MINIOS_LAB_FS_BIND_SOURCE, 0755);
@@ -23052,7 +23211,7 @@ int32_t mount_bind_check() {
     if (read_bound < 0) {
         return 4;
     }
-    const auto content_ok = read_text(read_bound, MINIOS_LAB_FS_MOUNT_TEXT);
+    const auto content_ok = bind_mount_identity(read_bound) && read_text(read_bound, MINIOS_LAB_FS_MOUNT_TEXT);
     close(read_bound);
     if (!content_ok) {
         return 5;
@@ -23312,8 +23471,19 @@ int32_t mount_move_check() {
         return 7;
     }
     close(top_value);
+    LabMountIds before_move{};
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_MOVE_SOURCE_CHILD_VALUE, before_move)) {
+        constexpr auto MINIOS_LAB_FS_STATX_MOVE_LOOKUP_ERROR = 32;
+        return MINIOS_LAB_FS_STATX_MOVE_LOOKUP_ERROR;
+    }
     if (syscall(SYS_mount, MINIOS_LAB_FS_MOVE_SOURCE, MINIOS_LAB_FS_MOVE_TARGET, nullptr, MS_MOVE, nullptr) != 0) {
         return 8;
+    }
+    LabMountIds after_move{};
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_MOVE_TARGET_CHILD_VALUE, after_move) ||
+        after_move.unique != before_move.unique) {
+        constexpr auto MINIOS_LAB_FS_STATX_MOVE_ERROR = 33;
+        return MINIOS_LAB_FS_STATX_MOVE_ERROR;
     }
     if (open(MINIOS_LAB_FS_MOVE_SOURCE_TOP, O_RDONLY) != -1 || errno != ENOENT) {
         return 9;
@@ -24046,7 +24216,9 @@ int32_t mount_detach_check() {
         return 4;
     }
     LabStatfs before_detach{};
-    if (!statfs_pair(MINIOS_LAB_FS_MOUNT_FILE, held, before_detach)) {
+    LabMountIds original_mount{};
+    if (!statfs_pair(MINIOS_LAB_FS_MOUNT_FILE, held, before_detach) ||
+        !mount_ids(AT_FDCWD, MINIOS_LAB_FS_MOUNT_FILE, original_mount)) {
         constexpr auto MINIOS_LAB_FS_STATFS_HELD_ERROR = 18;
         close(held);
         return MINIOS_LAB_FS_STATFS_HELD_ERROR;
@@ -24060,6 +24232,12 @@ int32_t mount_detach_check() {
         return 6;
     }
     LabStatfs detached{};
+    LabMountIds held_mount{};
+    if (!mount_ids(held, MINIOS_LAB_FS_STATX_EMPTY_NAME, held_mount) || held_mount.unique != original_mount.unique) {
+        constexpr auto MINIOS_LAB_FS_STATX_DETACH_ERROR = 20;
+        close(held);
+        return MINIOS_LAB_FS_STATX_DETACH_ERROR;
+    }
     if (syscall(SYS_fstatfs, held, &detached) || detached.id != before_detach.id) {
         constexpr auto MINIOS_LAB_FS_STATFS_DETACH_ERROR = 19;
         close(held);
@@ -43761,6 +43939,32 @@ int32_t run_overlay_fsverity_checks() {
     return run_tmpfs_huge_checks();
 }
 
+bool handle_mount_ids(decltype(STDIN_FILENO) fd, const char* path, decltype(LabFileHandle::type) legacy) {
+    constexpr auto MINIOS_LAB_FS_HANDLE_UNIQUE_ID = 1U;
+    constexpr auto MINIOS_LAB_FS_HANDLE_FID_FLAG = 0x200U;
+    constexpr auto MINIOS_LAB_FS_HANDLE_UNIQUE_FID = MINIOS_LAB_FS_HANDLE_UNIQUE_ID | MINIOS_LAB_FS_HANDLE_FID_FLAG;
+    LabMountIds ids{};
+    if (!mount_ids(AT_FDCWD, path, ids) || ids.legacy != static_cast<decltype(ids.legacy)>(legacy)) {
+        return false;
+    }
+    LabFileHandle handle{};
+    decltype(ids.unique) output = 0;
+    if (syscall(SYS_name_to_handle_at, AT_FDCWD, path, &handle, &output, MINIOS_LAB_FS_HANDLE_UNIQUE_FID) != -1 ||
+        errno != EOVERFLOW) {
+        return false;
+    }
+    if (!handle.bytes || output != ids.unique) {
+        return false;
+    }
+    output = 0;
+    constexpr auto MINIOS_LAB_FS_HANDLE_FD_FLAGS = MINIOS_LAB_FS_HANDLE_UNIQUE_ID | MINIOS_LAB_FS_STATX_EMPTY_FLAG;
+    if (syscall(SYS_name_to_handle_at, fd, MINIOS_LAB_FS_STATX_EMPTY_NAME, &handle, &output,
+                MINIOS_LAB_FS_HANDLE_FD_FLAGS)) {
+        return false;
+    }
+    return output == ids.unique;
+}
+
 bool overlay_name_to_handle(const char* path, LabFileHandle& handle, int32_t& mount_id) {
     handle = {};
     handle.bytes = sizeof(handle.data);
@@ -43851,7 +44055,8 @@ int32_t run_overlay_export_handle_checks() {
         close(lower_fd);
         return 14;
     }
-    if (empty_mount_id != tmpfs_mount_id) {
+    if (empty_mount_id != tmpfs_mount_id ||
+        !handle_mount_ids(empty_path_fd, MINIOS_LAB_FS_OVL_ADV_HANDLE_FILE, tmpfs_mount_id)) {
         close(empty_path_fd);
         close(lower_fd);
         return 14;

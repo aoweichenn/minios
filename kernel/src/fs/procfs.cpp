@@ -966,10 +966,11 @@ usize render_fdinfo(char* tmp, usize capacity, ProcTarget& query, u32 fd) {
             inode_number = file->inode->ino;
         }
     }
+    const auto mount_id = file->mount.id;
     const auto* const identity = proc::pidfd::identity(*file);
     if (!identity) {
         file_put(file);
-        return lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\n", offset, flags, 1U,
+        return lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\n", offset, flags, mount_id,
                               inode_number);
     }
     struct PidView {
@@ -997,7 +998,7 @@ usize render_fdinfo(char* tmp, usize capacity, ProcTarget& query, u32 fd) {
         &view);
     file_put(file);
     auto used = lib::ksnprintf(tmp, capacity, "pos:\t%lu\nflags:\t%o\nmnt_id:\t%u\nino:\t%lu\nPid:\t%ld\nNSpid:\t%ld",
-                               offset, flags, 1U, inode_number, view.visible, view.visible);
+                               offset, flags, mount_id, inode_number, view.visible, view.visible);
     for (usize index = 0; index < view.count && used < capacity; ++index) {
         used += lib::ksnprintf(tmp + used, capacity - used, "\t%u", view.nested[index]);
     }
@@ -3231,7 +3232,7 @@ isize proc_fd_link(Inode* inode, char* out, usize capacity, Inode** target) {
         return static_cast<isize>(nsfs::readlink(*file->inode, out, capacity));
     }
     if (file->dentry) {
-        if (get_dentry_path(file->dentry.get(), out, usable)) {
+        if (get_dentry_path(file->dentry.get(), out, usable, file->mount.id)) {
             length = strlen(out);
         }
     }

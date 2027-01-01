@@ -499,10 +499,21 @@ enum class WritePlacement : u8 {
     MINIOS_FS_WRITE_PLACEMENT_OFFSET,
 };
 
+// A value retained across move, namespace changes and lazy unmount. Hidden
+// mounts use reserved IDs and have no user-visible mounted root.
+constexpr u32 MINIOS_FS_MOUNT_NSFS_ID = 1;
+constexpr u64 MINIOS_FS_MOUNT_UNIQUE_BASE = static_cast<u64>(UINT32_MAX) + 1;
+struct MountIdentity {
+    u32 id = 0;
+    u64 root_ino = UINT64_MAX;
+    [[nodiscard]] constexpr u64 unique_id() const { return this->id ? MINIOS_FS_MOUNT_UNIQUE_BASE + this->id : 0; }
+};
+
 // Layer 1: File (represents an open file description with independent offset &
 // FileOps)
 struct File {
     DentryRef dentry;
+    MountIdentity mount{};
     DirectorySnapshot directory;
     u64 writeback_cursor = 0;  // 独立打开分别观察，dup 和 fork 共享。发布后由页缓存锁保护。
     u64 syncfs_cursor = 0;     // Independent of fsync, shared by dup and fork; guarded by the page cache lock.
@@ -700,7 +711,10 @@ File* open(const char* path, u32 flags = MINIOS_FS_OPEN_RDONLY_MODE);
 // 空指针无操作。在目录树和打开文件以外，文件映射和异步 I/O 也必须持有引用。
 // 与 path_lookup 同样遍历路径，缓存未命中可能分配。成功返回一个
 // 独立引用，调用者用 inode_put_ref 释放。不存在或后端失败时返回空。
-[[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr, bool follow_final = true);
+// Optionally capture the reached mount in the same path walk, including
+// bind aliases, symlinks and '..'. No mount reference escapes the path lock.
+[[nodiscard]] Inode* lookup_inode(const char* path, FileError* failure = nullptr, bool follow_final = true,
+                                  MountIdentity* location = nullptr);
 void inode_get_ref(Inode* inode);
 void inode_put_ref(Inode* inode);
 void mark_mount_root(Dentry* dentry);
@@ -764,7 +778,9 @@ bool symlink(const char* target, const char* path);
 // 读取符号链接本身，不跟随最后一级；返回写入 out 的字节数或负错误码。
 isize readlink(const char* path, char* out, usize capacity);
 // 查询当前目录项对应的绝对路径，用于 dirfd 相对路径与 getcwd。
-[[nodiscard]] bool get_dentry_path(const Dentry* entry, char* out, usize capacity);
+// A nonzero preferred ID disambiguates bind aliases visible in the current
+// table. If absent, use the visible dentry path. No allocation or user access.
+[[nodiscard]] bool get_dentry_path(const Dentry* entry, char* out, usize capacity, u32 preferred_id = 0);
 // 当前凭据是否可以访问 inode；mask 使用 POSIX R/W/X 位。
 [[nodiscard]] bool access_allowed(const Inode& inode, u32 permission_mask);
 // 删除路径项，directory 为真时只允许目录；失败返回负 FileError。
@@ -811,8 +827,11 @@ void inode_touch_change(Inode* inode);
 bool link(const char* old_path, const char* new_path, bool follow = true);
 [[nodiscard]] FileError create_link(const char* old_path, const char* new_path, bool follow = true);
 // Linux name_to_handle_at/open_by_handle_at 的文件系统层实现。
-[[nodiscard]] i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user);
-[[nodiscard]] i64 name_to_handle_at_file(File& file, u64 handle_user, u64 mount_id_user);
+// The mount ID output occupies four bytes by default or eight for unique IDs,
+// including when the supplied handle buffer is too small.
+[[nodiscard]] i64 name_to_handle_at_path(const char* path, bool follow, u64 handle_user, u64 mount_id_user,
+                                         bool unique = false);
+[[nodiscard]] i64 name_to_handle_at_file(File& file, u64 handle_user, u64 mount_id_user, bool unique = false);
 [[nodiscard]] i64 open_by_handle_at_file(File* mount_file, u64 handle_user, u32 flags, bool& close_exec, File*& out);
 // 共享句柄的调用者持有 position_lock。首次读取按目录大小分配并保存快照，失败不移动游标。
 // 快照借用到 seek 回到开头或最后一次关闭为止。后续调用为常数时间。

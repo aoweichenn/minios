@@ -72,6 +72,7 @@ File* take_file(Inode* inode) {
         return nullptr;
     }
     file->inode = owned.release();
+    file->mount.id = MINIOS_FS_MOUNT_NSFS_ID;
     file->flags = MINIOS_FS_OPEN_RDONLY_MODE;
     file->fops = inode->fops;
     file->refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);

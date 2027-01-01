@@ -16,6 +16,8 @@ namespace fs::page_cache {
 
 namespace {
 
+using enum mm::CacheLru;
+
 sync::IrqSpinLock g_pc_lock;
 lib::ListHead g_lru_list;
 usize g_max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES;
@@ -111,6 +113,25 @@ proc::Cgroup* cached_page_owner(const CachedPage& page) {
     return descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK ? descriptor->slab.owner : nullptr;
 }
 
+void set_lru_locked(CachedPage& page, mm::CacheLru next) {
+    if (page.lru == next) {
+        return;
+    }
+    if (auto* const group = cached_page_owner(page)) {
+        group->change_cache_lru(page.lru, next);
+    }
+    page.lru = next;
+}
+
+void cache_hit_locked(CachedPage& page) {
+    ++page.refcount;
+    if (!page.inode->shm_locked) {
+        set_lru_locked(page, MINIOS_MM_CACHE_LRU_ACTIVE);
+    }
+    page.lru_link.unlink();
+    g_lru_list.push_front(&page.lru_link);
+}
+
 void change_cache_state_locked(const CachedPage& page, proc::CacheState from, proc::CacheState to) {
     if (auto* const group = cached_page_owner(page)) {
         group->change_cache_state(from, to);
@@ -202,11 +223,24 @@ bool writeback_delayed(const CachedPage& page, u64* retry_us) {
     return true;
 }
 
+bool pin_for_eviction_locked(CachedPage& page, bool clean_only) {
+    if (!clean_only && !pin_cached_inode(page.inode)) {
+        return false;
+    }
+    ++page.refcount;
+    if (clean_only) {
+        // Only the detached page and its charge survive dropping g_pc_lock.
+        detach_clean_locked(page);
+    }
+    return true;
+}
+
 CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages, bool clean_only, u64* retry_us) {
     sync::IrqLockGuard guard(g_pc_lock);
     if (g_cached_pages <= retain_pages) {
         return nullptr;
     }
+    CachedPage* candidate = nullptr;
     for (auto* link = g_lru_list.prev; link != &g_lru_list; link = link->prev) {
         auto* const page = lib::container_of(link, &CachedPage::lru_link);
         if (page->inode->shm_locked) {
@@ -225,18 +259,21 @@ CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pag
             continue;
         }
         scan.note_scan(cached_page_owner(*page));
-        if (clean_only) {
-            // No unlocked writeback, inode final put or race with redirty.
-            // Only the page and its charge survive dropping g_pc_lock.
-            ++page->refcount;
-            detach_clean_locked(*page);
-            return page;
-        }
-        if (!pin_cached_inode(page->inode)) {
+        if (page->lru == MINIOS_MM_CACHE_LRU_INACTIVE) {
+            if (pin_for_eviction_locked(*page, clean_only)) {
+                return page;
+            }
             continue;
         }
-        ++page->refcount;
-        return page;
+        // Remember the oldest eligible page so even an all-active cache can
+        // make progress in a single bounded pass. Skip protected pages above.
+        set_lru_locked(*page, MINIOS_MM_CACHE_LRU_INACTIVE);
+        if (!candidate) {
+            candidate = page;
+        }
+    }
+    if (candidate && pin_for_eviction_locked(*candidate, clean_only)) {
+        return candidate;
     }
     return nullptr;
 }
@@ -254,7 +291,10 @@ bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
         const auto ready = ok && clean;
         // The owner can lock the segment while writeback drops g_pc_lock.
         const auto eligible = exclusive && ready;
-        const auto reclaimable = eligible && !page->inode->shm_locked;
+        // A racing reader can release its pin before writeback finishes.
+        // Its promotion must still cancel this eviction.
+        const auto cold = !page->inode->shm_locked && page->lru == MINIOS_MM_CACHE_LRU_INACTIVE;
+        const auto reclaimable = eligible && cold;
         if (reclaimable && scan.allows(owner)) {
             detach_clean_locked(*page);
             evicted = true;
@@ -325,10 +365,7 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* blo
         generation = inode->cache_generation;
         auto* const cached = find_page_locked(*inode, page_index);
         if (cached != nullptr) {
-            ++cached->refcount;
-            // Promote to MRU head
-            cached->lru_link.unlink();
-            g_lru_list.push_front(&cached->lru_link);
+            cache_hit_locked(*cached);
             ++g_hits;
             return cached;
         }
@@ -393,7 +430,7 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* blo
     // 从磁盘读入期间另一个核可能已发布同一页。
     auto* const current = find_page_locked(*inode, page_index);
     if (current != nullptr) {
-        ++current->refcount;
+        cache_hit_locked(*current);
         g_pc_lock.unlock_irqrestore(irq);
         mm::buddy::free_page(pa);
         delete cp;
@@ -409,6 +446,9 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* blo
         return nullptr;
     }
     mm::buddy::pa_to_page(pa)->flags |= mm::MINIOS_MM_PAGE_CACHE_MASK;
+    if (inode->shm_locked) {
+        set_lru_locked(*cp, MINIOS_MM_CACHE_LRU_UNEVICTABLE);
+    }
     inode->cached_pages.push_back(&cp->inode_link);
     g_lru_list.push_front(&cp->lru_link);
     ++g_cached_pages;
@@ -613,6 +653,7 @@ void discard_locked(Inode* inode) {
         lib::ListHead* node = inode->cached_pages.pop_front();
         CachedPage* cp = lib::container_of(node, &CachedPage::inode_link);
         cp->lru_link.unlink();
+        set_lru_locked(*cp, MINIOS_MM_CACHE_LRU_INACTIVE);
         if (cp->dirty && g_dirty_pages > 0) {
             change_cache_state_locked(*cp, MINIOS_PROC_MEMORY_CACHE_DIRTY, MINIOS_PROC_MEMORY_CACHE_CLEAN);
             --g_dirty_pages;
@@ -665,7 +706,14 @@ void discard_inode(Inode* inode) {
 void set_shm_locked(Inode& inode, bool locked) {
     KASSERT(inode.shm_segment, "expected a System V segment");
     sync::IrqLockGuard guard(g_pc_lock);
+    if (inode.shm_locked == locked) {
+        return;
+    }
     inode.shm_locked = locked;
+    const auto next = locked ? MINIOS_MM_CACHE_LRU_UNEVICTABLE : MINIOS_MM_CACHE_LRU_INACTIVE;
+    for (auto* link = inode.cached_pages.next; link != &inode.cached_pages; link = link->next) {
+        set_lru_locked(*lib::container_of(link, &CachedPage::inode_link), next);
+    }
 }
 
 u64 cached_offset_mask(const Inode& inode) {

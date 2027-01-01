@@ -269,6 +269,23 @@ void Cgroup::change_cache_state(CacheState from, CacheState to) {
     }
 }
 
+void Cgroup::change_cache_lru(mm::CacheLru from, mm::CacheLru to) {
+    using enum mm::CacheLru;
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        auto& classes = cursor->memory_classes;
+        if (from != MINIOS_MM_CACHE_LRU_INACTIVE) {
+            auto& bytes = from == MINIOS_MM_CACHE_LRU_ACTIVE ? classes.active_file_bytes : classes.unevictable_bytes;
+            KASSERT(bytes >= mm::MINIOS_MM_PAGE_SIZE_BYTES, "unbalanced cache LRU charge");
+            bytes -= mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+        if (to != MINIOS_MM_CACHE_LRU_INACTIVE) {
+            auto& bytes = to == MINIOS_MM_CACHE_LRU_ACTIVE ? classes.active_file_bytes : classes.unevictable_bytes;
+            bytes += mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        }
+    }
+}
+
 void Cgroup::change_mapped_pages(const mm::MappedPages& pages, bool added) {
     if (!pages.cached() && !pages.thp_pages) {
         return;

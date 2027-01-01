@@ -88,6 +88,12 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### 文件缓存活跃度与锁定页
+
+文件缓存命中后获得一次延后回收的机会。`memory.stat` 和 `memory.numa_stat` 按缓存原计费组区分活跃、非活跃和受 `SHM_LOCK` 保护的页。选页仍遵守 `memory.min`、`memory.low`、写回限速和 `IO_FLUSHER` 约束。
+
+`check_cache_lru_accounting` 覆盖重复访问、冷热混合和全活跃时的选页、重复锁定、锁定后首次分配、解锁与丢弃。`check_cache_writeback_hit` 在写回回调内重新访问并归还页面，核对重新激活的页仍在缓存中。待统一验证。
+
 ### 单节点内存统计
 
 `memory.numa_stat` 使用 Linux 6.12 `memory_numa_stat_show` 的节点字段格式，按 `N0` 输出本组及后代的驻留、内核栈、页表、缓存、匿名页和 slab 分类。内存层间迁移计数为零。工作集字段沿用 `memory.stat` 的实现边界。

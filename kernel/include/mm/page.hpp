@@ -10,6 +10,13 @@ enum class ReclaimMode : u8 {
     MINIOS_MM_RECLAIM_BACKGROUND_MODE,
 };
 
+// A cache hit grants one second chance. System V locking overrides it.
+enum class CacheLru : u8 {
+    MINIOS_MM_CACHE_LRU_INACTIVE,
+    MINIOS_MM_CACHE_LRU_ACTIVE,
+    MINIOS_MM_CACHE_LRU_UNEVICTABLE,
+};
+
 // Fixed at allocation. The block head carries the category until final put.
 enum class KernelPageKind : u8 {
     MINIOS_MM_KERNEL_PAGE_SLAB,

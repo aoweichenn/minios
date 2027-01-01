@@ -100,6 +100,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [`memory.numa_stat` 单节点统计](next-progress.md#单节点内存统计)与 `memory.stat` 共用分层用量，待统一验证。跨节点页迁移仍待实现。
 
+[文件缓存活跃度与锁定页](next-progress.md#文件缓存活跃度与锁定页)已接入两种统计视图和回收选页，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

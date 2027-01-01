@@ -224,7 +224,12 @@ struct KernelMemoryClasses {
     u64 shmem_huge_bytes = 0;
     u64 dirty_bytes = 0;
     u64 writeback_bytes = 0;
+    u64 active_file_bytes = 0;
+    u64 unevictable_bytes = 0;
 
+    [[nodiscard]] u64 inactive_file_bytes() const {
+        return this->cache_bytes + this->shmem_cache_bytes - this->active_file_bytes - this->unevictable_bytes;
+    }
     [[nodiscard]] u64 shmem_bytes() const {
         return this->shmem_cache_bytes + this->shmem_backing_bytes + this->shmem_huge_bytes;
     }
@@ -394,6 +399,9 @@ struct Cgroup {
     // One already charged page, serialized by the cache lock. No allocation;
     // takes hierarchy locks root-to-leaf, O(depth). Does not affect limits.
     void change_cache_state(CacheState from, CacheState to);
+    // Same lock order and lifetime as change_cache_state. The LRU class is
+    // independent of dirty/writeback state, and does not change total usage.
+    void change_cache_lru(mm::CacheLru from, mm::CacheLru to);
     // Only reclassifies existing RSS. Caller pins the group and serializes
     // mapping changes. Takes the immutable ancestor path, O(depth), no allocation.
     void change_mapped_pages(const mm::MappedPages& pages, bool added);

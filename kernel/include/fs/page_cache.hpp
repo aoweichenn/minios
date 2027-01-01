@@ -28,7 +28,8 @@ struct CachedPage {
     paddr_t data_pa = 0;  // 4 KiB physical page from Buddy
     bool dirty = false;
     bool writing = false;
-    bool invalidated = false;  // 摘链后等待正在同步或读取的调用者归还引用。
+    bool invalidated = false;                                       // 摘链后等待正在同步或读取的调用者归还引用。
+    mm::CacheLru lru = mm::CacheLru::MINIOS_MM_CACHE_LRU_INACTIVE;  // Under the page cache lock.
     u32 refcount = 0;
     // First dirtier of the current interval, guarded by the page cache lock.
     // A writeback attempt takes this reference and returns it on retry.
@@ -96,7 +97,8 @@ bool sync_inode(Inode* inode);
 void discard_inode(Inode* inode);
 
 // Borrow a pinned System V inode under its IPC namespace lock. Serialize
-// changes with LRU selection and final eviction. O(1), no I/O or allocation;
+// changes with LRU selection and final eviction. O(cached pages * charge
+// depth), at most 64 segment pages, no I/O or allocation;
 // locking a sparse segment does not populate absent pages.
 void set_shm_locked(Inode& inode, bool locked);
 

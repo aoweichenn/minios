@@ -519,6 +519,77 @@ void check_cgroup_swap_limit() {
     lib::kprintf("[reclaim] cgroup memory.swap limit: PASS\n");
 }
 
+__attribute__((noinline)) void check_cache_writeback_hit(proc::Cgroup& group) {
+    fs::Inode inode{};
+    inode.init_lists();
+    fs::InodeOps ops{};
+    ops.write_page = [](fs::Inode* file, u64 index, const void*) {
+        auto* const hit = fs::page_cache::get_page(file, index);
+        KASSERT(hit, "cache hit during writeback");
+        fs::page_cache::release_page(hit);
+        return true;
+    };
+    inode.iops = &ops;
+    {
+        proc::container::AllocationScope scope(&group);
+        auto* const page = fs::page_cache::get_page(&inode, 0);
+        KASSERT(page, "writeback hit fixture");
+        fs::page_cache::mark_dirty(page);
+        fs::page_cache::release_page(page);
+    }
+    proc::container::MemoryReclaim scan(&group);
+    KASSERT(!fs::page_cache::reclaim_pages(scan, 1), "writeback discarded a newly active page");
+    KASSERT(group.memory_classes.active_file_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "lost activation during writeback");
+    KASSERT(fs::page_cache::invalidate_inode(&inode), "invalidate after writeback hit");
+    KASSERT(!group.memory_classes.active_file_bytes, "invalidation retained active charge");
+}
+
+__attribute__((noinline)) void check_cache_lru_accounting() {
+    constexpr char MINIOS_TESTS_RECLAIM_FILE_LRU_NAME[] = "cache-lru";
+    constexpr auto MINIOS_TESTS_RECLAIM_FILE_PAIR_BYTES = MINIOS_MM_PAGE_SIZE_BYTES + MINIOS_MM_PAGE_SIZE_BYTES;
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> group(
+        proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_FILE_LRU_NAME, 0, 0));
+    KASSERT(group, "file LRU group");
+    fs::Inode inode{};
+    inode.init_lists();
+    inode.shm_segment = true;
+    const auto touch = [&](u64 index) {
+        proc::container::AllocationScope scope(group.get());
+        auto* const page = fs::page_cache::get_page(&inode, index);
+        KASSERT(page, "file LRU page");
+        fs::page_cache::release_page(page);
+    };
+    const auto& classes = group->memory_classes;
+    touch(0);
+    KASSERT(classes.inactive_file_bytes() == MINIOS_MM_PAGE_SIZE_BYTES, "new file page is not inactive");
+    touch(0);
+    touch(0);
+    touch(1);
+    KASSERT(classes.active_file_bytes == MINIOS_MM_PAGE_SIZE_BYTES, "duplicate file activation");
+    KASSERT(classes.inactive_file_bytes() == MINIOS_MM_PAGE_SIZE_BYTES, "cold file charge");
+    KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1, 0) == 1, "file LRU made no progress");
+    KASSERT(fs::page_cache::cached_offset_mask(inode) == 1, "active file lost its second chance");
+    KASSERT(!classes.active_file_bytes && !classes.unevictable_bytes, "file aging charge");
+    touch(0);
+    fs::page_cache::set_shm_locked(inode, true);
+    fs::page_cache::set_shm_locked(inode, true);
+    touch(0);
+    touch(1);
+    KASSERT(classes.unevictable_bytes == MINIOS_TESTS_RECLAIM_FILE_PAIR_BYTES, "sparse lock charge");
+    KASSERT(!classes.active_file_bytes && !classes.inactive_file_bytes(), "locked page also on reclaim LRU");
+    KASSERT(!vmscan::reclaim_cgroup_pages(group.get(), 1, 0), "locked page reclaimed");
+    fs::page_cache::set_shm_locked(inode, false);
+    KASSERT(!classes.unevictable_bytes && classes.inactive_file_bytes() == MINIOS_TESTS_RECLAIM_FILE_PAIR_BYTES,
+            "unlock did not return both pages to inactive");
+    touch(0);
+    touch(1);
+    KASSERT(vmscan::reclaim_cgroup_pages(group.get(), 1, 0) == 1, "all-active cache blocked reclaim");
+    touch(1);
+    fs::page_cache::discard_inode(&inode);
+    KASSERT(!classes.active_file_bytes && !classes.shmem_cache_bytes, "discard retained active cache");
+    check_cache_writeback_hit(*group);
+}
+
 __attribute__((noinline)) void check_reclaim_swappiness() {
     constexpr char MINIOS_TESTS_RECLAIM_PREFERENCE_GROUP[] = "reclaim-balance";
     constexpr usize MINIOS_TESTS_RECLAIM_PREFERENCE_PAGES = 2;
@@ -1287,6 +1358,7 @@ void check_reclaim() {
     check_swap_io();
     check_anon_lru_accounting();
     check_cgroup_swap_limit();
+    check_cache_lru_accounting();
     check_reclaim_swappiness();
     check_cgroup_reclaim_protection();
     check_flusher_reclaim();

@@ -135,6 +135,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。
 
+### 文件缓存的回收分类（待验证）
+
+`memory.stat` 和 `memory.numa_stat` 的 `active_file`、`inactive_file` 和 `unevictable` 按字节分类已计费的缓存页。`unevictable` 当前只包括受 `SHM_LOCK` 保护的实际缓存页，不含段内空洞和独立的 tmpfs 后备块。`RLIMIT_MEMLOCK` 仍按整个段向上取整到页计费。
+
 ### `memory.numa_stat`（待验证）
 
 根组与获得 `memory` 委派的子组可读取 `memory.numa_stat`。每行 `字段 N0=数值`，容量按字节，工作集和迁移事件按次数。只报告节点字段，`kernel`、`percpu`、`sock`、`vmalloc`、压缩交换、`slab` 总量和 `pgfault` 等组级统计见 `memory.stat`。Linux 参考镜像未启用 NUMA，此接口由 MiniOS 专属分支覆盖。

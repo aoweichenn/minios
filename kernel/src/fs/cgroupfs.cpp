@@ -1557,9 +1557,9 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out, bool numa) {
     stat.field(MINIOS_FS_CGROUPFS_STAT_SHMEM_THP, classes.shmem_huge_bytes);
     stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE, inactive * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     stat.field(MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE, (pages - inactive) * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_INACTIVE, classes.cache_bytes + classes.shmem_cache_bytes);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_ACTIVE, 0);
-    stat.field(MINIOS_FS_CGROUPFS_STAT_UNEVICTABLE_KEY, 0);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_INACTIVE, classes.inactive_file_bytes());
+    stat.field(MINIOS_FS_CGROUPFS_STAT_FILE_ACTIVE, classes.active_file_bytes);
+    stat.field(MINIOS_FS_CGROUPFS_STAT_UNEVICTABLE_KEY, classes.unevictable_bytes);
     stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_RECLAIMABLE, 0);
     stat.field(MINIOS_FS_CGROUPFS_STAT_SLAB_UNRECLAIMABLE, slab);
     if (!numa) {

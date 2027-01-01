@@ -142,9 +142,10 @@ struct Task {
     ThreadSignals* signals = nullptr;  // 仅 Linux 线程拥有，离开最后一次上下文切换后归还。
     lib::Atomic<bool> interrupted{false};
     bool canceled() const { return this->io_canceled.load() || this->interrupted.load(); }
-    paddr_t pipe_page = 0;          // 仅当前线程在管道系统调用中复用，首次传输时借一页，exec 或退出时归还。
-    vaddr_t clear_child_tid = 0;    // Linux 兼容任务退出时尝试清零的用户地址。
-    u32 thread_keyring_serial = 0;  // 每线程独立密钥环；fork/thread 不继承。
+    paddr_t pipe_page = 0;            // 仅当前线程在管道系统调用中复用，首次传输时借一页，exec 或退出时归还。
+    vaddr_t clear_child_tid = 0;      // Linux 兼容任务退出时尝试清零的用户地址。
+    u32 thread_keyring_serial = 0;    // 每线程独立密钥环；fork/thread 不继承。
+    u32 request_key_auth_serial = 0;  // KEYCTL_ASSUME_AUTHORITY 指定的授权密钥。
     u32 ns_pid = 0;
     u32 ns_ppid = 0;
     u32 pid_by_level[MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT + 1]{};  // 0 为全局 PID，1.. 为本级祖先命名空间 PID。

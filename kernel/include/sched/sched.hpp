@@ -40,7 +40,7 @@ void fail_next_kthread_stack();
 // 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp,
                       const char* const* cmdline = nullptr, usize cmdline_count = 0, const u64* saved_auxv = nullptr,
-                      usize saved_auxv_words = 0, fs::File* stdin_file = nullptr);
+                      usize saved_auxv_words = 0, fs::File* stdin_file = nullptr, u32 session_keyring_serial = 0);
 
 // clone3 set_tid 请求：values[0] 为最深层目标 PID 命名空间，依次向祖先命名空间排列。
 // 调用方须保证数组在 fork 返回前有效，且数量不超过目标命名空间链长度。

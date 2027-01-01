@@ -273,6 +273,7 @@ constexpr u64 MINIOS_PROC_LINUX_MUNMAP_NUMBER = 215;
 constexpr u64 MINIOS_PROC_LINUX_MMAP_NUMBER = 222;
 constexpr u64 MINIOS_PROC_LINUX_PRLIMIT64_NUMBER = 261;
 constexpr u64 MINIOS_PROC_LINUX_ADD_KEY_NUMBER = 217;
+constexpr u64 MINIOS_PROC_LINUX_REQUEST_KEY_NUMBER = 218;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_NUMBER = 219;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_KEYRING_ID = 0;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_JOIN_SESSION_KEYRING = 1;
@@ -286,9 +287,15 @@ constexpr u64 MINIOS_PROC_LINUX_KEYCTL_LINK = 8;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_UNLINK = 9;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SEARCH = 10;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_READ = 11;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INSTANTIATE = 12;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_NEGATE = 13;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SET_REQKEY_KEYRING = 14;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SET_TIMEOUT = 15;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_ASSUME_AUTHORITY = 16;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_SECURITY = 17;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_SESSION_TO_PARENT = 18;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_REJECT = 19;
+constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INSTANTIATE_IOV = 20;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_INVALIDATE = 21;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_GET_PERSISTENT = 22;
 constexpr u64 MINIOS_PROC_LINUX_KEYCTL_RESTRICT_KEYRING = 29;
@@ -299,8 +306,17 @@ constexpr usize MINIOS_PROC_LINUX_KEY_DESC_BYTES = 64;
 constexpr usize MINIOS_PROC_LINUX_KEY_DESCRIBE_LINE_BYTES = 192;
 constexpr usize MINIOS_PROC_LINUX_KEY_RESTRICTION_BYTES = 64;
 constexpr usize MINIOS_PROC_LINUX_KEY_CAPABILITIES_BYTES = 2;
+constexpr usize MINIOS_PROC_LINUX_KEY_CALLOUT_BYTES = fs::MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES;
+constexpr usize MINIOS_PROC_LINUX_KEY_MAX_IOV = 64;
 constexpr i64 MINIOS_PROC_LINUX_EMSGSIZE_CODE = -90;
+constexpr i64 MINIOS_PROC_LINUX_ENOKEY_CODE = -126;
 constexpr char MINIOS_PROC_LINUX_KEY_TYPE_ASYMMETRIC[] = "asymmetric";
+
+struct LinuxIovec {
+    u64 base;
+    u64 len;
+};
+static_assert(sizeof(LinuxIovec) == 16);
 
 constexpr i64 MINIOS_PROC_LINUX_ESRCH_CODE = -3;
 constexpr i64 MINIOS_PROC_LINUX_ENOTTY_CODE = -25;
@@ -4589,6 +4605,111 @@ i64 add_key_call(sched::Task& task, u64 type_address, u64 description_address, u
     return result;
 }
 
+i64 request_key_call(sched::Task& task, u64 type_address, u64 description_address, u64 callout_address,
+                     u64 destination_ring) {
+    char type[MINIOS_PROC_LINUX_KEY_TYPE_BYTES]{};
+    auto copied = copy_key_cstring(type_address, type, sizeof(type));
+    if (copied) {
+        return copied;
+    }
+    char description[MINIOS_PROC_LINUX_KEY_DESC_BYTES]{};
+    copied = copy_key_cstring(description_address, description, sizeof(description));
+    if (copied) {
+        return copied;
+    }
+    char* callout = nullptr;
+    if (callout_address) {
+        callout = new char[MINIOS_PROC_LINUX_KEY_CALLOUT_BYTES]();
+        if (!callout) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        copied = copy_key_cstring(callout_address, callout, MINIOS_PROC_LINUX_KEY_CALLOUT_BYTES);
+        if (copied) {
+            delete[] callout;
+            return copied;
+        }
+    }
+    const auto result = fs::keyring_request_key(task, type, description, callout, static_cast<i64>(destination_ring));
+    delete[] callout;
+    return result;
+}
+
+i64 instantiate_key_call(sched::Task& task, i64 key_id, u64 payload_address, u64 payload_size, i64 ring_id) {
+    if (payload_size > fs::MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES) {
+        return MINIOS_PROC_LINUX_EMSGSIZE_CODE;
+    }
+    if (payload_size && !payload_address) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    u8* payload = nullptr;
+    if (payload_size) {
+        payload = new u8[static_cast<usize>(payload_size)]();
+        if (!payload) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        if (!copy_from_user(payload, payload_address, static_cast<usize>(payload_size))) {
+            delete[] payload;
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    const auto result = fs::keyring_instantiate(task, key_id, payload, static_cast<usize>(payload_size), ring_id);
+    delete[] payload;
+    return result;
+}
+
+i64 instantiate_iov_call(sched::Task& task, i64 key_id, u64 iovec_address, u64 count, i64 ring_id) {
+    if (!iovec_address) {
+        if (count) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        return fs::keyring_instantiate(task, key_id, nullptr, 0, ring_id);
+    }
+    if (count > MINIOS_PROC_LINUX_KEY_MAX_IOV) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    LinuxIovec iovecs[MINIOS_PROC_LINUX_KEY_MAX_IOV]{};
+    if (count) {
+        if (!copy_from_user(iovecs, iovec_address, static_cast<usize>(count) * sizeof(LinuxIovec))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    usize total = 0;
+    for (usize i = 0; i < static_cast<usize>(count); ++i) {
+        if (iovecs[i].len > fs::MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES) {
+            return MINIOS_PROC_LINUX_EMSGSIZE_CODE;
+        }
+        if (iovecs[i].len > fs::MINIOS_FS_KEYRING_PAYLOAD_MAX_BYTES - total) {
+            return MINIOS_PROC_LINUX_EMSGSIZE_CODE;
+        }
+        total += static_cast<usize>(iovecs[i].len);
+    }
+    u8* payload = nullptr;
+    if (total) {
+        payload = new u8[total]();
+        if (!payload) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        usize offset = 0;
+        for (usize i = 0; i < static_cast<usize>(count); ++i) {
+            if (!iovecs[i].len) {
+                continue;
+            }
+            if (!iovecs[i].base) {
+                delete[] payload;
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            if (!copy_from_user(payload + offset, iovecs[i].base, static_cast<usize>(iovecs[i].len))) {
+                delete[] payload;
+                return MINIOS_PROC_LINUX_EFAULT_CODE;
+            }
+            offset += static_cast<usize>(iovecs[i].len);
+        }
+    }
+    const auto result = fs::keyring_instantiate(task, key_id, payload, total, ring_id);
+    delete[] payload;
+    return result;
+}
+
 i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
     if (option == MINIOS_PROC_LINUX_KEYCTL_GET_KEYRING_ID) {
         return fs::keyring_get_keyring_id(task, static_cast<i64>(arg2), arg3 != 0);
@@ -4705,8 +4826,28 @@ i64 keyctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64
         }
         return static_cast<i64>(required);
     }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_INSTANTIATE) {
+        return instantiate_key_call(task, static_cast<i64>(arg2), arg3, arg4, static_cast<i64>(arg5));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_NEGATE) {
+        return fs::keyring_reject(task, static_cast<i64>(arg2), static_cast<u32>(arg3),
+                                  static_cast<u32>(-MINIOS_PROC_LINUX_ENOKEY_CODE), static_cast<i64>(arg4));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_SET_REQKEY_KEYRING) {
+        return fs::keyring_set_reqkey_keyring(task, static_cast<i64>(arg2));
+    }
     if (option == MINIOS_PROC_LINUX_KEYCTL_SET_TIMEOUT) {
         return fs::keyring_set_timeout(task, static_cast<i64>(arg2), static_cast<i64>(arg3));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_ASSUME_AUTHORITY) {
+        return fs::keyring_assume_authority(task, static_cast<i64>(arg2));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_REJECT) {
+        return fs::keyring_reject(task, static_cast<i64>(arg2), static_cast<u32>(arg3), static_cast<u32>(arg4),
+                                  static_cast<i64>(arg5));
+    }
+    if (option == MINIOS_PROC_LINUX_KEYCTL_INSTANTIATE_IOV) {
+        return instantiate_iov_call(task, static_cast<i64>(arg2), arg3, arg4, static_cast<i64>(arg5));
     }
     if (option == MINIOS_PROC_LINUX_KEYCTL_GET_SECURITY) {
         const auto status = fs::keyring_get_security(task, static_cast<i64>(arg2));
@@ -5433,6 +5574,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_ADD_KEY_NUMBER: {
             return add_key_call(*task, a, b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_REQUEST_KEY_NUMBER: {
+            return request_key_call(*task, a, b, c, d);
         }
         case MINIOS_PROC_LINUX_KEYCTL_NUMBER: {
             return keyctl_call(*task, a, b, c, d, e);

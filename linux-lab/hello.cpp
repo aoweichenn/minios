@@ -337,6 +337,111 @@ int32_t check_group_exit() {
 }  // namespace
 
 namespace {
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_DESCRIBE = 6;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_READ = 11;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_INSTANTIATE = 12;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_NEGATE = 13;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_ASSUME_AUTHORITY = 16;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_GET_SECURITY = 17;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_REJECT = 19;
+constexpr unsigned long MINIOS_LAB_REQUEST_KEY_KEYCTL_INSTANTIATE_IOV = 20;
+constexpr long MINIOS_LAB_REQUEST_KEY_SPEC_REQKEY_AUTH = -7;
+constexpr long MINIOS_LAB_REQUEST_KEY_SPEC_REQUESTOR = -8;
+constexpr size_t MINIOS_LAB_REQUEST_KEY_CALLOUT_BYTES = 128;
+constexpr size_t MINIOS_LAB_REQUEST_KEY_DESCRIBE_BYTES = 192;
+constexpr char MINIOS_LAB_REQUEST_KEY_AUTH_PREFIX[] = ".request_key_auth;";
+constexpr int32_t MINIOS_LAB_REQUEST_KEY_HELPER_ARGC = 8;
+constexpr int32_t MINIOS_LAB_REQUEST_KEY_HELPER_BASE = 10;
+constexpr uint32_t MINIOS_LAB_REQUEST_KEY_NEGATE_TIMEOUT = 1;
+
+bool parse_decimal_long(const char* text, long& out) {
+    if (!text || !text[0]) {
+        return false;
+    }
+    long value = 0;
+    for (const char* p = text; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        value = value * 10 + (*p - '0');
+        if (value > 0x7fffffffL) {
+            return false;
+        }
+    }
+    out = value;
+    return true;
+}
+
+int32_t run_request_key_helper(char** argv) {
+    long target = 0;
+    if (!parse_decimal_long(argv[2], target) || target <= 0) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE;
+    }
+    long ignored = 0;
+    for (int32_t i = 3; i < MINIOS_LAB_REQUEST_KEY_HELPER_ARGC; ++i) {
+        if (!parse_decimal_long(argv[i], ignored)) {
+            return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 1;
+        }
+    }
+    const auto assumed = syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_ASSUME_AUTHORITY, target, 0, 0, 0);
+    if (assumed < 0) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 2;
+    }
+    char auth_description[MINIOS_LAB_REQUEST_KEY_DESCRIBE_BYTES]{};
+    const auto described =
+        syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_DESCRIBE, MINIOS_LAB_REQUEST_KEY_SPEC_REQKEY_AUTH,
+                reinterpret_cast<unsigned long>(auth_description), sizeof(auth_description) - 1, 0);
+    const auto auth_prefix_length = strlen(MINIOS_LAB_REQUEST_KEY_AUTH_PREFIX);
+    if (described <= 0 || strncmp(auth_description, MINIOS_LAB_REQUEST_KEY_AUTH_PREFIX, auth_prefix_length) != 0) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 10;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_GET_SECURITY, MINIOS_LAB_REQUEST_KEY_SPEC_REQKEY_AUTH, 0, 0,
+                0) != 1) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 11;
+    }
+    char callout[MINIOS_LAB_REQUEST_KEY_CALLOUT_BYTES]{};
+    const auto callout_length =
+        syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_READ, MINIOS_LAB_REQUEST_KEY_SPEC_REQKEY_AUTH,
+                reinterpret_cast<unsigned long>(callout), sizeof(callout) - 1, 0);
+    if (callout_length < 0 || callout_length >= static_cast<long>(sizeof(callout))) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 3;
+    }
+    callout[callout_length] = '\0';
+    if (strcmp(callout, "fail") == 0) {
+        return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 4;
+    }
+    if (strcmp(callout, "negate") == 0) {
+        const auto result = syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_NEGATE, target,
+                                    MINIOS_LAB_REQUEST_KEY_NEGATE_TIMEOUT, MINIOS_LAB_REQUEST_KEY_SPEC_REQUESTOR, 0);
+        return result == 0 ? 0 : MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 5;
+    }
+    constexpr char MINIOS_LAB_REQUEST_KEY_REJECT_PREFIX[] = "reject:";
+    const auto reject_prefix_length = strlen(MINIOS_LAB_REQUEST_KEY_REJECT_PREFIX);
+    if (strncmp(callout, MINIOS_LAB_REQUEST_KEY_REJECT_PREFIX, reject_prefix_length) == 0) {
+        long error = 0;
+        if (!parse_decimal_long(callout + reject_prefix_length, error)) {
+            return MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 6;
+        }
+        const auto result =
+            syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_REJECT, target, MINIOS_LAB_REQUEST_KEY_NEGATE_TIMEOUT,
+                    error, MINIOS_LAB_REQUEST_KEY_SPEC_REQUESTOR);
+        return result == 0 ? 0 : MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 7;
+    }
+    if (strcmp(callout, "iov") == 0) {
+        constexpr char MINIOS_LAB_REQUEST_KEY_IOV_FIRST[] = "io";
+        constexpr char MINIOS_LAB_REQUEST_KEY_IOV_SECOND[] = "v-payload";
+        iovec parts[] = {{const_cast<char*>(MINIOS_LAB_REQUEST_KEY_IOV_FIRST), 2},
+                         {const_cast<char*>(MINIOS_LAB_REQUEST_KEY_IOV_SECOND), 9}};
+        const auto result = syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_INSTANTIATE_IOV, target,
+                                    reinterpret_cast<unsigned long>(parts), 2, MINIOS_LAB_REQUEST_KEY_SPEC_REQUESTOR);
+        return result == 0 ? 0 : MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 8;
+    }
+    const auto result =
+        syscall(SYS_keyctl, MINIOS_LAB_REQUEST_KEY_KEYCTL_INSTANTIATE, target, reinterpret_cast<unsigned long>(callout),
+                callout_length, MINIOS_LAB_REQUEST_KEY_SPEC_REQUESTOR);
+    return result == 0 ? 0 : MINIOS_LAB_REQUEST_KEY_HELPER_BASE + 9;
+}
+
 int32_t check_rename() {
     constexpr char MINIOS_LAB_RENAME_SOURCE_PATH[] = "/tmp/rename-a";
     constexpr char MINIOS_LAB_RENAME_TARGET_PATH[] = "/tmp/rename-b";
@@ -389,6 +494,9 @@ int32_t check_rename() {
 }  // namespace
 
 int main(int32_t argc, char** argv) {
+    if (argc == MINIOS_LAB_REQUEST_KEY_HELPER_ARGC && !strcmp(argv[1], "create")) {
+        return run_request_key_helper(argv);
+    }
     if (argc == 2 && !strcmp(argv[1], "exit-group")) {
         return check_group_exit();
     }

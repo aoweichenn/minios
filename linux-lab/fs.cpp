@@ -2201,9 +2201,13 @@ constexpr unsigned long MINIOS_LAB_FS_KEYCTL_LINK = 8;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_UNLINK = 9;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SEARCH = 10;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_READ = 11;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INSTANTIATE = 12;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING = 14;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SET_TIMEOUT = 15;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_ASSUME_AUTHORITY = 16;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_SECURITY = 17;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_SESSION_TO_PARENT = 18;
+constexpr unsigned long MINIOS_LAB_FS_KEYCTL_REJECT = 19;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_INVALIDATE = 21;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_GET_PERSISTENT = 22;
 constexpr unsigned long MINIOS_LAB_FS_KEYCTL_RESTRICT_KEYRING = 29;
@@ -2223,6 +2227,22 @@ constexpr size_t MINIOS_LAB_FS_KEY_DESCRIBE_BYTES = 192;
 constexpr size_t MINIOS_LAB_FS_KEY_PAYLOAD_BYTES = 64;
 constexpr size_t MINIOS_LAB_FS_KEY_RING_MEMBERS = 4;
 constexpr char MINIOS_LAB_FS_HUGE_MOUNT[] = "/tmp/abi/tmpfs-huge";
+constexpr char MINIOS_LAB_FS_REQUEST_KEY_DIR[] = "/sbin";
+constexpr char MINIOS_LAB_FS_REQUEST_KEY_SOURCE[] = "/musl";
+constexpr char MINIOS_LAB_FS_REQUEST_KEY_HELPER[] = "/sbin/request-key";
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_NO_CHANGE = -1;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_DEFAULT = 0;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_THREAD = 1;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_PROCESS = 2;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_SESSION = 3;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_USER = 4;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_USER_SESSION = 5;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_GROUP = 6;
+constexpr int64_t MINIOS_LAB_FS_REQKEY_DEFL_REQUESTOR = 7;
+constexpr int64_t MINIOS_LAB_FS_REQUEST_KEY_INVALID_DEFL = 99;
+constexpr int64_t MINIOS_LAB_FS_REQUEST_KEY_REJECT_ERROR = 42;
+constexpr int64_t MINIOS_LAB_FS_REQUEST_KEY_RESTART_ERROR = 512;
+constexpr size_t MINIOS_LAB_FS_REQUEST_KEY_COPY_BYTES = 1024;
 constexpr char MINIOS_LAB_FS_HUGE_FILE[] = "/tmp/abi/tmpfs-huge/file";
 constexpr char MINIOS_LAB_FS_HUGE_NEVER_FILE[] = "/tmp/abi/tmpfs-huge/never";
 constexpr char MINIOS_LAB_FS_HUGE_ADVISE_FILE[] = "/tmp/abi/tmpfs-huge/advise";
@@ -31869,6 +31889,209 @@ int32_t run_keyring_abi_checks() {
     return 0;
 }
 
+int32_t run_request_key_checks() {
+    (void)unlink(MINIOS_LAB_FS_REQUEST_KEY_HELPER);
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-no-helper", "request-no-helper",
+                static_cast<unsigned long>(0)) != -1 ||
+        errno != ENOENT) {
+        return 37;
+    }
+    if (mkdir(MINIOS_LAB_FS_REQUEST_KEY_DIR, 0755) != 0) {
+        if (errno != EEXIST) {
+            return 37;
+        }
+    }
+    const auto helper_source = open(MINIOS_LAB_FS_REQUEST_KEY_SOURCE, O_RDONLY);
+    if (helper_source < 0) {
+        return 37;
+    }
+    const auto helper_target = open(MINIOS_LAB_FS_REQUEST_KEY_HELPER, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (helper_target < 0) {
+        close(helper_source);
+        return 37;
+    }
+    char copy_buffer[MINIOS_LAB_FS_REQUEST_KEY_COPY_BYTES]{};
+    bool copied = true;
+    for (;;) {
+        const auto count = read(helper_source, copy_buffer, sizeof(copy_buffer));
+        if (count < 0) {
+            copied = false;
+            break;
+        }
+        if (count == 0) {
+            break;
+        }
+        ssize_t offset = 0;
+        while (offset < count) {
+            const auto written = write(helper_target, copy_buffer + offset, static_cast<size_t>(count - offset));
+            if (written <= 0) {
+                copied = false;
+                break;
+            }
+            offset += written;
+        }
+        if (!copied) {
+            break;
+        }
+    }
+    close(helper_source);
+    close(helper_target);
+    if (!copied) {
+        return 37;
+    }
+    if (chmod(MINIOS_LAB_FS_REQUEST_KEY_HELPER, 0755) != 0) {
+        return 37;
+    }
+    const auto request_session =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_JOIN_SESSION_KEYRING, "minios-request-key-session", 0, 0, 0);
+    if (request_session <= 0) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_NO_CHANGE, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_DEFAULT) {
+        return 38;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_GROUP, 0, 0, 0) != -1 ||
+        errno != EINVAL) {
+        return 38;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQUEST_KEY_INVALID_DEFL, 0, 0, 0) !=
+            -1 ||
+        errno != EINVAL) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_THREAD, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_DEFAULT) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_PROCESS, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_THREAD) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_SESSION, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_PROCESS) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_USER, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_SESSION) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_USER_SESSION, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_USER) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_REQUESTOR, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_USER_SESSION) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_DEFAULT, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_REQUESTOR) {
+        return 38;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SET_REQKEY_KEYRING, MINIOS_LAB_FS_REQKEY_DEFL_NO_CHANGE, 0, 0, 0) !=
+        MINIOS_LAB_FS_REQKEY_DEFL_DEFAULT) {
+        return 38;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-missing", static_cast<unsigned long>(0), 0) != -1 ||
+        errno != ENOKEY) {
+        return 39;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "unknown-type", "minios-request-unknown", static_cast<unsigned long>(0), 0) != -1 ||
+        errno != ENOKEY) {
+        return 39;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_ASSUME_AUTHORITY, 0, 0, 0, 0) != 0) {
+        return 40;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_ASSUME_AUTHORITY, static_cast<unsigned long>(-1), 0, 0, 0) != -1 ||
+        errno != EINVAL) {
+        return 40;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_INSTANTIATE, 0, 0, 0, 0) != -1 || errno != EPERM) {
+        return 40;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_REJECT, 0, 1, 0, 0) != -1 || errno != EINVAL) {
+        return 40;
+    }
+    errno = 0;
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_REJECT, 0, 1, MINIOS_LAB_FS_REQUEST_KEY_RESTART_ERROR, 0) != -1 ||
+        errno != EINVAL) {
+        return 40;
+    }
+    errno = 0;
+    const auto request_key = syscall(SYS_request_key, "user", "minios-request-key", "request-payload", request_session);
+    if (request_key <= 0) {
+        return 41;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_SEARCH, request_session, "user", "minios-request-key", 0) !=
+        request_key) {
+        return 41;
+    }
+    char request_payload[MINIOS_LAB_FS_KEY_PAYLOAD_BYTES]{};
+    const auto request_length = syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, request_key,
+                                        reinterpret_cast<unsigned long>(request_payload), sizeof(request_payload), 0);
+    constexpr char MINIOS_LAB_FS_REQUEST_KEY_PAYLOAD[] = "request-payload";
+    if (request_length != static_cast<long>(strlen(MINIOS_LAB_FS_REQUEST_KEY_PAYLOAD))) {
+        return 41;
+    }
+    if (memcmp(request_payload, MINIOS_LAB_FS_REQUEST_KEY_PAYLOAD, strlen(MINIOS_LAB_FS_REQUEST_KEY_PAYLOAD)) != 0) {
+        return 41;
+    }
+    if (syscall(SYS_request_key, "user", "minios-request-key", "request-payload", request_session) != request_key) {
+        return 42;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-reject", "reject:42", request_session) != -1 ||
+        errno != MINIOS_LAB_FS_REQUEST_KEY_REJECT_ERROR) {
+        return 43;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-reject", "reject:42", request_session) != -1 ||
+        errno != MINIOS_LAB_FS_REQUEST_KEY_REJECT_ERROR) {
+        return 43;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-negate", "negate", request_session) != -1 || errno != ENOKEY) {
+        return 44;
+    }
+    errno = 0;
+    if (syscall(SYS_request_key, "user", "minios-request-negate", "negate", request_session) != -1 || errno != ENOKEY) {
+        return 44;
+    }
+    errno = 0;
+    const auto request_iov_key = syscall(SYS_request_key, "user", "minios-request-iov", "iov", request_session);
+    if (request_iov_key <= 0) {
+        return 45;
+    }
+    char request_iov_payload[MINIOS_LAB_FS_KEY_PAYLOAD_BYTES]{};
+    const auto request_iov_length =
+        syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_READ, request_iov_key,
+                reinterpret_cast<unsigned long>(request_iov_payload), sizeof(request_iov_payload), 0);
+    constexpr char MINIOS_LAB_FS_REQUEST_KEY_IOV_PAYLOAD[] = "iov-payload";
+    if (request_iov_length != static_cast<long>(strlen(MINIOS_LAB_FS_REQUEST_KEY_IOV_PAYLOAD))) {
+        return 45;
+    }
+    if (memcmp(request_iov_payload, MINIOS_LAB_FS_REQUEST_KEY_IOV_PAYLOAD,
+               strlen(MINIOS_LAB_FS_REQUEST_KEY_IOV_PAYLOAD)) != 0) {
+        return 45;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, request_key, request_session, 0, 0) != 0) {
+        return 46;
+    }
+    if (syscall(SYS_keyctl, MINIOS_LAB_FS_KEYCTL_UNLINK, request_iov_key, request_session, 0, 0) != 0) {
+        return 46;
+    }
+    return 0;
+}
+
 bool read_tmpfs_huge_metrics(uint64_t& active, uint64_t& total, uint64_t& fallback) {
     char text[MINIOS_LAB_FS_HUGE_METRICS_BYTES]{};
     size_t length = 0;
@@ -36407,6 +36630,12 @@ int32_t userns() {
         const auto fs_semantics_result = run_userns_fs_semantics();
         if (fs_semantics_result) {
             result = 2000 + fs_semantics_result;
+        }
+    }
+    if (!result) {
+        const auto request_key_result = run_request_key_checks();
+        if (request_key_result) {
+            result = 2200 + request_key_result;
         }
     }
     if (!result) {

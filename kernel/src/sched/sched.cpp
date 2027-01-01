@@ -912,7 +912,8 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
 }
 
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp, const char* const* cmdline,
-                      usize cmdline_count, const u64* saved_auxv, usize saved_auxv_words, fs::File* stdin_file) {
+                      usize cmdline_count, const u64* saved_auxv, usize saved_auxv_words, fs::File* stdin_file,
+                      u32 session_keyring_serial) {
     auto* task = new Task();
     if (!task) {
         return nullptr;
@@ -991,6 +992,14 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
                                    ? saved_auxv_words
                                    : static_cast<usize>(abi::MINIOS_ABI_EXEC_AUXV_WORDS);
             memcpy(task->process->saved_auxv, saved_auxv, words * sizeof(u64));
+        }
+        if (session_keyring_serial && !fs::keyring_attach_initial_session(*task->process, session_keyring_serial)) {
+            delete task->signals;
+            delete task->process;
+            fs::fd_table_put(task->fd_table);
+            mm::buddy::free_pages(task->kstack_base, MINIOS_SCHED_STACK_PAGE_ORDER);
+            delete task;
+            return nullptr;
         }
         tf->sstatus |= arch::MINIOS_ARCH_SSTATUS_FS_INITIAL;
     }  // SPP=0 (U-Mode), SPIE=1 (IRQs enabled on sret)
@@ -1222,6 +1231,7 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 process.cap_bounding = parent->cap_bounding;
                 process.cap_ambient = parent->cap_ambient;
                 process.securebits = parent->securebits;
+                process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;
                 process.thp_disable = parent->thp_disable;

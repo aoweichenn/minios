@@ -118,6 +118,7 @@ CXX_SRCS := \
 	kernel/src/proc/seccomp_notify.cpp \
 	kernel/src/proc/pidfd.cpp \
 	kernel/src/proc/coredump.cpp \
+	kernel/src/proc/usermode_helper.cpp \
 	kernel/src/proc/linux_abi.cpp \
 	kernel/src/proc/linux_ipc.cpp \
 	kernel/src/proc/linux_sysvipc.cpp \

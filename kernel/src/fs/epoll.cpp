@@ -406,8 +406,14 @@ isize epoll_wait(File* ep_file, EpollEvent* out_events, usize max_events, i64 ti
             const auto revents = item->target->fops->poll(item->target, nullptr);
             {
                 sync::IrqLockGuard guard(ep->lock);
-                const auto matched = revents & (item->interest.mask);
-                if (item->state != MINIOS_FS_EPOLL_REMOVED_STATE && matched) {
+                auto matched = item->state == MINIOS_FS_EPOLL_REMOVED_STATE ? 0 : revents & item->interest.mask;
+                const auto consume = item->target->fops->consume_priority;
+                if (consume && (matched & MINIOS_FS_EPOLL_PRI_MASK)) {
+                    if (!consume(item->target)) {
+                        matched &= ~MINIOS_FS_EPOLL_PRI_MASK;
+                    }
+                }
+                if (matched) {
                     out_events[reported++] = {matched, item->interest.data};
                     if (!item->interest.edge) {
                         queue_locked(item);

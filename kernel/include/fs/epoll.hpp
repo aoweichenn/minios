@@ -6,6 +6,7 @@ namespace fs {
 
 // Epoll event flags (matching Linux uapi/linux/eventpoll.h)
 constexpr u32 MINIOS_FS_EPOLL_IN_MASK = MINIOS_FS_POLL_IN_MASK;
+constexpr u32 MINIOS_FS_EPOLL_PRI_MASK = MINIOS_FS_POLL_PRI_MASK;
 constexpr u32 MINIOS_FS_EPOLL_OUT_MASK = MINIOS_FS_POLL_OUT_MASK;
 constexpr u32 MINIOS_FS_EPOLL_ERR_MASK = MINIOS_FS_POLL_ERR_MASK;
 constexpr u32 MINIOS_FS_EPOLL_HUP_MASK = MINIOS_FS_POLL_HUP_MASK;

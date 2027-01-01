@@ -234,6 +234,7 @@ __attribute__((noinline)) void check_pressure_switch() {
     parent->pids_current = MINIOS_TESTS_CONTAINERS_IO_PARENT_TASKS;
     task->cgroup = child.get();
     const auto sample = [&]() {
+        cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE, 0, 1);
         cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, MINIOS_TESTS_CONTAINERS_IO_STALL_US,
                              MINIOS_TESTS_CONTAINERS_IO_STALL_US);
     };
@@ -249,6 +250,10 @@ __attribute__((noinline)) void check_pressure_switch() {
     cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE, 1, 0);
     cgroup_set_pressure(*child, true);
     const auto io = cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE);
+    const auto irq = cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE);
+    KASSERT(!irq.some_total_us && irq.full_total_us == 1, "pressure: IRQ must only report full while enabled");
+    const auto parent_irq = cgroup_pressure_snapshot(*parent, MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE);
+    KASSERT(parent_irq.full_total_us == irq.full_total_us + 1, "pressure: IRQ ancestor missing disabled child sample");
     KASSERT(io.some_total_us == MINIOS_TESTS_CONTAINERS_IO_STALL_US, "pressure: disabled child changed total");
     KASSERT(io.full_total_us == io.some_total_us, "pressure: single-task stall");
     KASSERT(!cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE).some_total_us,

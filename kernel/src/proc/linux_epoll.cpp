@@ -9,7 +9,7 @@ namespace proc::linux_abi::detail {
 namespace {
 constexpr u32 MINIOS_PROC_EPOLL_SUPPORTED_MASK = fs::MINIOS_FS_EPOLL_IN_MASK | fs::MINIOS_FS_EPOLL_OUT_MASK |
                                                  fs::MINIOS_FS_EPOLL_ERR_MASK | fs::MINIOS_FS_EPOLL_HUP_MASK |
-                                                 fs::MINIOS_FS_EPOLL_ET_MASK;
+                                                 fs::MINIOS_FS_EPOLL_PRI_MASK | fs::MINIOS_FS_EPOLL_ET_MASK;
 constexpr usize MINIOS_PROC_EPOLL_BATCH_LIMIT = 32;
 constexpr u64 MINIOS_PROC_EPOLL_SECOND_MS = 1000;
 

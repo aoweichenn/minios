@@ -141,6 +141,7 @@ enum class PressureResource : u8 {
     MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
     MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
     MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE,
+    MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE,
 };
 
 struct CgroupPressureAverage {
@@ -231,6 +232,7 @@ struct Cgroup {
     CgroupPressure cpu_pressure{};
     CgroupPressure memory_pressure{};
     CgroupPressure io_pressure{};
+    CgroupPressure irq_pressure{};
     IoUsage io_usage{};
     IoLimiter io_limiter{};
     HugeTlbState hugetlb{};
@@ -405,6 +407,9 @@ void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some
 // 在组锁下完成，无分配、常数时间。快照的平均值单位为百分之一百分点。
 void cgroup_set_pressure(Cgroup& group, bool enabled);
 [[nodiscard]] CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup& group, PressureResource resource);
+// Sample the selected cumulative counter and enabled bit under one group
+// lock, without advancing averages. O(1), no allocation, safe from an IRQ.
+[[nodiscard]] u64 cgroup_pressure_total(Cgroup& group, PressureResource resource, bool full, bool& enabled);
 // 在用户缺页或全局 OOM 路径执行 OOM 策略；若组启用 memory.oom.group，则杀死整个子树。
 // 返回 true 表示执行了组级杀死。
 bool cgroup_handle_oom(sched::Task& task);

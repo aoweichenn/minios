@@ -1,4 +1,6 @@
+#include <arch/timer.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <fs/detail/pressure_window.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
@@ -77,6 +79,7 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_HUGETLB_EVENTS_KIND = 56,
     MINIOS_FS_CGROUPFS_HUGETLB_LOCAL_KIND = 57,
     MINIOS_FS_CGROUPFS_HUGETLB_NUMA_KIND = 58,
+    MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND = 59,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -125,6 +128,29 @@ struct CgroupFileState {
     u64 peak_pages = 0;
     lib::ListHead peak_link{};
 };
+
+struct PressureFile final : CgroupFileState {
+    proc::Cgroup* group = nullptr;  // Pinned by the open inode.
+    proc::PressureResource resource{};
+    bool privileged = false;
+    bool full = false;
+    detail::PressureWindow window{};
+    lib::Atomic<bool> armed{false};
+    lib::Atomic<bool> ready{false};
+    sched::WaitQueueHead waiters{};
+    lib::ListHead link{};
+};
+
+constexpr usize MINIOS_FS_CGROUPFS_PRESSURE_TRIGGER_LIMIT = 64;
+// The timer and last close serialize list access. Group locks are released
+// before notifying epoll. Readiness probes and delivery never take this lock.
+constinit sync::IrqSpinLock g_pressure_lock;
+constinit lib::ListHead g_pressure_files;
+constinit lib::Atomic<usize> g_pressure_count{0};
+
+PressureFile& pressure_file(File* file) {
+    return *static_cast<PressureFile*>(static_cast<CgroupFileState*>(file->priv));
+}
 
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_CAPACITY_ROUNDING = 5000;
 
@@ -285,6 +311,10 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
     }
     if (strcmp(name, "io.pressure") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND;
+        return true;
+    }
+    if (strcmp(name, "irq.pressure") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND;
         return true;
     }
     if (strcmp(name, "io.stat") == 0) {
@@ -519,14 +549,37 @@ bool pressure_enabled(const proc::Cgroup& group) {
     return group.pressure_enabled;
 }
 
+bool is_pressure_resource(CgroupFileKind kind) {
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND;
+}
+
+proc::PressureResource pressure_resource(CgroupFileKind kind) {
+    using enum proc::PressureResource;
+    switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND: {
+            return MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND: {
+            return MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND: {
+            return MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE;
+        }
+        default: {
+            return MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE;
+        }
+    }
+}
+
 bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND) {
         return group == proc::container::root_cgroup();
     }
     // PSI files belong to the core hierarchy, including root and threaded groups.
-    const auto cpu_or_memory = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND ||
-                               kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND;
-    if (cpu_or_memory || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND) {
+    if (is_pressure_resource(kind)) {
         return pressure_enabled(*group);
     }
     if (group == proc::container::root_cgroup() && cgroup_kind_root_hidden(kind)) {
@@ -564,6 +617,9 @@ bool is_hugetlb_limit(CgroupFileKind kind) {
 }
 
 bool cgroup_file_is_writable(CgroupFileKind kind) {
+    if (is_pressure_resource(kind)) {
+        return true;
+    }
     if (is_hugetlb_limit(kind)) {
         return true;
     }
@@ -875,15 +931,18 @@ void append_pressure_average(CgroupOutput& out, u32 hundredths) {
 
 void render_pressure(proc::Cgroup* group, CgroupOutput& out, proc::PressureResource resource) {
     const auto snapshot = proc::container::cgroup_pressure_snapshot(*group, resource);
-    out.append_text("some avg10=");
-    append_pressure_average(out, snapshot.some_avg10_hundredths);
-    out.append_text(" avg60=");
-    append_pressure_average(out, snapshot.some_avg60_hundredths);
-    out.append_text(" avg300=");
-    append_pressure_average(out, snapshot.some_avg300_hundredths);
-    out.append_text(" total=");
-    out.append_u64(snapshot.some_total_us);
-    out.append_text("\nfull avg10=");
+    if (resource != proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE) {
+        out.append_text("some avg10=");
+        append_pressure_average(out, snapshot.some_avg10_hundredths);
+        out.append_text(" avg60=");
+        append_pressure_average(out, snapshot.some_avg60_hundredths);
+        out.append_text(" avg300=");
+        append_pressure_average(out, snapshot.some_avg300_hundredths);
+        out.append_text(" total=");
+        out.append_u64(snapshot.some_total_us);
+        out.append_char('\n');
+    }
+    out.append_text("full avg10=");
     append_pressure_average(out, snapshot.full_avg10_hundredths);
     out.append_text(" avg60=");
     append_pressure_average(out, snapshot.full_avg60_hundredths);
@@ -1340,16 +1399,11 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_memory_oom_group(group, out);
             break;
         }
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND: {
-            render_pressure(group, out, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE);
-            break;
-        }
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND: {
-            render_pressure(group, out, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE);
-            break;
-        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IRQ_PRESSURE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_PRESSURE_KIND: {
-            render_pressure(group, out, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE);
+            render_pressure(group, out, pressure_resource(kind));
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND: {
@@ -1465,6 +1519,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
 
 extern const FileOps MINIOS_FS_CGROUPFS_RO_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_RW_FILE_OPS;
+extern const FileOps MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_FILE_INODE_OPS;
 
@@ -1520,6 +1575,9 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     inode->sb = sb;
     inode->iops = &MINIOS_FS_CGROUPFS_FILE_INODE_OPS;
     inode->fops = cgroup_file_is_writable(kind) ? &MINIOS_FS_CGROUPFS_RW_FILE_OPS : &MINIOS_FS_CGROUPFS_RO_FILE_OPS;
+    if (is_pressure_resource(kind)) {
+        inode->fops = &MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS;
+    }
     inode->fs_priv = data;
     inode->init_lists();
     auto* const task = sched::current();
@@ -1714,6 +1772,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cpu.pressure",
                                  "memory.pressure",
                                  "io.pressure",
+                                 "irq.pressure",
                                  "io.stat",
                                  "io.max",
                                  "cgroup.pressure",
@@ -1909,6 +1968,99 @@ bool parse_cgroup_u64(const char* text, usize length, usize& position, u64& out)
     }
     out = value;
     return true;
+}
+
+i64 pressure_open(File* file) {
+    auto* const state = new PressureFile();
+    if (!state) {
+        return static_cast<i64>(MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    const auto& data = *static_cast<CgroupFileData*>(file->inode->fs_priv);
+    state->group = data.group;
+    state->resource = pressure_resource(data.kind);
+    state->waiters.init("psi");
+    const auto* const task = sched::current();
+    if (task && task->process) {
+        state->privileged =
+            proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+    }
+    file->priv = static_cast<CgroupFileState*>(state);
+    return 0;
+}
+
+void pressure_close(File* file) {
+    auto& state = pressure_file(file);
+    if (state.armed.load()) {
+        sync::IrqLockGuard guard(g_pressure_lock);
+        state.link.unlink();
+        g_pressure_count.fetch_sub(1);
+    }
+    file->priv = nullptr;
+    delete &state;
+}
+
+u32 pressure_poll(File* file, sched::WaitQueueHead** queue) {
+    auto& state = pressure_file(file);
+    if (queue) {
+        *queue = &state.waiters;
+    }
+    constexpr u32 MINIOS_FS_CGROUPFS_PRESSURE_POLL_DEFAULT = MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_OUT_MASK;
+    if (!state.armed.load()) {
+        return MINIOS_FS_CGROUPFS_PRESSURE_POLL_DEFAULT | MINIOS_FS_POLL_ERR_MASK | MINIOS_FS_POLL_PRI_MASK;
+    }
+    return MINIOS_FS_CGROUPFS_PRESSURE_POLL_DEFAULT | (state.ready.load() ? MINIOS_FS_POLL_PRI_MASK : 0);
+}
+
+bool pressure_consume(File* file) {
+    auto& state = pressure_file(file);
+    if (!state.armed.load()) {
+        return true;
+    }
+    return state.ready.exchange(false);
+}
+
+FileError arm_pressure(PressureFile& state, const char* text, usize length) {
+    if (state.armed.load()) {
+        return MINIOS_FS_ERROR_BUSY_CODE;
+    }
+    constexpr usize MINIOS_FS_CGROUPFS_PRESSURE_LABEL_BYTES = 4;
+    auto position = MINIOS_FS_CGROUPFS_PRESSURE_LABEL_BYTES;
+    if (length <= position || !is_cgroup_space(text[position])) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    const auto full = memcmp(text, "full", position) == 0;
+    if (!full && memcmp(text, "some", position)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!full && state.resource == proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    u64 threshold_us = 0;
+    u64 window_us = 0;
+    if (!parse_cgroup_u64(text, length, position, threshold_us)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (!parse_cgroup_u64(text, length, position, window_us) || skip_cgroup_space(text, length, position)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    sync::IrqLockGuard guard(g_pressure_lock);
+    if (g_pressure_count.load() >= MINIOS_FS_CGROUPFS_PRESSURE_TRIGGER_LIMIT) {
+        return MINIOS_FS_ERROR_FULL_CODE;
+    }
+    bool enabled = false;
+    const auto total = proc::container::cgroup_pressure_total(*state.group, state.resource, full, enabled);
+    if (!enabled) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    const auto armed = state.window.arm(arch::timer::microseconds(), total, threshold_us, window_us, state.privileged);
+    if (!armed) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    state.full = full;
+    g_pressure_files.push_back(&state.link);
+    state.armed.store(true);
+    g_pressure_count.fetch_add(1);
+    return MINIOS_FS_ERROR_NONE_CODE;
 }
 
 FileError parse_cpuset_mask(const char* text, usize length, arch::CpuMask& mask) {
@@ -2614,11 +2766,12 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!buf) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
-    if (file->offset != 0) {
-        return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
-    }
     auto* const data = static_cast<CgroupFileData*>(file->inode->fs_priv);
     if (!data || !data->group) {
+        return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    const auto pressure = is_pressure_resource(data->kind);
+    if (file->offset != 0 && !pressure) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
     }
     if (!cgroup_kind_available(data->group, data->kind)) {
@@ -2627,7 +2780,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
     if (!cgroup_file_is_writable(data->kind)) {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }
-    if (!cgroupfs_can_manage(file)) {
+    if (!pressure && !cgroupfs_can_manage(file)) {
         return static_cast<isize>(MINIOS_FS_ERROR_PERMISSION_CODE);
     }
     if (proc::container::cgroup_nsdelegate_enabled()) {
@@ -2644,8 +2797,13 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
     }
     const auto* const text = static_cast<const char*>(buf);
-    if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
-        data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND) {
+    if (pressure) {
+        const auto result = arm_pressure(pressure_file(file), text, length);
+        if (result != MINIOS_FS_ERROR_NONE_CODE) {
+            return static_cast<isize>(result);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND ||
+               data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_THREADS_KIND) {
         u32 pid = 0;
         if (!parse_cgroup_pid(text, length, pid)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
@@ -2911,6 +3069,16 @@ const FileOps MINIOS_FS_CGROUPFS_RW_FILE_OPS = {
     .write_returns_errno = true,
 };
 
+const FileOps MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS = {
+    .read = cgroupfs_read,
+    .write = cgroupfs_write,
+    .poll = pressure_poll,
+    .close = pressure_close,
+    .open = pressure_open,
+    .write_returns_errno = true,
+    .consume_priority = pressure_consume,
+};
+
 Inode* cgroupfs_create_file(Inode*, const char*, Inode*, FileError& error, const InodeAttributes&) {
     error = MINIOS_FS_ERROR_READ_ONLY_CODE;
     return nullptr;
@@ -2930,6 +3098,26 @@ const InodeOps MINIOS_FS_CGROUPFS_FILE_INODE_OPS = {
 };
 
 }  // namespace
+
+void cgroup_pressure_tick() {
+    if (!g_pressure_count.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+        return;
+    }
+    sync::IrqLockGuard guard(g_pressure_lock);
+    const auto now_us = arch::timer::microseconds();
+    for (auto* link = g_pressure_files.next; link != &g_pressure_files; link = link->next) {
+        auto* const state = lib::container_of(link, &PressureFile::link);
+        bool enabled = false;
+        const auto total = proc::container::cgroup_pressure_total(*state->group, state->resource, state->full, enabled);
+        const auto notify = state->window.sample(now_us, total, enabled);
+        if (notify) {
+            const auto pending = state->ready.exchange(true);
+            if (!pending) {
+                state->waiters.wake_all(MINIOS_FS_POLL_PRI_MASK);
+            }
+        }
+    }
+}
 
 bool cgroup_from_file(File& file, proc::Cgroup*& group) {
     group = nullptr;

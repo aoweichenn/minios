@@ -127,6 +127,7 @@ enum class FileError : i32 {
 
 // Poll / Epoll event masks
 constexpr u32 MINIOS_FS_POLL_IN_MASK = 0x001;
+constexpr u32 MINIOS_FS_POLL_PRI_MASK = 0x002;
 constexpr u32 MINIOS_FS_POLL_OUT_MASK = 0x004;
 constexpr u32 MINIOS_FS_POLL_ERR_MASK = 0x008;
 constexpr u32 MINIOS_FS_POLL_HUP_MASK = 0x010;
@@ -232,6 +233,9 @@ struct FileOps {
     i64 (*ioctl)(File* file, u64 request, u64 argument) = nullptr;
     // 为真时 write 直接返回负 errno，调用方不再把 -1 统一解释为 EIO。
     bool write_returns_errno = false;
+    // Optional single-consumer priority event. Only called at delivery, under
+    // the epoll instance lock. Must be lock-free; false means already taken.
+    bool (*consume_priority)(File* file) = nullptr;
 };
 
 struct ExportOps {
@@ -736,6 +740,9 @@ enum class NamespaceFileKind : u8 {
 [[nodiscard]] bool proc_cgroup_namespace_from_file(File& file, proc::CgroupNamespace*& ns);
 // 识别 cgroup2 目录 fd 并返回其所属 cgroup；借用指针，调用者持有文件引用。
 [[nodiscard]] bool cgroup_from_file(File& file, proc::Cgroup*& group);
+// CPU 0 timer callback, IRQ-safe. Scans a bounded set of armed descriptions
+// and wakes their subscribers, without allocating or retaining file pointers.
+void cgroup_pressure_tick();
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);

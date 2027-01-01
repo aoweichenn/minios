@@ -123,6 +123,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     if (is_irq) {
         // 只有硬件中断不能睡眠或迁核。系统调用和用户异常可以直接退出任务。
         auto& cpu = current_cpu();
+        const auto interrupted_task = dispatch_task && !dispatch_task->is_idle;
+        const auto measure_irq = interrupted_task && cpu.irq_depth == 0;
+        const auto started_us = measure_irq ? arch::timer::microseconds() : 0;
         ++cpu.irq_depth;
         switch (code) {
             case MINIOS_ARCH_IRQ_SOFTWARE_CODE: {
@@ -151,6 +154,11 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 lib::kprintf("[trap] Unhandled interrupt: %s (code=%lu)\n", arch::trap::cause_name(tf->scause), code);
                 break;
             }
+        }
+        if (measure_irq) {
+            const auto elapsed_us = arch::timer::microseconds() - started_us;
+            proc::container::cgroup_note_pressure(
+                *dispatch_task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE, 0, elapsed_us);
         }
         --cpu.irq_depth;
     } else {

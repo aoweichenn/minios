@@ -158,6 +158,9 @@ void reset_pressure_locked(CgroupPressure& pressure, u64 now_us) {
 }
 
 CgroupPressure& pressure_for(Cgroup& group, PressureResource resource) {
+    if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE) {
+        return group.irq_pressure;
+    }
     if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE) {
         return group.io_pressure;
     }
@@ -167,6 +170,17 @@ CgroupPressure& pressure_for(Cgroup& group, PressureResource resource) {
 
 void note_pressure_locked(Cgroup& group, PressureResource resource, u64 some_us, u64 full_us, u64 now_us) {
     auto& pressure = pressure_for(group, resource);
+    if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IRQ_RESOURCE) {
+        // IRQ has only a full state. Accumulate at interrupt exit and amortize
+        // fixed-point window updates; reads and switch changes flush sooner.
+        constexpr u64 MINIOS_PROC_CONTAINER_PSI_IRQ_FLUSH_US = 100000;
+        pressure.full_total_us = pressure_add_saturating(pressure.full_total_us, full_us);
+        pressure.full_pending_us = pressure_add_saturating(pressure.full_pending_us, full_us);
+        if (now_us - pressure.last_update_us >= MINIOS_PROC_CONTAINER_PSI_IRQ_FLUSH_US) {
+            pressure_flush_locked(pressure, now_us);
+        }
+        return;
+    }
     const auto normalized_some = some_us > full_us ? some_us : full_us;
     pressure.some_total_us = pressure_add_saturating(pressure.some_total_us, normalized_some);
     pressure.full_total_us = pressure_add_saturating(pressure.full_total_us, full_us);
@@ -645,6 +659,7 @@ void init() {
     reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.io_pressure, pressure_now);
+    reset_pressure_locked(g_root_cgroup.irq_pressure, pressure_now);
     g_root_cgroup.memory_swap_max_set = false;
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
@@ -775,8 +790,16 @@ void cgroup_set_pressure(Cgroup& group, bool enabled) {
     pressure_flush_locked(group.cpu_pressure, now_us);
     pressure_flush_locked(group.memory_pressure, now_us);
     pressure_flush_locked(group.io_pressure, now_us);
+    pressure_flush_locked(group.irq_pressure, now_us);
     group.pressure_enabled = enabled;
     g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
+u64 cgroup_pressure_total(Cgroup& group, PressureResource resource, bool full, bool& enabled) {
+    sync::IrqLockGuard guard(group.lock);
+    const auto& pressure = pressure_for(group, resource);
+    enabled = group.pressure_enabled;
+    return full ? pressure.full_total_us : pressure.some_total_us;
 }
 
 CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup& group, PressureResource resource) {
@@ -1521,6 +1544,7 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     reset_pressure_locked(cg->cpu_pressure, pressure_now);
     reset_pressure_locked(cg->memory_pressure, pressure_now);
     reset_pressure_locked(cg->io_pressure, pressure_now);
+    reset_pressure_locked(cg->irq_pressure, pressure_now);
     if (cpu_quota_ticks) {
         const auto quota_us = cpu_quota_ticks > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US
                                   ? UINT64_MAX

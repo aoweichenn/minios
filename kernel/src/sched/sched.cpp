@@ -2214,6 +2214,9 @@ void on_timer_tick() {
 
     // 2. Account vruntime & trigger preemption if slice expired
     arch::PerCpu& pcpu = arch::current_cpu();
+    if (pcpu.cpu_index == 0) {
+        fs::cgroup_pressure_tick();
+    }
     Task* cur = static_cast<Task*>(pcpu.current_task);
     if (cur && !cur->is_idle) {
         if (cur->cgroup) {

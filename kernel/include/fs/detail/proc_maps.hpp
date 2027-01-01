@@ -8,15 +8,21 @@ struct MmStruct;
 }
 
 namespace fs::detail {
+enum class MapReport : u8 {
+    MINIOS_FS_MAPS_LIST,
+    MINIOS_FS_MAPS_DETAILS,
+    MINIOS_FS_MAPS_ROLLUP,
+};
 // One maps listing per open description. The caller serializes refresh
 // and reads with the proc inode I/O lock, and supplies an authorized mm
 // reference. No task or mm is retained between reads.
 class MapSnapshot {
 public:
     // Capture the complete listing, or return negative errno without
-    // exposing a partial row. O(VMAs + output bytes), up to 1 MiB of
-    // retained text. Allocation and path resolution precede the mm lock.
-    [[nodiscard]] i64 refresh(mm::MmStruct& space);
+    // exposing a partial row. O(VMAs + output bytes), plus a sparse page
+    // table walk and cache lookups for memory statistics. Up to 1 MiB of
+    // retained text. Allocation and path resolution precede the mm walk.
+    [[nodiscard]] i64 refresh(mm::MmStruct& space, MapReport report);
     void invalidate() { this->size_ = 0; }
     [[nodiscard]] const char* bytes() const { return this->text_.get(); }
     [[nodiscard]] usize size() const { return this->size_; }

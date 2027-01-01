@@ -62,6 +62,10 @@ void init(usize max_pages = MINIOS_FS_CACHE_DEFAULT_PAGES);
 CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure = nullptr, bool* block_read = nullptr);
 void mark_dirty(CachedPage* cp);
 void release_page(CachedPage* cp);
+// Sample an existing mapped frame without faulting it in or touching LRU
+// state. Caller pins inode and frame. Under the cache lock, O(cached pages)
+// with the list index, no allocation. Stale or absent entries return false.
+[[nodiscard]] bool mapped_page_dirty(Inode& inode, u64 index, paddr_t frame);
 
 // 调用者持有 io_lock。只同步与直接 I/O 重叠的缓存页，不填充缓存。
 // 成功时若页已存在，通过 pinned 转交一个引用，调用者在直接传输结束后 release_page。

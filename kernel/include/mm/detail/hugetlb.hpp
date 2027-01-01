@@ -38,6 +38,9 @@ public:
     // Snapshot logical EOF and resident backing, including KEEP_SIZE
     // allocations. Holds the object lock, scans one pool, no allocation.
     [[nodiscard]] HugeFileUsage usage() const;
+    // Does the backing hold a non-PTE reference to this mapped block?
+    // Caller pins the frame. Scans one pool under its lock, no allocation.
+    [[nodiscard]] bool owns_block(paddr_t frame) const;
     void resize(u64 size_bytes);
     // Caller pins a named object and holds the inode mutation lock. Ranges
     // are nonempty byte intervals within the file system's size limit.

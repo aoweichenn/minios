@@ -295,6 +295,8 @@ MiniOS 允许以 `CAP_NET_ADMIN` 写 `/proc/sys/net/ipv6/conf/all/mc_forwarding`
 
 ### 进程内存视图（待验证）
 
+`smaps` 和 `smaps_rollup` 沿用 `maps` 的访问检查和快照规则。前者按映射显示大小、内核及 MMU 页长、RSS、PSS、共享及私有干净页和脏页、引用、匿名、透明大页、显式大页、交换和比例交换用量；后者在 `[rollup]` 行下汇总并单列 `Pss_Anon`、`Pss_File`、`Pss_Shmem`。显式大页单列，不计入 RSS 或 PSS。`VmFlags` 输出已跟踪的 `rd`、`wr`、`ex`、`sh`、`gd`、`ht`、`hg`。
+
 `/proc/<pid>/maps` 与相应的线程文件在打开及刷新时按 `PTRACE_MODE_READ_FSCREDS` 检查权限，拒绝返回 `EACCES`。每行列出半开地址区间、读写执行权限、共享或私有标志、字节偏移、设备号和 inode。可显示文件路径、` (deleted)` 后缀、`[stack]`、`[heap]` 及 `[anon:<name>]`，路径中的换行编码为 `\012`。支持短读和从零偏移重新取样。
 
 `PR_SET_MM_MAP_SIZE` 将 32 位值 104 写入第三个参数指向的位置。`PR_SET_MM_MAP` 要求第四个参数恰为 104，按 RV64 `prctl_mm_map` 接收 11 个地址、辅助向量指针、32 位向量字节数和 32 位 `exe_fd`。向量长度为零时保留旧向量；非零时必须提供非空地址，最多 528 字节，未提供的尾部清零，最后一项固定为 `AT_NULL`。`exe_fd=UINT32_MAX` 保留原文件，其他值要求当前用户命名空间中的 `CAP_CHECKPOINT_RESTORE` 或 `CAP_SYS_ADMIN`。仅批量修改地址及向量无需 `CAP_SYS_RESOURCE`。

@@ -466,6 +466,15 @@ void swap_dup_slot(u64 slot) {
     }
 }
 
+u32 swap_references(u64 slot) {
+    if (slot >= MINIOS_MM_SWAP_SLOT_LIMIT) {
+        return 0;
+    }
+    sync::IrqLockGuard guard(g_swap_lock);
+    const auto& entry = g_swap_slots[slot];
+    return entry.state == MINIOS_MM_SWAP_FREE_STATE ? 0 : entry.refcount;
+}
+
 void swap_free_slot(u64 slot) {
     if (slot >= MINIOS_MM_SWAP_SLOT_LIMIT) {
         return;

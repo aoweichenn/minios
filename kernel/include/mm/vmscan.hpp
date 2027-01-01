@@ -89,6 +89,9 @@ i64 swap_alloc_slot(proc::Cgroup* owner = nullptr);
 // Increment reference count of a swap slot (used when COW-forking a swapped-out
 // PTE)
 void swap_dup_slot(u64 slot);
+// Under the swap lock, sample a slot pinned by a PTE. Zero for an invalid
+// or unused slot. O(1), no decompression, allocation or reference change.
+[[nodiscard]] u32 swap_references(u64 slot);
 
 // Decrement reference count of a swap slot (frees slot storage when refcount
 // hits 0)

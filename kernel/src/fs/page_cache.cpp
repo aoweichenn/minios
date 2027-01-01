@@ -571,6 +571,13 @@ void mark_dirty(CachedPage* cp) {
     }
 }
 
+bool mapped_page_dirty(Inode& inode, u64 index, paddr_t frame) {
+    sync::IrqLockGuard guard(g_pc_lock);
+    const auto* const page = find_page_locked(inode, index);
+    const auto matches = page && page->data_pa == frame;
+    return matches && (page->dirty || page->writing);
+}
+
 void release_page(CachedPage* cp) {
     if (!cp) {
         return;

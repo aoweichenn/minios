@@ -113,7 +113,18 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_OOM_ADJ_KIND = 89,
     MINIOS_FS_PROCFS_PERSONALITY_KIND = 90,
     MINIOS_FS_PROCFS_SYSCALL_KIND = 91,
+    MINIOS_FS_PROCFS_SMAPS_KIND = 92,
+    MINIOS_FS_PROCFS_SMAPS_ROLLUP_KIND = 93,
 };
+
+constexpr char MINIOS_FS_PROCFS_SMAPS_NAME[] = "smaps";
+constexpr char MINIOS_FS_PROCFS_SMAPS_ROLLUP_NAME[] = "smaps_rollup";
+
+bool maps_kind(ProcEntryKind kind) {
+    const auto detailed =
+        kind == ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_KIND || kind == ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_ROLLUP_KIND;
+    return detailed || kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND;
+}
 
 constexpr char MINIOS_FS_PROCFS_PERSONALITY_NAME[] = "personality";
 constexpr char MINIOS_FS_PROCFS_SYSCALL_NAME[] = "syscall";
@@ -1398,8 +1409,7 @@ i64 proc_open(File* file) {
         ProcTarget query{pid};
         const auto found = query.visit([&](sched::Task& task) {
             const auto kind = proc_key_kind(file->inode);
-            if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND ||
-                kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
+            if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND || maps_kind(kind)) {
                 query.error = static_cast<i64>(image_access(task, true));
                 if (query.error) {
                     return;
@@ -1437,7 +1447,14 @@ isize read_maps(File* file, void* buf, usize len) {
         if (!space) {
             return query.found ? 0 : MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
         }
-        const auto error = view.snapshot.refresh(*space);
+        const auto kind = proc_key_kind(file->inode);
+        auto report = detail::MapReport::MINIOS_FS_MAPS_LIST;
+        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_KIND) {
+            report = detail::MapReport::MINIOS_FS_MAPS_DETAILS;
+        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_ROLLUP_KIND) {
+            report = detail::MapReport::MINIOS_FS_MAPS_ROLLUP;
+        }
+        const auto error = view.snapshot.refresh(*space, report);
         if (error) {
             return error;
         }
@@ -2214,7 +2231,7 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
         ino->fops = &MINIOS_FS_PROCFS_OOM_FILE_OPS;
     } else if (auxv) {
         ino->fops = &MINIOS_FS_PROCFS_AUXV_FILE_OPS;
-    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND) {
+    } else if (maps_kind(kind)) {
         constexpr u32 MINIOS_FS_PROCFS_MAPS_MODE = 0444;
         ino->mode = MINIOS_FS_PROCFS_MAPS_MODE;
         ino->fops = &MINIOS_FS_PROCFS_MAPS_FILE_OPS;
@@ -3084,6 +3101,10 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_STATUS_KIND;
     } else if (strcmp(name, "maps") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_MAPS_KIND;
+    } else if (!strcmp(name, MINIOS_FS_PROCFS_SMAPS_NAME)) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_KIND;
+    } else if (!strcmp(name, MINIOS_FS_PROCFS_SMAPS_ROLLUP_NAME)) {
+        kind = ProcEntryKind::MINIOS_FS_PROCFS_SMAPS_ROLLUP_KIND;
     } else if (strcmp(name, "limits") == 0) {
         kind = ProcEntryKind::MINIOS_FS_PROCFS_LIMITS_KIND;
     } else if (strcmp(name, "uid_map") == 0) {
@@ -3206,6 +3227,8 @@ isize proc_pid_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize s
                                  "environ",
                                  "comm",
                                  "maps",
+                                 MINIOS_FS_PROCFS_SMAPS_NAME,
+                                 MINIOS_FS_PROCFS_SMAPS_ROLLUP_NAME,
                                  "limits",
                                  "fd",
                                  "fdinfo",

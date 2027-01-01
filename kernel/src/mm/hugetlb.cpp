@@ -252,6 +252,20 @@ usize SharedHugeRef::read(u64 offset, void* out, usize length) const {
     return copied;
 }
 
+bool SharedHugeRef::owns_block(paddr_t frame) const {
+    if (!this->object_) {
+        return false;
+    }
+    auto& object = *this->object_;
+    sync::IrqLockGuard guard(object.lock);
+    for (usize index = 0; index < object.count; ++index) {
+        if (buddy::page_to_pa(object.slots[index].page) == frame) {
+            return true;
+        }
+    }
+    return false;
+}
+
 HugeFileUsage SharedHugeRef::usage() const {
     auto& object = *this->object_;
     sync::IrqLockGuard guard(object.lock);

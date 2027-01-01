@@ -13088,11 +13088,180 @@ bool maps_read_policy() {
     return child > 0 && waited_child_ok(child);
 }
 
+constexpr char MINIOS_LAB_FS_SMAPS_PATH[] = "/proc/self/smaps";
+constexpr char MINIOS_LAB_FS_SMAPS_ROLLUP_PATH[] = "/proc/thread-self/smaps_rollup";
+constexpr char MINIOS_LAB_FS_SMAPS_RSS_KEY[] = "Rss:";
+constexpr char MINIOS_LAB_FS_SMAPS_PSS_KEY[] = "Pss:";
+constexpr char MINIOS_LAB_FS_SMAPS_SHARED_DIRTY_KEY[] = "Shared_Dirty:";
+constexpr char MINIOS_LAB_FS_SMAPS_PRIVATE_DIRTY_KEY[] = "Private_Dirty:";
+constexpr auto MINIOS_LAB_FS_SMAPS_PAGE_KIB = UINT64_C(4);
+
+bool smaps_number(const char* text, const char* key, LabImageAddress& out) {
+    constexpr auto MINIOS_LAB_FS_SMAPS_VALUE_BYTES = 48U;
+    char value[MINIOS_LAB_FS_SMAPS_VALUE_BYTES]{};
+    return status_line(text, key, value, sizeof(value)) && parse_leading_numbers(value, &out, 1);
+}
+
+char* smaps_region(const char* prefix) {
+    constexpr char MINIOS_LAB_FS_SMAPS_FLAGS[] = "VmFlags:";
+    constexpr auto MINIOS_LAB_FS_SMAPS_LIST_BYTES = 65536U;
+    static char listing[MINIOS_LAB_FS_SMAPS_LIST_BYTES];
+    decltype(sizeof(listing)) length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_SMAPS_PATH, listing, sizeof(listing), length)) {
+        return nullptr;
+    }
+    auto* const row = strstr(listing, prefix);
+    auto* const end = row ? strstr(row, MINIOS_LAB_FS_SMAPS_FLAGS) : nullptr;
+    if (!end) {
+        return nullptr;
+    }
+    *end = 0;
+    return row;
+}
+
+bool smaps_private_page(bool shared) {
+    constexpr char MINIOS_LAB_FS_SMAPS_PREFIX[] = "33000000-33002000 rw-p";
+    constexpr char MINIOS_LAB_FS_SMAPS_ANON_KEY[] = "Anonymous:";
+    constexpr auto MINIOS_LAB_FS_SMAPS_SHARED_COUNT = 2U;
+    const auto* const row = smaps_region(MINIOS_LAB_FS_SMAPS_PREFIX);
+    if (!row) {
+        return false;
+    }
+    LabImageAddress rss = 0;
+    LabImageAddress pss = 0;
+    LabImageAddress anon = 0;
+    LabImageAddress dirty = 0;
+    const auto* const key = shared ? MINIOS_LAB_FS_SMAPS_SHARED_DIRTY_KEY : MINIOS_LAB_FS_SMAPS_PRIVATE_DIRTY_KEY;
+    if (!smaps_number(row, MINIOS_LAB_FS_SMAPS_RSS_KEY, rss) || !smaps_number(row, MINIOS_LAB_FS_SMAPS_PSS_KEY, pss)) {
+        return false;
+    }
+    if (!smaps_number(row, MINIOS_LAB_FS_SMAPS_ANON_KEY, anon) || !smaps_number(row, key, dirty)) {
+        return false;
+    }
+    const auto expected =
+        shared ? MINIOS_LAB_FS_SMAPS_PAGE_KIB / MINIOS_LAB_FS_SMAPS_SHARED_COUNT : MINIOS_LAB_FS_SMAPS_PAGE_KIB;
+    return (rss == MINIOS_LAB_FS_SMAPS_PAGE_KIB && anon == rss) && (dirty == rss && pss == expected);
+}
+
+bool smaps_file_page() {
+    constexpr char MINIOS_LAB_FS_SMAPS_FILE[] = "/tmp/abi/smaps-page";
+    constexpr char MINIOS_LAB_FS_SMAPS_FILE_PREFIX[] = "34000000-34001000 rw-p";
+    constexpr char MINIOS_LAB_FS_SMAPS_ANON_LABEL[] = "Anonymous:";
+    constexpr auto MINIOS_LAB_FS_SMAPS_FILE_BASE = UINT64_C(0x34000000);
+    constexpr auto MINIOS_LAB_FS_SMAPS_FILE_MODE = 0600U;
+    const auto fd = open(MINIOS_LAB_FS_SMAPS_FILE, O_CREAT | O_RDWR | O_TRUNC, MINIOS_LAB_FS_SMAPS_FILE_MODE);
+    if (fd < 0 || unlink(MINIOS_LAB_FS_SMAPS_FILE)) {
+        return false;
+    }
+    const auto bytes = MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+    if (ftruncate(fd, bytes)) {
+        return false;
+    }
+    auto* const mapping = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_SMAPS_FILE_BASE), bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, 0);
+    if (close(fd) || mapping == MAP_FAILED) {
+        return false;
+    }
+    auto* const page = static_cast<volatile LabImageAddress*>(mapping);
+    if (*page) {
+        return false;
+    }
+    LabImageAddress anon = 0;
+    const auto* const initial = smaps_region(MINIOS_LAB_FS_SMAPS_FILE_PREFIX);
+    if (!initial || !smaps_number(initial, MINIOS_LAB_FS_SMAPS_ANON_LABEL, anon)) {
+        return false;
+    }
+    if (anon) {
+        return false;
+    }
+    *page = 1;
+    const auto* const changed = smaps_region(MINIOS_LAB_FS_SMAPS_FILE_PREFIX);
+    const auto counted = changed && smaps_number(changed, MINIOS_LAB_FS_SMAPS_ANON_LABEL, anon);
+    return !munmap(mapping, bytes) && (counted && anon == MINIOS_LAB_FS_SMAPS_PAGE_KIB);
+}
+
+bool smaps_rollup() {
+    constexpr char MINIOS_LAB_FS_SMAPS_ROLLUP_LABEL[] = "[rollup]";
+    constexpr const char* MINIOS_LAB_FS_SMAPS_PSS_KEYS[] = {"Pss_Anon:", "Pss_File:", "Pss_Shmem:"};
+    constexpr const char* MINIOS_LAB_FS_SMAPS_RSS_KEYS[] = {
+        "Private_Clean:", "Shared_Clean:", MINIOS_LAB_FS_SMAPS_SHARED_DIRTY_KEY, MINIOS_LAB_FS_SMAPS_PRIVATE_DIRTY_KEY};
+    constexpr auto MINIOS_LAB_FS_SMAPS_ROUNDING_KIB = 2U;
+    char text[MINIOS_LAB_FS_MAPS_PAGE_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_SMAPS_ROLLUP_PATH, text, sizeof(text), length) ||
+        !strstr(text, MINIOS_LAB_FS_SMAPS_ROLLUP_LABEL)) {
+        return false;
+    }
+    LabImageAddress rss = 0;
+    LabImageAddress pss = 0;
+    if (!smaps_number(text, MINIOS_LAB_FS_SMAPS_RSS_KEY, rss) ||
+        !smaps_number(text, MINIOS_LAB_FS_SMAPS_PSS_KEY, pss)) {
+        return false;
+    }
+    LabImageAddress subtotal = 0;
+    LabImageAddress item = 0;
+    for (const auto* key : MINIOS_LAB_FS_SMAPS_RSS_KEYS) {
+        if (!smaps_number(text, key, item)) {
+            return false;
+        }
+        subtotal += item;
+    }
+    if (subtotal != rss || (!pss || pss > rss)) {
+        return false;
+    }
+    subtotal = 0;
+    for (const auto* key : MINIOS_LAB_FS_SMAPS_PSS_KEYS) {
+        if (!smaps_number(text, key, item)) {
+            return false;
+        }
+        subtotal += item;
+    }
+    return subtotal <= pss && pss - subtotal <= MINIOS_LAB_FS_SMAPS_ROUNDING_KIB;
+}
+
+bool smaps_checks() {
+    constexpr auto MINIOS_LAB_FS_SMAPS_BASE = UINT64_C(0x33000000);
+    constexpr auto MINIOS_LAB_FS_SMAPS_LENGTH = MINIOS_LAB_FS_MAPS_PAGE_BYTES + MINIOS_LAB_FS_MAPS_PAGE_BYTES;
+    constexpr auto MINIOS_LAB_FS_SMAPS_PRIVATE_VALUE = 7U;
+    const auto fd = open(MINIOS_LAB_FS_SMAPS_PATH, O_RDONLY);
+    if (fd < 0) {
+        const auto absent = errno == ENOENT;
+        return absent && !running_minios();
+    }
+    (void)close(fd);
+    auto* const mapping = mmap(reinterpret_cast<void*>(MINIOS_LAB_FS_SMAPS_BASE), MINIOS_LAB_FS_SMAPS_LENGTH,
+                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return false;
+    }
+    auto* const page = static_cast<volatile LabImageAddress*>(mapping);
+    *page = 1;
+    if (!smaps_private_page(false) || !smaps_rollup()) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        if (!smaps_private_page(true)) {
+            _exit(1);
+        }
+        *page = MINIOS_LAB_FS_SMAPS_PRIVATE_VALUE;
+        _exit(smaps_private_page(false) ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    const auto isolated = *page == 1 && smaps_private_page(false);
+    if (munmap(mapping, MINIOS_LAB_FS_SMAPS_LENGTH) || !isolated) {
+        return false;
+    }
+    return smaps_file_page();
+}
+
 bool maps_listing_checks() {
     const auto child = fork();
     if (!child) {
         const auto listing = maps_large_listing() && maps_file_listing();
-        _exit(listing && maps_read_policy() ? 0 : 1);
+        _exit(listing && (smaps_checks() && maps_read_policy()) ? 0 : 1);
     }
     return child > 0 && waited_child_ok(child);
 }

@@ -1387,11 +1387,10 @@ void update_pids_peak_locked(Cgroup& group) {
     }
 }
 
-void pids_charge_hierarchy(Cgroup* group) {
+void pids_charge_hierarchy_locked(Cgroup* group) {
     if (!group || group == &g_root_cgroup) {
         return;
     }
-    sync::IrqLockGuard registry(g_ct_lock);
     for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
         sync::IrqLockGuard guard(cursor->lock);
         ++cursor->pids_current;
@@ -1412,11 +1411,10 @@ void pids_uncharge_hierarchy(Cgroup* group) {
     }
 }
 
-bool pids_try_charge_hierarchy(Cgroup* group) {
+bool pids_try_charge_hierarchy_locked(Cgroup* group) {
     if (!group || group == &g_root_cgroup) {
         return true;
     }
-    sync::IrqLockGuard registry(g_ct_lock);
     // A subtree with no pids delegation uses the closest controller above it.
     auto* requester = group;
     while (requester && requester != &g_root_cgroup) {
@@ -1456,11 +1454,7 @@ bool pids_try_charge_hierarchy(Cgroup* group) {
         }
         return false;
     }
-    for (auto* cursor = group; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
-        sync::IrqLockGuard guard(cursor->lock);
-        ++cursor->pids_current;
-        update_pids_peak_locked(*cursor);
-    }
+    pids_charge_hierarchy_locked(group);
     return true;
 }
 
@@ -2867,23 +2861,70 @@ void put_mnt_ns(MountNamespace* ns) {
 }
 
 namespace {
-void attach_shared(sched::Task& task, MountNamespace* mount, Cgroup* group, bool charge_pids = true) {
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT = -2;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_FORK_ENODEV = -19;
+constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_FORK_EAGAIN = -11;
+
+bool valid_cgroup_move_target_locked(const Cgroup* target);
+
+i64 check_destination_locked(Cgroup* target, Cgroup* source, bool thread) {
+    auto* const domain = cgroup_domain_locked(target);
+    if (!cgroup_is_valid_domain_locked(domain)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+    }
+    if (thread && cgroup_domain_locked(source) != domain) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
+    }
+    const auto domain_only = !target->threaded.load() && !cgroup_can_be_thread_root_locked(target);
+    if (domain_only && cgroup_subtree_controls_locked(target)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
+    }
+    return 0;
+}
+
+i64 check_fork_target_locked(const sched::Task& parent, Cgroup* target, bool thread) {
+    if (!valid_cgroup_move_target_locked(target)) {
+        return MINIOS_PROC_CONTAINER_CGROUP_FORK_ENODEV;
+    }
+    if (cgroup_nsdelegate_enabled()) {
+        const auto* const root = task_cgroup_namespace(&parent)->root;
+        if (!cgroup_is_descendant_locked(target, root) || !cgroup_is_descendant_locked(parent.cgroup, root)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
+        }
+    }
+    return check_destination_locked(target, parent.cgroup, thread);
+}
+
+// The hierarchy cannot be unlinked between the pids check and acquisition
+// of the direct task count. A rejected child has no membership to undo.
+i64 attach_group_locked(sched::Task& task, Cgroup* group, bool enforce) {
+    if (!group || group == &g_root_cgroup) {
+        return 0;
+    }
+    if (enforce) {
+        if (!pids_try_charge_hierarchy_locked(group)) {
+            return MINIOS_PROC_CONTAINER_CGROUP_FORK_EAGAIN;
+        }
+    } else {
+        pids_charge_hierarchy_locked(group);
+    }
+    get_cgroup(group);
+    task.cgroup = group;
+    auto* const domain = cgroup_domain_locked(group);
+    task.allocation_group = domain == &g_root_cgroup ? nullptr : domain;
+    sync::IrqLockGuard guard(group->lock);
+    ++group->nr_tasks;
+    return 0;
+}
+
+void attach_mount(sched::Task& task, MountNamespace* mount) {
     if (mount) {
         get_mnt_ns(mount);
         task.mnt_ns = mount;
-    }
-    if (group) {
-        group->refs.fetch_add(1);
-        task.cgroup = group;
-        auto* const domain = cgroup_thread_domain(group);
-        task.allocation_group = domain == &g_root_cgroup ? nullptr : domain;
-        {
-            sync::IrqLockGuard guard(group->lock);
-            ++group->nr_tasks;
-        }
-        if (charge_pids) {
-            pids_charge_hierarchy(group);
-        }
     }
     refresh_task_weight_locked(task);
 }
@@ -2941,25 +2982,31 @@ bool pid_namespace_descendant_of(const PidNamespace* child, const PidNamespace* 
 
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
     attach_pid_namespace(task, pid);
-    attach_shared(task, &mount, &group);
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        (void)attach_group_locked(task, &group, false);
+    }
+    attach_mount(task, &mount);
 }
 
-bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool enforce_pids_limit) {
+i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool enforce_pids_limit) {
     if (!parent) {
-        return true;
+        return 0;
     }
-    Cgroup* group = target ? target : parent->cgroup;
-    if (group == &g_root_cgroup) {
-        group = nullptr;
-    }
-    if (group) {
-        if (enforce_pids_limit) {
-            if (!pids_try_charge_hierarchy(group)) {
-                return false;
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        sync::IrqLockGuard membership(parent->cgroup_membership_lock);
+        if (target) {
+            const auto error = check_fork_target_locked(*parent, target, child.leader != nullptr);
+            if (error) {
+                return error;
             }
-        } else {
-            pids_charge_hierarchy(group);
         }
+        const auto error = attach_group_locked(child, target ? target : parent->cgroup, enforce_pids_limit);
+        if (error) {
+            return error;
+        }
+        child.requested_cpus = parent->requested_cpus;
     }
     PidNamespace* pending = nullptr;
     if (!child.leader && parent->process) {
@@ -2976,11 +3023,7 @@ bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool
     } else {
         child.ns_ppid = 0;
     }
-    {
-        sync::IrqLockGuard membership(parent->cgroup_membership_lock);
-        child.requested_cpus = parent->requested_cpus;
-    }
-    attach_shared(child, parent->mnt_ns, group, false);
+    attach_mount(child, parent->mnt_ns);
     if (parent->uts_ns) {
         get_uts_ns(parent->uts_ns);
         child.uts_ns = parent->uts_ns;
@@ -2997,8 +3040,8 @@ bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool
         get_cgroup_namespace(parent->cgroup_ns);
         child.cgroup_ns = parent->cgroup_ns;
     }
-    if (child.process && group) {
-        if (cgroup_is_kill_active(group)) {
+    if (child.process && child.cgroup) {
+        if (cgroup_is_kill_active(child.cgroup)) {
             child.group_leader().group_exit.store(-static_cast<i32>(sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER));
             child.io_canceled.store(true);
         }
@@ -3020,7 +3063,7 @@ bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool
             seal_time_namespace(child_time);
         }
     }
-    return true;
+    return 0;
 }
 
 void release_clone_namespaces(CloneNamespaces& namespaces) {
@@ -3244,12 +3287,6 @@ CgroupNamespace* task_cgroup_namespace(const sched::Task* task) {
 }
 
 namespace {
-constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESRCH = -3;
-constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT = -2;
-constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY = -16;
-constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_EINVAL = -22;
-constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT = -95;
-
 // Reserve the first new membership with the hierarchy locked. The target
 // cannot then disappear or switch domain before the remaining members move.
 void reserve_membership(const sched::Task& task, Cgroup* target) {
@@ -3354,17 +3391,11 @@ i64 prepare_migration_locked(const CgroupMove& move, sched::Task& anchor, Cgroup
             return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ENOENT;
         }
     }
+    const auto error = check_destination_locked(target, anchor.cgroup, move.threads_only);
+    if (error) {
+        return error;
+    }
     auto* const domain = cgroup_domain_locked(target);
-    if (!cgroup_is_valid_domain_locked(domain)) {
-        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
-    }
-    if (move.threads_only && cgroup_domain_locked(anchor.cgroup) != domain) {
-        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_ESUPPORT;
-    }
-    const auto domain_only = !target->threaded.load() && !cgroup_can_be_thread_root_locked(target);
-    if (domain_only && cgroup_subtree_controls_locked(target)) {
-        return MINIOS_PROC_CONTAINER_CGROUP_MOVE_EBUSY;
-    }
     allocation = domain == &g_root_cgroup ? nullptr : domain;
     reserve_membership(anchor, target);
     return 0;

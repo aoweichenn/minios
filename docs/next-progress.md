@@ -88,6 +88,10 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### `CLONE_INTO_CGROUP` 创建与计费
+
+新进程直接在指定组中预留成员和 PID 额度。独立复制的地址空间按目标资源域收取初始 RSS，共享地址空间保留原归属。`cgroup_clone_placement` 检查目录 fd 0、已删除组、内部进程约束、PID 额度耗尽、RSS 限制、失败时的 pidfd 输出及计数回滚。MiniOS 分支待统一验证。
+
 ### 线程组迁移与委派
 
 `cgroup.procs` 和 `cgroup.threads` 在一次任务表锁定期间完成可见 TID 查找和成员迁移。整组写入先检查每个成员的来源，再预留目标成员位置。`run_cgroup_threaded_mode` 增加工作线程 TID 触发整组迁移、已退出 TID 被拒，以及 MiniOS `nsdelegate` 下只允许访问部分成员时拒绝整组迁移并保持原位置。待统一验证。

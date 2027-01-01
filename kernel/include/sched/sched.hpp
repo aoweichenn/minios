@@ -67,14 +67,14 @@ struct ForkOptions {
 void complete_vfork(Task& child);
 // 取消父任务的 CLONE_VFORK 等待，解除子任务中的等待者指针，避免父任务回收后悬挂。
 void cancel_vfork_wait(Task& parent);
-// 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回 0。
+// 发布后子进程可能已被自动收割。成功只返回可见 PID，失败返回负 errno。
 // new_user_ns 为真时在发布前创建新的用户命名空间并赋予完整 capability，映射由父进程写入。
-[[nodiscard]] u32 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
+[[nodiscard]] i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns = false,
                                     proc::Cgroup* cgroup = nullptr, const PidRequest* requested_pids = nullptr,
                                     u32 ptrace_event = proc::ptrace::MINIOS_PROC_PTRACE_EVENT_FORK,
                                     ForkOptions options = {});
-// 将已创建的命名空间集合应用到未发布子进程；成功接管集合引用，失败保留集合供调用方释放。
-[[nodiscard]] u32 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf,
+// 将已创建的命名空间集合应用到未发布子进程；失败返回负 errno，调用方释放剩余非空引用。
+[[nodiscard]] i64 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf,
                                                     proc::container::CloneNamespaces& namespaces,
                                                     proc::Cgroup* cgroup = nullptr,
                                                     const PidRequest* requested_pids = nullptr,

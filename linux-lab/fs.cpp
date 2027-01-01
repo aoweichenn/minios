@@ -32441,6 +32441,101 @@ int32_t run_cgroup_threaded_mode() {
     return 0;
 }
 
+constexpr char MINIOS_LAB_FS_CLONE_TARGET_DIR[] = "/tmp/abi/cgroup-mount/clone-target";
+constexpr char MINIOS_LAB_FS_CLONE_TARGET_PIDS[] = "/tmp/abi/cgroup-mount/clone-target/pids.current";
+constexpr char MINIOS_LAB_FS_CLONE_TARGET_MEMORY[] = "/tmp/abi/cgroup-mount/clone-target/memory.current";
+constexpr char MINIOS_LAB_FS_CLONE_TARGET_ZERO[] = "0\n";
+constexpr char MINIOS_LAB_FS_CLONE_TARGET_MAX[] = "max\n";
+
+bool rejected_clone_target(decltype(STDIN_FILENO) fd, decltype(EINVAL) expected) {
+    auto handle = UINT32_MAX;
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_INTO_CGROUP | MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PIDFD;
+    args.exit_signal = SIGCHLD;
+    args.cgroup = static_cast<decltype(args.cgroup)>(fd);
+    args.pidfd = reinterpret_cast<decltype(args.pidfd)>(&handle);
+    const auto child = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!child) {
+        _exit(1);
+    }
+    if (child > 0) {
+        (void)waitpid(child, nullptr, 0);
+        if (handle != UINT32_MAX) {
+            close(static_cast<decltype(fd)>(handle));
+        }
+        return false;
+    }
+    return errno == expected && handle == UINT32_MAX;
+}
+
+bool clone_target_limits(decltype(STDIN_FILENO) fd) {
+    constexpr char MINIOS_LAB_FS_CLONE_TARGET_PID_LIMIT[] = "/tmp/abi/cgroup-mount/clone-target/pids.max";
+    constexpr char MINIOS_LAB_FS_CLONE_TARGET_MEM_LIMIT[] = "/tmp/abi/cgroup-mount/clone-target/memory.max";
+    constexpr char MINIOS_LAB_FS_CLONE_TARGET_CONTROLS[] = "/tmp/abi/cgroup-mount/clone-target/cgroup.subtree_control";
+    constexpr char MINIOS_LAB_FS_CLONE_TARGET_ENABLE_MEMORY[] = "+memory\n";
+    constexpr char MINIOS_LAB_FS_CLONE_TARGET_DISABLE_MEMORY[] = "-memory\n";
+    if (!write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_CONTROLS, MINIOS_LAB_FS_CLONE_TARGET_ENABLE_MEMORY) ||
+        !rejected_clone_target(fd, EBUSY)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_CONTROLS, MINIOS_LAB_FS_CLONE_TARGET_DISABLE_MEMORY)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_PID_LIMIT, MINIOS_LAB_FS_CLONE_TARGET_ZERO) ||
+        !rejected_clone_target(fd, EAGAIN)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_PID_LIMIT, MINIOS_LAB_FS_CLONE_TARGET_MAX)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_MEM_LIMIT, MINIOS_LAB_FS_CLONE_TARGET_ZERO) ||
+        !rejected_clone_target(fd, ENOMEM)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CLONE_TARGET_PIDS, MINIOS_LAB_FS_CLONE_TARGET_ZERO) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CLONE_TARGET_MEMORY, MINIOS_LAB_FS_CLONE_TARGET_ZERO)) {
+        return false;
+    }
+    return write_text_to_path(MINIOS_LAB_FS_CLONE_TARGET_MEM_LIMIT, MINIOS_LAB_FS_CLONE_TARGET_MAX);
+}
+
+bool clone_target_fd_zero(decltype(STDIN_FILENO) fd) {
+    const auto helper = fork();
+    if (helper) {
+        return helper > 0 && waited_child_ok(helper);
+    }
+    if (dup2(fd, STDIN_FILENO) != STDIN_FILENO) {
+        _exit(1);
+    }
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_INTO_CGROUP;
+    args.exit_signal = SIGCHLD;
+    args.cgroup = STDIN_FILENO;
+    const auto child = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!child) {
+        constexpr char MINIOS_LAB_FS_CLONE_TARGET_NAME[] = "clone-target";
+        auto bytes = UINT64_C(0);
+        const auto charged = cgroup_read_u64_path(MINIOS_LAB_FS_CLONE_TARGET_MEMORY, bytes) && bytes > 0;
+        _exit(charged && cgroup_path_is_group(MINIOS_LAB_FS_CLONE_TARGET_NAME) ? 0 : 1);
+    }
+    _exit(child > 0 && waited_child_ok(child) ? 0 : 1);
+}
+
+bool cgroup_clone_placement() {
+    if (mkdir(MINIOS_LAB_FS_CLONE_TARGET_DIR, S_IRWXU)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_CLONE_TARGET_DIR, O_RDONLY | O_DIRECTORY);
+    const auto limits = fd >= 0 && clone_target_limits(fd);
+    const auto placed = limits && clone_target_fd_zero(fd);
+    const auto removed = rmdir(MINIOS_LAB_FS_CLONE_TARGET_DIR) == 0;
+    const auto stale = removed && rejected_clone_target(fd, ENODEV);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return placed && stale;
+}
+
 int32_t cgroup_mount_child() {
     if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG) != 0) {
         return 1;
@@ -32527,6 +32622,10 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_cpuset_checks()) {
         return 59;
+    }
+    if (running_minios() && !cgroup_clone_placement()) {
+        constexpr auto MINIOS_LAB_FS_CGROUP_CLONE_PLACEMENT_FAILURE = 126;
+        return MINIOS_LAB_FS_CGROUP_CLONE_PLACEMENT_FAILURE;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "cpu")) {
         return 61;

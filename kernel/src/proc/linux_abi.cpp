@@ -3369,8 +3369,14 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
         }
     }
     if ((flags & MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG) != 0) {
-        auto* const root = task.cgroup ? task.cgroup : proc::container::root_cgroup();
-        namespaces.cgroup_ns = proc::container::create_cgroup_namespace(root, owner);
+        lib::ScopedOwner<Cgroup, proc::container::destroy_cgroup> root(nullptr);
+        {
+            sync::IrqLockGuard guard(task.cgroup_membership_lock);
+            const auto group = task.cgroup ? task.cgroup : proc::container::root_cgroup();
+            proc::container::get_cgroup(group);
+            root.reset(group);
+        }
+        namespaces.cgroup_ns = proc::container::create_cgroup_namespace(root.get(), owner);
         if (!namespaces.cgroup_ns) {
             proc::container::release_clone_namespaces(namespaces);
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
@@ -3648,9 +3654,6 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     detail::FileRef cgroup_file(nullptr);
     proc::Cgroup* target_cgroup = nullptr;
     if (cgroup_requested) {
-        if (!args.cgroup) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
         auto loaded = detail::lookup(args.cgroup);
         if (!loaded) {
             return MINIOS_PROC_LINUX_EBADF_CODE;
@@ -3720,7 +3723,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         options.user_stack = user_stack;
         const auto event = fork_ptrace_event(options, args.exit_signal);
         const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
-        return finish_pidfd(child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE);
+        return finish_pidfd(child);
     }
     auto& process = *task.process;
     const auto validation = validate_namespace_creation(process, effective_flags);
@@ -3751,11 +3754,10 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto event = fork_ptrace_event(options, args.exit_signal);
     const auto child =
         sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event, options);
-    if (!child) {
+    if (child < 0) {
         proc::container::release_clone_namespaces(namespaces);
-        return finish_pidfd(MINIOS_PROC_LINUX_EAGAIN_CODE);
     }
-    return finish_pidfd(static_cast<i64>(child));
+    return finish_pidfd(child);
 }
 
 i64 unshare_call(sched::Task& task, u64 flags) {
@@ -5953,8 +5955,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 options.user_stack = vm_share ? b : 0;
                 const auto event = fork_ptrace_event(options, signal);
                 if (namespace_flags == 0) {
-                    const auto child = sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);
-                    return child ? static_cast<i64>(child) : MINIOS_PROC_LINUX_EAGAIN_CODE;
+                    return sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);
                 }
                 auto& process = *task->process;
                 const auto validation = validate_namespace_creation(process, namespace_flags);
@@ -5968,11 +5969,10 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 }
                 const auto child =
                     sched::fork_current_task_with_namespaces(&frame, namespaces, nullptr, nullptr, event, options);
-                if (!child) {
+                if (child < 0) {
                     proc::container::release_clone_namespaces(namespaces);
-                    return MINIOS_PROC_LINUX_EAGAIN_CODE;
                 }
-                return static_cast<i64>(child);
+                return child;
             }
             return detail::clone_thread(frame);
         }

@@ -199,7 +199,7 @@ i64 invoke(sched::Task& task, arch::trap::TrapFrame& frame) {
         }
         case MINIOS_PROC_SYSCALL_FORK_NUMBER: {
             const auto child = sched::fork_current_task(&frame);
-            return child ? static_cast<i64>(child) : MINIOS_PROC_CALL_FAILED_RESULT;
+            return child > 0 ? child : MINIOS_PROC_CALL_FAILED_RESULT;
         }
         case MINIOS_PROC_SYSCALL_WAIT_NUMBER: {
             return static_cast<i64>(sched::wait_pid(static_cast<u32>(a0)));

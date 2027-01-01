@@ -208,7 +208,11 @@ void mm_destroy(MmStruct* mm);
 // 共享地址空间引用计数。mm_put 在最后一个引用释放时销毁。
 void mm_get(MmStruct* mm);
 void mm_put(MmStruct* mm);
-MmStruct* mm_clone_cow(MmStruct* src);
+// Clone a pinned address space. Null placement inherits its owner. An
+// explicit resource domain (including the root sentinel) is pinned by the
+// caller through this call. Returns one owned reference or null on failure.
+// Takes the spaces and source locks; allocates VMAs and page tables.
+[[nodiscard]] MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement = nullptr);
 
 // 调用方持有地址空间锁，传入独占的新页。成功时页表接管物理页，失败时由调用者释放。
 // 分配反向映射和所需的页表，驻留页计数由调用方在成功后提交。

@@ -135,6 +135,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。
 
+### `CLONE_INTO_CGROUP` 目标检查（待验证）
+
+目录 fd 可为 0，目标已删除返回 `ENODEV`，越过 `nsdelegate` 边界返回 `ENOENT`，无效资源域返回 `EOPNOTSUPP`，违反内部进程约束返回 `EBUSY`。`pids.max` 拒绝创建返回 `EAGAIN`，MiniOS 在目标域无法承接复制的 RSS 时返回 `ENOMEM`。上述失败不发布任务，不写回配套的 `CLONE_PIDFD` 编号。仍要求挂载所属用户命名空间的 `CAP_SYS_ADMIN`。
+
 ### 线程组迁移（待验证）
 
 向 `cgroup.procs` 写入存活工作线程的 TID 时，组长及其余存活线程一并迁移。`cgroup.threads` 仅迁移对应线程，仍要求源和目标在同一资源域。指定已退出的 TID 返回 `ESRCH`。启用 `nsdelegate` 后，整组迁移中任一存活成员位于写者的 cgroup 命名空间根之外时返回 `ENOENT`，所有成员保留原归属。

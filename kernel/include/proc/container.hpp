@@ -643,7 +643,12 @@ void put_mnt_ns(MountNamespace* ns);
 // 在发布任务前绑定，或由容器首任务在执行其他操作前绑定。每个任务独立持有三份引用。
 // 同步更新所属组，回收僵尸任务时成对释放。常数时间，无分配。
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group);
-bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target = nullptr, bool enforce_pids_limit = false);
+// Unpublished child only. With a pinned explicit target, check migration
+// policy before reserving pids and membership. Returns 0 with references
+// owned by child (release via detach), or negative errno without references.
+// No allocation. Takes the hierarchy lock before parent membership.
+[[nodiscard]] i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target = nullptr,
+                          bool enforce_pids_limit = false);
 void detach(sched::Task& task);
 
 // 一次 clone/unshare 请求中已创建但尚未交给任务的命名空间引用集合。

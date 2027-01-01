@@ -276,7 +276,7 @@ static bool track_cloned_pages_locked(MmStruct& dst) {
     return true;
 }
 
-MmStruct* mm_clone_cow(MmStruct* src) {
+MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement) {
     lib::ScopedOwner<MmStruct, mm_destroy> dst(mm_create());
     if (!dst) {
         return nullptr;
@@ -299,7 +299,8 @@ MmStruct* mm_clone_cow(MmStruct* src) {
         dst->peak_rss_pages.store(dst->rss_pages);
         dst->hugetlb_pages.store(src->hugetlb_pages.load());
         dst->swap_pages = src->swap_pages;
-        const auto charged = bind_memory_group(dst.get(), src->group);
+        auto* const owner = placement ? placement : src->group;
+        const auto charged = bind_memory_group(dst.get(), owner == proc::container::root_cgroup() ? nullptr : owner);
         if (!charged) {
             return nullptr;
         }

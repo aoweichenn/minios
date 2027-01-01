@@ -26,6 +26,7 @@ namespace detail {
 // Invoked with a pinned namespace file and no locks. Returns a value, an
 // installed close-on-exec fd or negative errno. May allocate and fault when
 // copying out. Parent and owner visibility walks the caller's namespace tree.
+// PID translation scans the task table once under its lock, without allocation.
 [[nodiscard]] i64 namespace_ioctl(fs::File* file, u64 request, u64 argument);
 }  // namespace detail
 }  // namespace proc::linux_abi

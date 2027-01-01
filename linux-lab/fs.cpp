@@ -26660,6 +26660,10 @@ constexpr auto MINIOS_LAB_FS_NSFS_GET_USERNS = 0xb701;
 constexpr auto MINIOS_LAB_FS_NSFS_GET_PARENT = 0xb702;
 constexpr auto MINIOS_LAB_FS_NSFS_GET_TYPE = 0xb703;
 constexpr auto MINIOS_LAB_FS_NSFS_GET_OWNER = 0xb704;
+constexpr auto MINIOS_LAB_FS_NSFS_PID_FROM = 0x8004b706U;
+constexpr auto MINIOS_LAB_FS_NSFS_TGID_FROM = 0x8004b707U;
+constexpr auto MINIOS_LAB_FS_NSFS_PID_IN = 0x8004b708U;
+constexpr auto MINIOS_LAB_FS_NSFS_TGID_IN = 0x8004b709U;
 constexpr auto MINIOS_LAB_FS_NSFS_UNKNOWN = 0xb7ff;
 
 bool nsfs_link_matches(decltype(STDIN_FILENO) fd, const char* expected) {
@@ -26703,6 +26707,9 @@ bool nsfs_owner_checks(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& origi
         return false;
     }
     if (syscall(SYS_ioctl, uts, MINIOS_LAB_FS_NSFS_GET_OWNER, &owner) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, uts, MINIOS_LAB_FS_NSFS_PID_IN, getpid()) != -1 || errno != EINVAL) {
         return false;
     }
     if (syscall(SYS_ioctl, user, MINIOS_LAB_FS_NSFS_UNKNOWN, 0) != -1 || errno != ENOTTY) {
@@ -26750,7 +26757,28 @@ bool pidfd_join_rollback(decltype(STDIN_FILENO) ancestor, const LabNamespaceLink
     return read_namespace_links(after) && namespace_links_equal(after, before);
 }
 
-bool pidfd_join_namespaces(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& target) {
+bool nsfs_translate_ids(decltype(STDIN_FILENO) nsfd, pid_t leader, pid_t inner_tid) {
+    if (inner_tid <= 1 || syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_PID_FROM, 1) != leader) {
+        return false;
+    }
+    const auto tid = syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_PID_FROM, inner_tid);
+    if (tid <= 0 || tid == leader) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_PID_IN, tid) != inner_tid ||
+        syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_TGID_IN, tid) != 1) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_TGID_FROM, inner_tid) != leader) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_PID_IN, getpid()) != -1 || errno != ESRCH) {
+        return false;
+    }
+    return syscall(SYS_ioctl, nsfd, MINIOS_LAB_FS_NSFS_TGID_FROM, 0) == -1 && errno == ESRCH;
+}
+
+bool pidfd_join_namespaces(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& target, pid_t source, pid_t inner_tid) {
     constexpr char MINIOS_LAB_FS_PIDFD_CHILD_PID_PATH[] = "/proc/self/ns/pid_for_children";
     LabNamespaceLinks before{};
     if (!read_namespace_links(before) || !strcmp(before.uts, target.uts)) {
@@ -26761,8 +26789,9 @@ bool pidfd_join_namespaces(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& t
         return false;
     }
     const auto parent = nsfs_related(pid, MINIOS_LAB_FS_NSFS_GET_PARENT, before.pid, MINIOS_LAB_FS_USERNS_NEWPID_FLAG);
+    const auto translated = nsfs_translate_ids(pid, source, inner_tid);
     close(pid);
-    if (!parent) {
+    if (!parent || !translated) {
         return false;
     }
     if (syscall(SYS_setns, fd, 0) != -1 || errno != EINVAL) {
@@ -26841,6 +26870,14 @@ bool pidfd_setns_helper(bool user) {
         if (!write_all_fd(ready[1], &target, sizeof(target))) {
             _exit(1);
         }
+        if (!user) {
+            LabProcTaskContext context{release[0], ready[1]};
+            pthread_t worker{};
+            if (pthread_create(&worker, nullptr, lab_proc_task_worker, &context)) {
+                _exit(1);
+            }
+            _exit(pthread_join(worker, nullptr) ? 1 : 0);
+        }
         char byte = 0;
         _exit(!read(release[0], &byte, 1) ? 0 : 1);
     }
@@ -26848,10 +26885,13 @@ bool pidfd_setns_helper(bool user) {
     close(ready[1]);
     close(release[0]);
     const auto published = read_exact_fd(ready[0], &target, sizeof(target));
+    pid_t inner_tid = 0;
+    const auto ready_thread = user || read_exact_fd(ready[0], &inner_tid, sizeof(inner_tid));
     close(ready[0]);
     const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_pidfd_open, source, 0));
-    const auto available = published && fd >= 0;
-    const auto joined = available && (user ? pidfd_join_user(fd, target) : pidfd_join_namespaces(fd, target));
+    const auto available = published && (ready_thread && fd >= 0);
+    const auto joined =
+        available && (user ? pidfd_join_user(fd, target) : pidfd_join_namespaces(fd, target, source, inner_tid));
     close(release[1]);
     const auto exited = waited_child_ok(source);
     if (fd < 0) {

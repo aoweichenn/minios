@@ -18473,6 +18473,8 @@ constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_SUBTREE_CONTROL[] = "/tmp/abi/cgroup-
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD[] = "/tmp/abi/cgroup-mount/memctl/leaf";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_PROCS[] = "/tmp/abi/cgroup-mount/memctl/leaf/cgroup.procs";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_CURRENT[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.current";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CURRENT[] = "/tmp/abi/cgroup-mount/memctl/memory.current";
+constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_PEAK[] = "/tmp/abi/cgroup-mount/memctl/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_HIGH[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.high";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_LOW[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.low";
 constexpr char MINIOS_LAB_FS_CGROUP_MEMCTL_CHILD_MIN[] = "/tmp/abi/cgroup-mount/memctl/leaf/memory.min";
@@ -28431,6 +28433,18 @@ int32_t run_cgroup_high_reclaim_checks() {
             result = 9;
             break;
         }
+        uint64_t subtree = 0;
+        uint64_t peak = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_CURRENT, subtree) || subtree < current) {
+            constexpr int32_t MINIOS_LAB_FS_CGROUP_SUBTREE_USAGE_ERROR = 45;
+            result = MINIOS_LAB_FS_CGROUP_SUBTREE_USAGE_ERROR;
+            break;
+        }
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_MEMCTL_PEAK, peak) || peak < subtree) {
+            constexpr int32_t MINIOS_LAB_FS_CGROUP_SUBTREE_PEAK_ERROR = 46;
+            result = MINIOS_LAB_FS_CGROUP_SUBTREE_PEAK_ERROR;
+            break;
+        }
         const auto high_bytes =
             (current / MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES + MINIOS_LAB_FS_CGROUP_RECLAIM_HIGH_SLACK_PAGES) *
             MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES;
@@ -29294,6 +29308,18 @@ int32_t cgroup_mount_child() {
         return 65;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "max")) {
+        return 66;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "0\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "0\n")) {
+        return 66;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "4K\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "4096\n")) {
+        return 66;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "max\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX, "max\n")) {
         return 66;
     }
     if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX, "max 100000\n")) {

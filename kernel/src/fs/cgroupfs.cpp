@@ -1102,7 +1102,7 @@ void render_memory_max(proc::Cgroup* group, CgroupOutput& out) {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_max_pages;
     }
-    if (!pages) {
+    if (pages == UINT64_MAX) {
         out.append_text("max\n");
         return;
     }
@@ -1309,12 +1309,11 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     {
         sync::IrqLockGuard guard(group->lock);
         pages = group->memory_current_pages;
-        kernel = group->kernel_bytes;
+        kernel = group->memory_slab_bytes;
         hugetlb = group->memory_hugetlb_pages;
-        pages -= hugetlb;
+        pages -= hugetlb + group->memory_kernel_pages;
     }
-    const auto total = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
-    const auto anon = total > kernel ? total - kernel : 0;
+    const auto anon = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
     out.append_text("anon ");
     out.append_u64(anon);
     out.append_text("\nfile 0\nkernel ");
@@ -2324,36 +2323,6 @@ bool parse_subtree_control(const char* text, usize length, u32& enable, u32& dis
     return true;
 }
 
-bool parse_memory_max(const char* text, usize length, u64& pages) {
-    usize position = 0;
-    if (!skip_cgroup_space(text, length, position)) {
-        return false;
-    }
-    if (length - position >= 3 && strncmp(text + position, "max", 3) == 0) {
-        position += 3;
-        skip_cgroup_space(text, length, position);
-        if (position != length) {
-            return false;
-        }
-        pages = 0;
-        return true;
-    }
-    u64 bytes = 0;
-    if (!parse_cgroup_u64(text, length, position, bytes)) {
-        return false;
-    }
-    skip_cgroup_space(text, length, position);
-    if (position != length) {
-        return false;
-    }
-    if (!bytes) {
-        pages = 0;
-        return true;
-    }
-    pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE + (bytes % MINIOS_FS_CGROUPFS_BYTES_PER_PAGE != 0);
-    return pages != 0;
-}
-
 bool parse_pids_max(const char* text, usize length, bool& limited, u64& limit) {
     usize position = 0;
     if (!skip_cgroup_space(text, length, position)) {
@@ -2382,34 +2351,6 @@ bool parse_pids_max(const char* text, usize length, bool& limited, u64& limit) {
     }
     limited = true;
     limit = value;
-    return true;
-}
-
-bool parse_memory_swap_max(const char* text, usize length, bool& limited, u64& pages) {
-    usize position = 0;
-    if (!skip_cgroup_space(text, length, position)) {
-        return false;
-    }
-    if (length - position >= 3 && strncmp(text + position, "max", 3) == 0) {
-        position += 3;
-        skip_cgroup_space(text, length, position);
-        if (position != length) {
-            return false;
-        }
-        limited = false;
-        pages = 0;
-        return true;
-    }
-    u64 bytes = 0;
-    if (!parse_cgroup_u64(text, length, position, bytes)) {
-        return false;
-    }
-    skip_cgroup_space(text, length, position);
-    if (position != length) {
-        return false;
-    }
-    pages = bytes / MINIOS_FS_CGROUPFS_BYTES_PER_PAGE + (bytes % MINIOS_FS_CGROUPFS_BYTES_PER_PAGE != 0);
-    limited = true;
     return true;
 }
 
@@ -2936,7 +2877,7 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
         u64 pages = 0;
-        if (!parse_memory_max(text, length, pages)) {
+        if (!parse_memory_limit(text, length, pages)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
         sync::IrqLockGuard guard(data->group->lock);
@@ -3060,24 +3001,21 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         sync::IrqLockGuard guard(data->group->lock);
         data->group->pids_max_set = limited;
         data->group->pids_max = limit;
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND) {
-        bool limited = false;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND ||
+               data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND) {
         u64 pages = 0;
-        if (!parse_memory_swap_max(text, length, limited, pages)) {
+        if (!parse_memory_limit(text, length, pages)) {
             return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
         }
+        const auto limited = pages != UINT64_MAX;
         sync::IrqLockGuard guard(data->group->lock);
-        data->group->memory_swap_max_set = limited;
-        data->group->memory_swap_max_pages = pages;
-    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_HIGH_KIND) {
-        bool limited = false;
-        u64 pages = 0;
-        if (!parse_memory_swap_max(text, length, limited, pages)) {
-            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_MAX_KIND) {
+            data->group->memory_swap_max_set = limited;
+            data->group->memory_swap_max_pages = limited ? pages : 0;
+        } else {
+            data->group->memory_swap_high_set = limited;
+            data->group->memory_swap_high_pages = limited ? pages : 0;
         }
-        sync::IrqLockGuard guard(data->group->lock);
-        data->group->memory_swap_high_set = limited;
-        data->group->memory_swap_high_pages = pages;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND ||
                data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_PEAK_KIND) {
         if (!length) {

@@ -6,6 +6,7 @@
 #include <lib/panic.hpp>
 #include <mm/slub.hpp>
 #include <mm/vma.hpp>
+#include <mm/vmscan.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/cpuset.hpp>
 #include <proc/elf.hpp>
@@ -333,6 +334,7 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     KASSERT(parent, "cgroup high parent fixture");
     KASSERT(child, "cgroup high child fixture");
     child->parent = parent;
+    child->memory_parent = parent;
     child->memory_high_set = true;
     child->memory_high_pages = MINIOS_TESTS_CONTAINERS_HIGH_LIMIT_PAGES;
     child->memory_max_pages = MINIOS_TESTS_CONTAINERS_HIGH_MAX_PAGES;
@@ -362,6 +364,60 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     delete single;
     delete victim;
     delete pressure;
+}
+
+__attribute__((noinline)) void check_cgroup_memory_hierarchy() {
+    constexpr u64 MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_PAGES = 3;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES = 2;
+    constexpr char MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_NAME[] = "memory-tree";
+    constexpr char MINIOS_TESTS_CONTAINERS_MEMORY_FIRST_NAME[] = "first";
+    constexpr char MINIOS_TESTS_CONTAINERS_MEMORY_SECOND_NAME[] = "second";
+    const auto before = group_count();
+    auto* const parent =
+        create_cgroup(MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_NAME, MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_PAGES, 0);
+    KASSERT(parent, "memory: parent");
+    auto* const first = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_FIRST_NAME);
+    auto* const second = cgroup_create_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_SECOND_NAME);
+    KASSERT(first && second, "memory: children");
+    parent->memory_high_set = true;
+    parent->memory_high_pages = MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES;
+    KASSERT(first->try_charge_memory(MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES), "memory: base charge");
+    KASSERT(!second->try_charge_memory(MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES), "memory: ancestor bypass");
+    KASSERT(!second->memory_peak_pages && !second->memory_current_pages, "memory: failed charge published");
+    KASSERT(parent->memory_peak_pages == MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES, "memory: transient peak");
+    KASSERT(!second->memory_max_events && parent->memory_oom_rejects == 1, "memory: incorrect rejection domain");
+    KASSERT(second->charge_kernel(1), "memory: kernel charge");
+    KASSERT(parent->memory_current_pages == MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_PAGES, "memory: combined usage");
+    KASSERT(parent->memory_high_events_local == 1 && !second->memory_high_events, "memory: high attribution");
+    KASSERT(second->charge_kernel(1), "memory: subpage accounting");
+    KASSERT(!second->charge_kernel(mm::MINIOS_MM_PAGE_SIZE_BYTES), "memory: kernel bypassed parent");
+    KASSERT(parent->memory_slab_bytes == MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES, "memory: kernel rollback");
+    KASSERT(parent->memory_high_events == 1 && parent->memory_kernel_pages == 1, "memory: repeated rounding");
+    first->uncharge_memory(MINIOS_TESTS_CONTAINERS_MEMORY_CHILD_PAGES);
+    first->memory_max_pages = 0;
+    KASSERT(!first->try_charge_memory(1), "memory: zero limit bypass");
+    KASSERT(parent->memory_peak_pages == MINIOS_TESTS_CONTAINERS_MEMORY_PARENT_PAGES, "memory: lost peak");
+    parent->memory_swap_max_set = true;
+    parent->memory_swap_max_pages = 1;
+    parent->memory_swap_high_set = true;
+    const auto slot = mm::vmscan::swap_alloc_slot(first);
+    KASSERT(slot >= 0, "memory: swap reservation");
+    KASSERT(!second->try_charge_swap(1), "memory: ancestor swap bypass");
+    KASSERT(!second->memory_swap_peak_pages && second->memory_swap_fail_events == 1, "memory: swap rollback");
+    KASSERT(parent->memory_swap_high_events == 1 && parent->memory_swap_max_events == 1, "memory: swap events");
+    KASSERT(parent->memory_swap_peak_pages == 1 && parent->memory_swap_current_pages == 1, "memory: swap usage");
+    KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_FIRST_NAME), "memory: swap owner removal");
+    KASSERT(cgroup_remove_child(parent, MINIOS_TESTS_CONTAINERS_MEMORY_SECOND_NAME), "memory: kernel owner removal");
+    destroy_cgroup(first);
+    destroy_cgroup(second);
+    KASSERT(parent->memory_current_pages == 1 && parent->memory_swap_current_pages == 1, "memory: early uncharge");
+    mm::vmscan::swap_free_slot(static_cast<u64>(slot));
+    KASSERT(!parent->memory_swap_current_pages && parent->memory_swap_peak_pages == 1, "memory: slot release");
+    second->release_kernel(1);
+    KASSERT(parent->memory_current_pages == 1 && parent->memory_slab_bytes == 1, "memory: subpage release");
+    destroy_cgroup(parent);
+    second->release_kernel(1);
+    KASSERT(group_count() == before, "memory: retained ancestors");
 }
 
 __attribute__((noinline)) void check_cgroup_memory_protection() {
@@ -627,6 +683,7 @@ void check_containers() {
     check_io_limits();
     check_pressure_switch();
     check_cgroup_pressure_and_oom();
+    check_cgroup_memory_hierarchy();
     check_cgroup_memory_protection();
     auto* const family = sched::kthread_create("family", check_family);
     KASSERT(family, "namespace init");

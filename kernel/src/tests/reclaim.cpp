@@ -290,14 +290,18 @@ __attribute__((noinline)) void check_cgroup_memory_high_throttle(mm::MmStruct& s
     group->memory_current_pages = MINIOS_TESTS_RECLAIM_MEMORY_HIGH_LIMIT_PAGES;
     group->memory_high_events = 0;
     group->memory_high_events_local = 0;
+    auto* const leaf = new proc::Cgroup();
+    KASSERT(leaf, "memory high leaf fixture");
+    leaf->memory_parent = group;
     {
         arch::IrqGuard guard;
         current_task->process = process;
-        current_task->cgroup = group;
-        current_task->allocation_group = group;
+        current_task->cgroup = leaf;
+        current_task->allocation_group = leaf;
         current_task->mm = &space;
         current_task->memory_high_over_pages = 0;
-        KASSERT(group->try_charge_memory(1), "memory high throttle charge failed");
+        KASSERT(leaf->try_charge_memory(1), "memory high throttle charge failed");
+        KASSERT(!leaf->memory_high_events, "ancestor high event leaked to leaf");
         KASSERT(group->memory_high_events == 1, "memory high throttle event missing");
         KASSERT(group->memory_high_events_local == 1, "memory high local throttle event missing");
         KASSERT(current_task->memory_high_over_pages == MINIOS_TESTS_RECLAIM_MEMORY_HIGH_BATCH_PAGES,
@@ -311,6 +315,8 @@ __attribute__((noinline)) void check_cgroup_memory_high_throttle(mm::MmStruct& s
         current_task->mm = saved_mm;
         current_task->memory_high_over_pages = 0;
     }
+    leaf->uncharge_memory(1);
+    delete leaf;
     delete group;
     delete process;
     delete task;

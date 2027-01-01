@@ -30,9 +30,13 @@ bool check_limits(Cgroup& group) {
     if (!small) {
         return false;
     }
-    const auto over = group.try_charge_memory(group.memory_max_pages);
+    const auto unlimited = group.memory_max_pages == UINT64_MAX;
+    const auto over = group.try_charge_memory(unlimited ? 1 : group.memory_max_pages);
+    if (over) {
+        group.uncharge_memory(unlimited ? 1 : group.memory_max_pages);
+    }
     group.uncharge_memory(MINIOS_PROC_CONTAINER_PROBE_PAGES);
-    if (over != (group.memory_max_pages == 0)) {
+    if (over != unlimited) {
         return false;
     }
     const auto allowed = group.account_cpu(MINIOS_PROC_CONTAINER_PROBE_TICKS);
@@ -113,9 +117,8 @@ bool run_container_demo(const char* name, u64 mem_limit_pages, u64 cpu_quota_tic
         fs::output::print(
             "[container:%s] ns_pid=%u (host_pid=%u), rootfs=%s (isolated=%s), "
             "cgroup(mem_max=%lu pg, rejects=%lu, cpu_quota=%lu, throttles=%lu)\n",
-            arg.pid.name, arg.ns_pid, host_pid, arg.mount.root_path, arg.fs_ok ? "yes" : "no",
-            arg.group.memory_max_pages, arg.group.memory_oom_rejects, arg.group.cpu_quota_ticks,
-            arg.group.cpu_throttles);
+            arg.pid.name, arg.ns_pid, host_pid, arg.mount.root_path, arg.fs_ok ? "yes" : "no", mem_limit_pages,
+            arg.group.memory_oom_rejects, arg.group.cpu_quota_ticks, arg.group.cpu_throttles);
     }
 
     return code == 0 && arg.passed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);

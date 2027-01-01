@@ -37,7 +37,6 @@ constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR = 100ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_TICKS =
     arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_OVERAGE_LIMIT = 1ULL << 21;
-constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES = 64ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_DIVISOR = 100ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_TICKS =
     arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / MINIOS_PROC_CONTAINER_MEMORY_HIGH_DELAY_SKIP_DIVISOR;
@@ -199,128 +198,11 @@ u32 pressure_hundredths_from_q31(u64 average_q31) {
                : static_cast<u32>(hundredths);
 }
 
-void note_swap_high_charge_locked(Cgroup& group, u64 pages) {
-    if (!pages) {
-        return;
-    }
-    auto* const task = sched::current();
-    if (!task) {
-        return;
-    }
-    if (!task->process || !task->mm) {
-        return;
-    }
-    if (task->allocation_group != &group || arch::current_cpu().irq_depth != 0) {
-        return;
-    }
-    const auto batch = pages > MINIOS_PROC_CONTAINER_SWAP_HIGH_CHARGE_BATCH_PAGES
-                           ? pages
-                           : MINIOS_PROC_CONTAINER_SWAP_HIGH_CHARGE_BATCH_PAGES;
-    if (task->swap_high_over_pages > UINT64_MAX - batch) {
-        task->swap_high_over_pages = UINT64_MAX;
-        return;
-    }
-    task->swap_high_over_pages += batch;
-}
-
-void note_memory_high_charge_locked(Cgroup& group, u64 pages) {
-    if (!pages) {
-        return;
-    }
-    auto* const task = sched::current();
-    if (!task) {
-        return;
-    }
-    if (!task->process || !task->mm) {
-        return;
-    }
-    if (task->allocation_group != &group || arch::current_cpu().irq_depth != 0) {
-        return;
-    }
-    const auto batch = pages > MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES
-                           ? pages
-                           : MINIOS_PROC_CONTAINER_MEMORY_HIGH_CHARGE_BATCH_PAGES;
-    if (task->memory_high_over_pages > UINT64_MAX - batch) {
-        task->memory_high_over_pages = UINT64_MAX;
-        return;
-    }
-    task->memory_high_over_pages += batch;
-}
-
 bool local_memory_events() {
     return (container::cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_MEMORY_LOCALEVENTS_FLAG) != 0;
 }
 
-void propagate_memory_event_ancestors(Cgroup* group, bool high, bool max) {
-    if (local_memory_events()) {
-        return;
-    }
-    for (auto* cursor = group ? group->parent : nullptr; cursor; cursor = cursor->parent) {
-        sync::IrqLockGuard guard(cursor->lock);
-        if (high) {
-            ++cursor->memory_high_events;
-        }
-        if (max) {
-            ++cursor->memory_max_events;
-        }
-    }
-}
 }  // namespace
-
-static u64 pages_for(u64 bytes) {
-    return bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES + (bytes % mm::MINIOS_MM_PAGE_SIZE_BYTES != 0);
-}
-
-bool Cgroup::charge_kernel(u64 bytes) {
-    bool rejected = false;
-    bool high_exceeded = false;
-    {
-        sync::IrqLockGuard guard(this->lock);
-        if (bytes > UINT64_MAX - this->kernel_bytes) {
-            ++this->memory_oom_rejects;
-            ++this->memory_max_events;
-            rejected = true;
-        } else {
-            const auto next = this->kernel_bytes + bytes;
-            const auto pages = pages_for(next) - pages_for(this->kernel_bytes);
-            const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
-            if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
-                ++this->memory_oom_rejects;
-                ++this->memory_max_events;
-                rejected = true;
-            } else {
-                this->kernel_bytes = next;
-                this->memory_current_pages += pages;
-                if (this->memory_current_pages > this->memory_peak_pages) {
-                    this->memory_peak_pages = this->memory_current_pages;
-                }
-                if (this->memory_current_pages > this->memory_peak_local_pages) {
-                    this->memory_peak_local_pages = this->memory_current_pages;
-                }
-                if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
-                    note_swap_high_charge_locked(*this, pages);
-                }
-                if (pages && this->memory_high_set) {
-                    if (this->memory_current_pages > this->memory_high_pages) {
-                        ++this->memory_high_events;
-                        ++this->memory_high_events_local;
-                        note_memory_high_charge_locked(*this, pages);
-                        high_exceeded = true;
-                    }
-                }
-                this->refs.fetch_add(1);
-            }
-        }
-    }
-    if (rejected) {
-        propagate_memory_event_ancestors(this, false, true);
-        return false;
-    }
-    if (high_exceeded) {
-        propagate_memory_event_ancestors(this, true, false);
-    }
-    return true;
-}
 
 void IoUsage::add(bool write, u64 bytes, u64 operations) {
     auto& volume = write ? this->write_bytes : this->read_bytes;
@@ -374,115 +256,6 @@ u64 IoLimiter::reserve(const IoUsage& usage, u64 now_us) {
     reserve_one(usage.reads, this->limits_.riops, this->reads_until_us_);
     reserve_one(usage.writes, this->limits_.wiops, this->writes_until_us_);
     return deadline;
-}
-
-void Cgroup::release_kernel(u64 bytes) {
-    {
-        sync::IrqLockGuard guard(this->lock);
-        KASSERT(bytes <= this->kernel_bytes, "unbalanced kernel charge");
-        const auto next = this->kernel_bytes - bytes;
-        this->memory_current_pages -= pages_for(this->kernel_bytes) - pages_for(next);
-        this->kernel_bytes = next;
-    }
-    container::destroy_cgroup(this);
-}
-
-bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
-    bool rejected = false;
-    bool high_exceeded = false;
-    {
-        sync::IrqLockGuard g(this->lock);
-        const auto limit = this->memory_max_pages ? this->memory_max_pages : UINT64_MAX;
-        if (this->memory_current_pages > limit || pages > limit - this->memory_current_pages) {
-            ++this->memory_oom_rejects;
-            ++this->memory_max_events;
-            rejected = true;
-        } else {
-            this->memory_current_pages += pages;
-            if (hugetlb) {
-                this->memory_hugetlb_pages += pages;
-            }
-            if (this->memory_current_pages > this->memory_peak_pages) {
-                this->memory_peak_pages = this->memory_current_pages;
-            }
-            if (this->memory_current_pages > this->memory_peak_local_pages) {
-                this->memory_peak_local_pages = this->memory_current_pages;
-            }
-            if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
-                note_swap_high_charge_locked(*this, pages);
-            }
-            if (pages && this->memory_high_set) {
-                if (this->memory_current_pages > this->memory_high_pages) {
-                    ++this->memory_high_events;
-                    ++this->memory_high_events_local;
-                    note_memory_high_charge_locked(*this, pages);
-                    high_exceeded = true;
-                }
-            }
-        }
-    }
-    if (rejected) {
-        propagate_memory_event_ancestors(this, false, true);
-        return false;
-    }
-    if (high_exceeded) {
-        propagate_memory_event_ancestors(this, true, false);
-    }
-    return true;
-}
-
-void Cgroup::uncharge_memory(u64 pages, bool hugetlb) {
-    sync::IrqLockGuard g(this->lock);
-    if (hugetlb) {
-        KASSERT(this->memory_hugetlb_pages >= pages, "unbalanced hugetlb memory charge");
-        this->memory_hugetlb_pages -= pages;
-    }
-    if (this->memory_current_pages >= pages) {
-        this->memory_current_pages -= pages;
-    } else {
-        this->memory_current_pages = 0;
-    }
-}
-
-bool Cgroup::try_charge_swap(u64 pages) {
-    sync::IrqLockGuard guard(this->lock);
-    const auto limit = this->memory_swap_max_set ? this->memory_swap_max_pages : UINT64_MAX;
-    if (this->memory_swap_current_pages > limit || pages > limit - this->memory_swap_current_pages) {
-        ++this->memory_swap_max_events;
-        ++this->memory_swap_fail_events;
-        return false;
-    }
-    if (this->memory_swap_high_set) {
-        const auto high = this->memory_swap_high_pages;
-        if (this->memory_swap_current_pages > high || pages > high - this->memory_swap_current_pages) {
-            ++this->memory_swap_high_events;
-        }
-    }
-    this->memory_swap_current_pages += pages;
-    if (this->memory_swap_current_pages > this->memory_swap_peak_pages) {
-        this->memory_swap_peak_pages = this->memory_swap_current_pages;
-    }
-    if (this->memory_swap_current_pages > this->memory_swap_peak_local_pages) {
-        this->memory_swap_peak_local_pages = this->memory_swap_current_pages;
-    }
-    if (this->memory_swap_high_set && this->memory_swap_current_pages > this->memory_swap_high_pages) {
-        note_swap_high_charge_locked(*this, pages);
-    }
-    return true;
-}
-
-void Cgroup::uncharge_swap(u64 pages) {
-    sync::IrqLockGuard guard(this->lock);
-    if (this->memory_swap_current_pages >= pages) {
-        this->memory_swap_current_pages -= pages;
-    } else {
-        this->memory_swap_current_pages = 0;
-    }
-}
-
-void Cgroup::note_swap_fail() {
-    sync::IrqLockGuard guard(this->lock);
-    ++this->memory_swap_fail_events;
 }
 
 bool Cgroup::account_cpu(u64 ticks) {
@@ -634,6 +407,9 @@ void init() {
     sync::IrqLockGuard root(g_root_cgroup.lock);
     g_root_cgroup.memory_current_pages = 0;
     g_root_cgroup.memory_hugetlb_pages = 0;
+    g_root_cgroup.memory_kernel_pages = 0;
+    g_root_cgroup.memory_slab_bytes = 0;
+    g_root_cgroup.kernel_bytes = 0;
     g_root_cgroup.memory_peak_pages = 0;
     g_root_cgroup.memory_peak_local_pages = 0;
     g_root_cgroup.memory_peak_watchers.init();
@@ -736,7 +512,7 @@ void init() {
     g_root_cgroup.hierarchy_ref = false;
     g_root_cgroup.max_depth = INT32_MAX;
     g_root_cgroup.max_descendants = INT32_MAX;
-    g_root_cgroup.memory_max_pages = 0;
+    g_root_cgroup.memory_max_pages = UINT64_MAX;
     g_root_cgroup.cpu_quota_ticks = 0;
     strncpy(g_root_cgroup_namespace.name, "root", sizeof(g_root_cgroup_namespace.name) - 1);
     g_root_cgroup_namespace.id = MINIOS_PROC_CONTAINER_ROOT_CGROUP_NAMESPACE_ID;
@@ -1543,7 +1319,9 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     cg->children.init();
     cg->id = g_next_cgroup_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     cg->hierarchy_ref = hierarchy_ref;
-    cg->memory_max_pages = mem_max_pages;
+    // The teaching API retains its zero-for-unlimited convention. cgroupfs
+    // represents the literal "max" separately from a numeric zero.
+    cg->memory_max_pages = mem_max_pages ? mem_max_pages : UINT64_MAX;
     cg->cpu_quota_ticks = cpu_quota_ticks;
     const auto pressure_now = arch::timer::microseconds();
     reset_pressure_locked(cg->cpu_pressure, pressure_now);
@@ -1740,32 +1518,11 @@ struct MemoryLevel {
     u64 parent_pages = 0;
 };
 
-// The registry lock stabilizes links. Walk sibling subtrees without growing
-// the kernel stack, sampling each group's local charges under its own lock.
-u64 subtree_usage_locked(const Cgroup& root) {
-    u64 pages = 0;
-    auto* cursor = &root;
-    for (;;) {
-        {
-            sync::IrqLockGuard guard(cursor->lock);
-            pages = pressure_add_saturating(pages, cursor->memory_current_pages);
-        }
-        if (!cursor->children.empty()) {
-            cursor = lib::container_of(cursor->children.next, &Cgroup::child_link);
-            continue;
-        }
-        while (cursor != &root && cursor->child_link.next == &cursor->parent->children) {
-            cursor = cursor->parent;
-        }
-        if (cursor == &root) {
-            return pages;
-        }
-        cursor = lib::container_of(cursor->child_link.next, &Cgroup::child_link);
-    }
-}
-
-MemoryDemand memory_demand(const Cgroup& group, u64 pages) {
+MemoryDemand memory_demand(const Cgroup& group, u64 observed_children = 0) {
     sync::IrqLockGuard guard(group.lock);
+    // An uncharge can race sibling sampling. Keep the denominator at least
+    // as large as the sum already observed, without double counting children.
+    const auto pages = group.memory_current_pages > observed_children ? group.memory_current_pages : observed_children;
     return {pages,
             {pages < group.memory_min_pages ? pages : group.memory_min_pages,
              pages < group.memory_low_pages ? pages : group.memory_low_pages}};
@@ -1788,30 +1545,26 @@ u64 distribute_budget(const MemoryLevel& level, u64 MemoryBudget::* field, u64 b
 MemoryBudget effective_budget_locked(const Cgroup& group, const Cgroup* root, MemoryDemand demand, bool recursive) {
     MemoryLevel levels[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
     usize depth = 0;
-    for (auto* child = &group; child->parent && child->parent != root; child = child->parent) {
+    for (auto* child = &group; child->memory_parent && child->memory_parent != root; child = child->memory_parent) {
         if (depth == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
             return demand.claim;
         }
         auto& level = levels[depth++];
         level.child = demand;
         level.total = demand.claim;
-        const auto& parent = *child->parent;
+        const auto& parent = *child->memory_parent;
         for (auto* link = parent.children.next; link != &parent.children; link = link->next) {
             const auto* const sibling = lib::container_of(link, &Cgroup::child_link);
             if (sibling == child) {
                 continue;
             }
-            const auto peer = memory_demand(*sibling, subtree_usage_locked(*sibling));
+            const auto peer = memory_demand(*sibling);
             demand.usage_pages = pressure_add_saturating(demand.usage_pages, peer.usage_pages);
             level.total.min_pages = pressure_add_saturating(level.total.min_pages, peer.claim.min_pages);
             level.total.low_pages = pressure_add_saturating(level.total.low_pages, peer.claim.low_pages);
         }
-        {
-            sync::IrqLockGuard guard(parent.lock);
-            demand.usage_pages = pressure_add_saturating(demand.usage_pages, parent.memory_current_pages);
-        }
+        demand = memory_demand(parent, demand.usage_pages);
         level.parent_pages = demand.usage_pages;
-        demand = memory_demand(parent, level.parent_pages);
     }
     auto budget = demand.claim;
     while (depth) {
@@ -1831,8 +1584,14 @@ bool MemoryReclaim::allows(const Cgroup* owner, u64 charges) {
         return !this->reclaim_low_;
     }
     sync::IrqLockGuard registry(g_ct_lock);
-    if (!cgroup_is_descendant(owner, this->root_)) {
-        return false;
+    if (this->root_) {
+        auto* candidate = owner;
+        while (candidate && candidate != this->root_) {
+            candidate = candidate->memory_parent;
+        }
+        if (!candidate) {
+            return false;
+        }
     }
     const auto recursive = (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_MEMORY_RECURSIVEPROT_FLAG) != 0;
     if (!recursive) {
@@ -1841,7 +1600,7 @@ bool MemoryReclaim::allows(const Cgroup* owner, u64 charges) {
             return !this->reclaim_low_;
         }
     }
-    const auto demand = memory_demand(*owner, subtree_usage_locked(*owner));
+    const auto demand = memory_demand(*owner);
     const auto remaining = demand.usage_pages > charges ? demand.usage_pages - charges : 0;
     const auto above_claims = remaining >= demand.claim.min_pages && remaining >= demand.claim.low_pages;
     if (!recursive && above_claims) {
@@ -1886,7 +1645,7 @@ void MemoryReclaim::note_eviction(Cgroup* group) const {
         if (cursor == &g_root_cgroup || local_memory_events()) {
             break;
         }
-        cursor = cursor->parent;
+        cursor = cursor->memory_parent;
         ++depth;
     }
 }
@@ -2590,6 +2349,19 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             child->hugetlb.reserved_max = UINT64_MAX;
         }
     }
+    if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT) {
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto* const child = lib::container_of(link, &Cgroup::child_link);
+            sync::IrqLockGuard guard(child->lock);
+            child->memory_max_pages = UINT64_MAX;
+            child->memory_high_set = false;
+            child->memory_min_pages = 0;
+            child->memory_low_pages = 0;
+            child->memory_swap_max_set = false;
+            child->memory_swap_high_set = false;
+            child->memory_oom_group = false;
+        }
+    }
     // Both positive and negative lookups on every mount depend on delegation.
     g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return 0;
@@ -2809,6 +2581,7 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
         if (find_cgroup_child_locked(&g_root_cgroup, resolved_name)) {
             return nullptr;
         }
+        cg->memory_parent = &g_root_cgroup;
         g_root_cgroup.children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -2851,6 +2624,8 @@ Cgroup* cgroup_create_child(Cgroup* parent, const char* name, bool* limited) {
         if (g_num_cgroups >= MINIOS_PROC_CONTAINER_CGROUP_LIMIT || find_cgroup_child_locked(parent, name)) {
             return nullptr;
         }
+        get_cgroup(parent);
+        cg->memory_parent = parent;
         parent->children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         get_cgroup(cg.get());
@@ -3319,24 +3094,26 @@ void detach(sched::Task& task) {
 }
 
 void destroy_cgroup(Cgroup* group) {
-    if (!group || group == &g_root_cgroup) {
-        return;
-    }
-    const auto refs = group->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
-    if (refs != 1) {
-        return;
-    }
-    {
-        sync::IrqLockGuard guard(g_ct_lock);
-        if (group->parent) {
-            group->child_link.unlink();
-            group->parent = nullptr;
+    while (group && group != &g_root_cgroup) {
+        const auto refs = group->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+        if (refs != 1) {
+            return;
         }
-        unregister_cgroup_locked(group);
-        g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        {
+            sync::IrqLockGuard guard(g_ct_lock);
+            if (group->parent) {
+                group->child_link.unlink();
+                group->parent = nullptr;
+                unregister_cgroup_locked(group);
+                g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            }
+        }
+        // Deallocation can release a kernel charge. Keep the parent pinned
+        // until afterwards, and drop the chain iteratively outside the registry.
+        auto* const parent = group->memory_parent;
+        delete group;
+        group = parent;
     }
-    // 组本身可能由父组付费。释放它可以递归销毁父组，必须先退出注册表锁。
-    delete group;
 }
 
 CgroupNamespace* root_cgroup_namespace() {
@@ -3655,7 +3432,7 @@ u64 take_swap_high_delay_ticks(sched::Task& task) {
         return 0;
     }
     auto max_ticks = 0ULL;
-    auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
+    auto* cursor = task.allocation_group ? task.allocation_group : task.cgroup;
     usize depth = 0;
     while (cursor && cursor != &g_root_cgroup) {
         if (depth++ == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
@@ -3672,7 +3449,7 @@ u64 take_swap_high_delay_ticks(sched::Task& task) {
         if (ticks > max_ticks) {
             max_ticks = ticks;
         }
-        cursor = cursor->parent;
+        cursor = cursor->memory_parent;
     }
     return max_ticks;
 }
@@ -3809,7 +3586,7 @@ u64 take_memory_high_delay_ticks(sched::Task& task) {
         if (ticks > max_ticks) {
             max_ticks = ticks;
         }
-        cursor = cursor->parent;
+        cursor = cursor->memory_parent;
     }
     return max_ticks;
 }

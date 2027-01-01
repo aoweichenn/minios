@@ -375,6 +375,7 @@ i64 swap_alloc_slot(proc::Cgroup* owner) {
             g_swap_slots[i] = SwapSlot{};
             g_swap_slots[i].state = MINIOS_MM_SWAP_RESERVED_STATE;
             g_swap_slots[i].refcount = 1;
+            proc::container::get_cgroup(owner);
             g_swap_slots[i].owner_group = owner;
             ++g_swap_used_slots;
             g_next_slot = (i + 1) % MINIOS_MM_SWAP_SLOT_LIMIT;
@@ -401,16 +402,21 @@ void swap_free_slot(u64 slot) {
     if (slot >= MINIOS_MM_SWAP_SLOT_LIMIT) {
         return;
     }
-    sync::IrqLockGuard g(g_swap_lock);
-    SwapSlot& s = g_swap_slots[slot];
-    if (s.state == MINIOS_MM_SWAP_FREE_STATE) {
-        return;
+    proc::Cgroup* owner = nullptr;
+    {
+        sync::IrqLockGuard g(g_swap_lock);
+        auto& entry = g_swap_slots[slot];
+        if (entry.state == MINIOS_MM_SWAP_FREE_STATE) {
+            return;
+        }
+        if (entry.refcount > 1) {
+            --entry.refcount;
+            return;
+        }
+        owner = entry.owner_group;
+        free_slot_storage_locked(entry);
     }
-    if (s.refcount > 1) {
-        --s.refcount;
-        return;
-    }
-    free_slot_storage_locked(s);
+    proc::container::destroy_cgroup(owner);
 }
 
 bool swap_write(u64 slot, paddr_t src_pa) {

@@ -225,15 +225,21 @@ struct Cgroup {
     arch::CpuMask cpuset_mems{};
     CpusetAllocation cpuset{};
     mutable sync::IrqSpinLock lock{};
-    u64 memory_max_pages = 0;  // 0 = unlimited
+    // Immutable after publication. Holds an independent reference even
+    // after rmdir, until the last charge or open file releases this group.
+    Cgroup* memory_parent = nullptr;
+    u64 memory_max_pages = UINT64_MAX;
+    // Subtree totals include pending releases from removed descendants.
     u64 memory_current_pages = 0;
     u64 memory_hugetlb_pages = 0;
+    u64 memory_kernel_pages = 0;
+    u64 memory_slab_bytes = 0;
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
     u64 memory_peak_local_pages = 0;
     // 已写入重置的 memory.peak 打开文件描述符链表，受 lock 保护。
     lib::ListHead memory_peak_watchers{};
-    u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
+    u64 kernel_bytes = 0;  // Local bytes, rounded once per owner.
     bool memory_high_set = false;
     u64 memory_high_pages = 0;
     u64 memory_high_events = 0;
@@ -302,8 +308,10 @@ struct Cgroup {
     lib::Atomic<bool> kill_active{false};
     u32 nr_tasks = 0;
 
-    // 内核分配合并字节数后向上取整到页，与用户映射共用上限。成功持有一个组引用。
-    // 归还同样字节数时释放该引用。可跨任务释放，锁内 O(1)，无内存分配。
+    // Caller pins the owner. IRQ-safe, O(depth), no allocation. Checks all
+    // ancestors before publishing current/peak. A rejected charge records
+    // events only. Match successful charges with releases on the same owner;
+    // kernel objects additionally pin their group until release_kernel.
     [[nodiscard]] bool charge_kernel(u64 bytes);
     void release_kernel(u64 bytes);
     bool try_charge_memory(u64 pages, bool hugetlb = false);

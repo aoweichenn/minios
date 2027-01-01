@@ -126,6 +126,12 @@ struct MountNamespace {
     userns::UserNamespace* user_ns = nullptr;
 };
 
+enum class PressureResource : u8 {
+    MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
+    MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
+    MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE,
+};
+
 struct CgroupPressureAverage {
     u64 avg10_q31 = 0;
     u64 avg60_q31 = 0;
@@ -192,8 +198,10 @@ struct Cgroup {
     u64 memory_oom_events_local = 0;
     u64 memory_oom_kills_local = 0;
     u64 memory_oom_group_kills_local = 0;
+    bool pressure_enabled = true;
     CgroupPressure cpu_pressure{};
     CgroupPressure memory_pressure{};
+    CgroupPressure io_pressure{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
@@ -356,10 +364,13 @@ void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& thrott
 void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us);
 [[nodiscard]] i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us);
 void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent);
-// 记录组及其祖先的 CPU/内存 PSI 压力时间（微秒），并更新衰减平均。
-void cgroup_note_cpu_pressure(Cgroup* group, u64 some_us, u64 full_us);
-void cgroup_note_memory_pressure(Cgroup* group, u64 some_us, u64 full_us);
-CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup* group, bool memory);
+// 以采样结束时任务所在组为起点，逐级累计到启用 PSI 的祖先。耗时 O(层数)，不分配。
+// full 计入 some；同步块 I/O 仅在子树只有一个任务时计 full。调用者不得持有组锁。
+void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us);
+// 开关仅影响本组，保留历史统计并刷新所有挂载上的可见性。以下操作借用组引用，
+// 在组锁下完成，无分配、常数时间。快照的平均值单位为百分之一百分点。
+void cgroup_set_pressure(Cgroup& group, bool enabled);
+[[nodiscard]] CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup& group, PressureResource resource);
 // 在用户缺页或全局 OOM 路径执行 OOM 策略；若组启用 memory.oom.group，则杀死整个子树。
 // 返回 true 表示执行了组级杀死。
 bool cgroup_handle_oom(sched::Task& task);

@@ -2,6 +2,7 @@
 #include <arch/trap.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <mm/slub.hpp>
 #include <mm/vma.hpp>
@@ -150,7 +151,61 @@ void check_kernel_charges(void*) {
     KASSERT(!group->memory_current_pages, "failed allocation left a charge");
 }
 
+__attribute__((noinline)) void check_pressure_switch() {
+    using enum PressureResource;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_STALL_US = 715;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_IO_PARENT_TASKS = 2;
+    lib::ScopedOwner<Cgroup> parent(new Cgroup());
+    lib::ScopedOwner<Cgroup> child(new Cgroup());
+    lib::ScopedOwner<sched::Task> task(new sched::Task());
+    KASSERT(parent && child, "pressure: group fixtures");
+    KASSERT(task, "pressure: task fixture");
+    child->parent = parent.get();
+    child->pids_current = 1;
+    parent->pids_current = MINIOS_TESTS_CONTAINERS_IO_PARENT_TASKS;
+    task->cgroup = child.get();
+    const auto sample = [&]() {
+        cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, MINIOS_TESTS_CONTAINERS_IO_STALL_US,
+                             MINIOS_TESTS_CONTAINERS_IO_STALL_US);
+    };
+    const auto version = []() { return cgroup_hierarchy_version()->load(); };
+    const auto before = version();
+    cgroup_set_pressure(*child, true);
+    KASSERT(version() == before, "pressure: idempotent enable invalidated lookups");
+    sample();
+    cgroup_set_pressure(*child, false);
+    KASSERT(version() != before, "pressure: disable retained stale lookups");
+    sample();
+    cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, 1, 1);
+    cgroup_note_pressure(*task, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE, 1, 0);
+    cgroup_set_pressure(*child, true);
+    const auto io = cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE);
+    KASSERT(io.some_total_us == MINIOS_TESTS_CONTAINERS_IO_STALL_US, "pressure: disabled child changed total");
+    KASSERT(io.full_total_us == io.some_total_us, "pressure: single-task stall");
+    KASSERT(!cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE).some_total_us,
+            "pressure: memory disabled");
+    KASSERT(!cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE).some_total_us,
+            "pressure: cpu disabled");
+    const auto ancestor = cgroup_pressure_snapshot(*parent, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE);
+    KASSERT(ancestor.some_total_us == io.some_total_us + io.some_total_us, "pressure: ancestor lost samples");
+    KASSERT(!ancestor.full_total_us, "pressure: inferred full from one of multiple tasks");
+    KASSERT(cgroup_pressure_snapshot(*parent, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE).full_total_us == 1,
+            "pressure: memory parent");
+    KASSERT(cgroup_pressure_snapshot(*parent, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE).some_total_us == 1,
+            "pressure: cpu parent");
+    cgroup_set_pressure(*parent, false);
+    sample();
+    KASSERT(cgroup_pressure_snapshot(*child, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE).some_total_us ==
+                ancestor.some_total_us,
+            "pressure: disabled parent stopped child");
+    cgroup_set_pressure(*parent, true);
+    KASSERT(cgroup_pressure_snapshot(*parent, MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE).some_total_us ==
+                ancestor.some_total_us,
+            "pressure: disabled parent accepted sample");
+}
+
 __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
+    using enum PressureResource;
     constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US = 1234;
     constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_SOME_US = 2000;
     constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US = 3000;
@@ -161,15 +216,16 @@ __attribute__((noinline)) void check_cgroup_pressure_and_oom() {
     KASSERT(pressure, "cgroup pressure fixture");
     KASSERT(victim, "cgroup pressure victim fixture");
     KASSERT(single, "cgroup pressure single fixture");
-    proc::container::cgroup_note_cpu_pressure(pressure, MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US, 0);
-    const auto cpu = proc::container::cgroup_pressure_snapshot(pressure, false);
+    victim->cgroup = pressure;
+    cgroup_note_pressure(*victim, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE, MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US, 0);
+    const auto cpu = cgroup_pressure_snapshot(*pressure, MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE);
     KASSERT(cpu.some_total_us == MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US, "cgroup cpu pressure some total mismatch");
     KASSERT(cpu.full_total_us == 0, "cgroup cpu pressure full total mismatch");
     KASSERT(cpu.some_avg10_hundredths <= MINIOS_TESTS_CONTAINERS_PSI_HUNDREDTHS_MAX,
             "cgroup cpu pressure average out of range");
-    proc::container::cgroup_note_memory_pressure(pressure, MINIOS_TESTS_CONTAINERS_PSI_MEMORY_SOME_US,
-                                                 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US);
-    const auto memory = proc::container::cgroup_pressure_snapshot(pressure, true);
+    cgroup_note_pressure(*victim, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, MINIOS_TESTS_CONTAINERS_PSI_MEMORY_SOME_US,
+                         MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US);
+    const auto memory = cgroup_pressure_snapshot(*pressure, MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE);
     KASSERT(memory.some_total_us == MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US,
             "cgroup memory pressure some total mismatch");
     KASSERT(memory.full_total_us == MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US,
@@ -395,6 +451,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_pressure_switch();
     check_cgroup_pressure_and_oom();
     check_cgroup_memory_protection();
     auto* const family = sched::kthread_create("family", check_family);

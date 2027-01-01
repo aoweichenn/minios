@@ -1,5 +1,6 @@
 #include <arch/percpu.hpp>
 #include <arch/timer.hpp>
+#include <drivers/virtio_blk.hpp>
 #include <fs/vfs.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
@@ -120,8 +121,16 @@ void reset_pressure_locked(CgroupPressure& pressure, u64 now_us) {
     pressure.last_update_us = now_us;
 }
 
-void note_pressure_locked(Cgroup& group, bool memory, u64 some_us, u64 full_us, u64 now_us) {
-    auto& pressure = memory ? group.memory_pressure : group.cpu_pressure;
+CgroupPressure& pressure_for(Cgroup& group, PressureResource resource) {
+    if (resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE) {
+        return group.io_pressure;
+    }
+    return resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE ? group.memory_pressure
+                                                                                   : group.cpu_pressure;
+}
+
+void note_pressure_locked(Cgroup& group, PressureResource resource, u64 some_us, u64 full_us, u64 now_us) {
+    auto& pressure = pressure_for(group, resource);
     const auto normalized_some = some_us > full_us ? some_us : full_us;
     pressure.some_total_us = pressure_add_saturating(pressure.some_total_us, normalized_some);
     pressure.full_total_us = pressure_add_saturating(pressure.full_total_us, full_us);
@@ -490,6 +499,12 @@ lib::Atomic<u64> g_cgroup_hierarchy_version{1};
 lib::Atomic<u64> g_next_cgroup_id{2};
 lib::Atomic<u32> g_cgroup_mount_flags{0};
 
+void note_block_wait(u64 elapsed_us) {
+    if (auto* const task = sched::current()) {
+        cgroup_note_pressure(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, elapsed_us, elapsed_us);
+    }
+}
+
 }  // namespace
 
 void init() {
@@ -522,8 +537,10 @@ void init() {
     g_root_cgroup.memory_oom_kills_local = 0;
     g_root_cgroup.memory_oom_group_kills_local = 0;
     const auto pressure_now = arch::timer::microseconds();
+    g_root_cgroup.pressure_enabled = true;
     reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
     reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
+    reset_pressure_locked(g_root_cgroup.io_pressure, pressure_now);
     g_root_cgroup.memory_swap_max_set = false;
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
@@ -601,23 +618,25 @@ void init() {
 
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
+    drivers::virtio_blk::set_wait_observer(note_block_wait);
 }
 
-namespace {
-void note_pressure_hierarchy(Cgroup* group, bool memory, u64 some_us, u64 full_us) {
-    if (!group) {
-        return;
-    }
+void cgroup_note_pressure(sched::Task& task, PressureResource resource, u64 some_us, u64 full_us) {
     if (!some_us && !full_us) {
         return;
     }
-    const auto normalized_some = some_us > full_us ? some_us : full_us;
-    const auto now_us = arch::timer::microseconds();
-    auto* cursor = group;
+    // Migration drops the old reference only after publishing the new pointer.
+    // Take one group lock at a time and never take the registry or device lock here.
+    sync::IrqLockGuard membership(task.psi_membership_lock);
+    auto* cursor = task.cgroup ? task.cgroup : &g_root_cgroup;
     usize depth = 0;
     while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
         sync::IrqLockGuard guard(cursor->lock);
-        note_pressure_locked(*cursor, memory, normalized_some, full_us, now_us);
+        if (cursor->pressure_enabled) {
+            const auto some_only =
+                resource == PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE && cursor->pids_current != 1;
+            note_pressure_locked(*cursor, resource, some_us, some_only ? 0 : full_us, arch::timer::microseconds());
+        }
         if (cursor == &g_root_cgroup) {
             break;
         }
@@ -625,25 +644,25 @@ void note_pressure_hierarchy(Cgroup* group, bool memory, u64 some_us, u64 full_u
         ++depth;
     }
 }
-}  // namespace
 
-void cgroup_note_cpu_pressure(Cgroup* group, u64 some_us, u64 full_us) {
-    note_pressure_hierarchy(group, false, some_us, full_us);
-}
-
-void cgroup_note_memory_pressure(Cgroup* group, u64 some_us, u64 full_us) {
-    note_pressure_hierarchy(group, true, some_us, full_us);
-}
-
-CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup* group, bool memory) {
-    CgroupPressureSnapshot snapshot{};
-    if (!group) {
-        return snapshot;
+void cgroup_set_pressure(Cgroup& group, bool enabled) {
+    sync::IrqLockGuard guard(group.lock);
+    if (group.pressure_enabled == enabled) {
+        return;
     }
     const auto now_us = arch::timer::microseconds();
-    sync::IrqLockGuard guard(group->lock);
-    auto& pressure = memory ? group->memory_pressure : group->cpu_pressure;
-    pressure_flush_locked(pressure, now_us);
+    pressure_flush_locked(group.cpu_pressure, now_us);
+    pressure_flush_locked(group.memory_pressure, now_us);
+    pressure_flush_locked(group.io_pressure, now_us);
+    group.pressure_enabled = enabled;
+    g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
+CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup& group, PressureResource resource) {
+    CgroupPressureSnapshot snapshot{};
+    sync::IrqLockGuard guard(group.lock);
+    auto& pressure = pressure_for(group, resource);
+    pressure_flush_locked(pressure, arch::timer::microseconds());
     snapshot.some_total_us = pressure.some_total_us;
     snapshot.full_total_us = pressure.full_total_us;
     snapshot.some_avg10_hundredths = pressure_hundredths_from_q31(pressure.some.avg10_q31);
@@ -1380,6 +1399,7 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     const auto pressure_now = arch::timer::microseconds();
     reset_pressure_locked(cg->cpu_pressure, pressure_now);
     reset_pressure_locked(cg->memory_pressure, pressure_now);
+    reset_pressure_locked(cg->io_pressure, pressure_now);
     if (cpu_quota_ticks) {
         const auto quota_us = cpu_quota_ticks > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US
                                   ? UINT64_MAX
@@ -2766,8 +2786,11 @@ void detach(sched::Task& task) {
             --previous->nr_tasks;
         }
         pids_uncharge_hierarchy(previous);
+        {
+            sync::IrqLockGuard membership(task.psi_membership_lock);
+            task.cgroup = nullptr;
+        }
         destroy_cgroup(previous);
-        task.cgroup = nullptr;
     }
     task.allocation_group = nullptr;
 }
@@ -2889,26 +2912,20 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         sync::IrqLockGuard guard(target->lock);
         ++target->nr_tasks;
     }
-    if (task.cgroup) {
-        auto* const previous = task.cgroup;
-        {
-            sync::IrqLockGuard guard(previous->lock);
-            if (previous->nr_tasks) {
-                --previous->nr_tasks;
-            }
+    if (old != &g_root_cgroup) {
+        sync::IrqLockGuard guard(old->lock);
+        if (old->nr_tasks) {
+            --old->nr_tasks;
         }
+    }
+    {
+        sync::IrqLockGuard membership(task.psi_membership_lock);
         task.cgroup = target == &g_root_cgroup ? nullptr : target;
         task.allocation_group = allocation;
-        refresh_task_weight_locked(task);
-        pids_transfer(previous, target);
-        destroy_cgroup(previous);
-        sched::wake_cgroup_freeze_waiters();
-        return;
     }
-    task.cgroup = target == &g_root_cgroup ? nullptr : target;
-    task.allocation_group = allocation;
     refresh_task_weight_locked(task);
-    pids_transfer(&g_root_cgroup, target);
+    pids_transfer(old, target);
+    destroy_cgroup(old);
     sched::wake_cgroup_freeze_waiters();
 }
 
@@ -3232,9 +3249,9 @@ void throttle_memory_high(sched::Task& task) {
         sched::finish_wait(task.process->changes, &entry);
     }
     const auto finished_us = arch::timer::microseconds();
-    auto* const group = task.allocation_group ? task.allocation_group : task.cgroup;
-    if (group && finished_us > started_us) {
-        cgroup_note_memory_pressure(group, finished_us - started_us, finished_us - started_us);
+    if (finished_us > started_us) {
+        cgroup_note_pressure(task, PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
+                             finished_us - started_us, finished_us - started_us);
     }
 }
 

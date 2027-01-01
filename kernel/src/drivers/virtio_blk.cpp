@@ -3,6 +3,7 @@
 #include <arch/timer.hpp>
 #include <drivers/virtio.hpp>
 #include <drivers/virtio_blk.hpp>
+#include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
@@ -96,6 +97,22 @@ struct VirtioBlkReq {
 };
 
 sync::IrqSpinLock g_blk_lock;
+lib::Atomic<WaitObserver> g_wait_observer{nullptr};
+
+// A flush may submit several requests. Accumulate only time spent waiting
+// for the device, including failed completions, and publish outside g_blk_lock.
+struct DeviceWait {
+    u64 cycles = 0;
+    ~DeviceWait() {
+        const auto elapsed_us = this->cycles / arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_PER_MICROSECOND;
+        if (elapsed_us) {
+            if (const auto observer = g_wait_observer.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
+                observer(elapsed_us);
+            }
+        }
+    }
+};
+
 paddr_t g_mmio_base = 0;
 u32 g_version = 0;
 bool g_real_virtio = false;
@@ -174,7 +191,13 @@ inline volatile u32& mmio32(u64 off) {
 bool configure_pci();
 bool configure_mmio();
 
-bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES) {
+struct BlockBuffers {
+    const void* source = nullptr;
+    void* destination = nullptr;
+};
+
+bool do_virtio_io(DeviceWait& wait, u64 block_no, u32 type, BlockBuffers buffers = {},
+                  u32 length = MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES) {
     const auto is_write = type == MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE;
     if (g_queue_stalled) {
         bool ready = false;
@@ -189,7 +212,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS
         g_queue_stalled = false;
     }
     if (is_write) {
-        memcpy(g_dma_buf, buf, length);
+        memcpy(g_dma_buf, buffers.source, length);
     }
 
     g_req_hdr->type = type;
@@ -210,7 +233,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS
     g_desc[1].flags = MINIOS_DRIVERS_VIRTIO_BLK_NEXT_MASK | (is_write ? 0U : MINIOS_DRIVERS_VIRTIO_BLK_WRITE_MASK);
     g_desc[1].next = 2;
 
-    g_desc[2].addr = arch::physical_address(const_cast<u8*>(g_req_status));
+    g_desc[2].addr = arch::physical_address(g_req_status);
     g_desc[2].len = 1;
     g_desc[2].flags = MINIOS_DRIVERS_VIRTIO_BLK_WRITE_MASK;
     g_desc[2].next = 0;
@@ -220,6 +243,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS
     g_avail->idx = static_cast<u16>(g_avail->idx + 1);
     arch::fence_iorw_iorw();
 
+    const auto started = arch::read_time();
     if (g_is_pci) {
         auto* notify = reinterpret_cast<volatile u16*>(g_pci_notify_base +
                                                        static_cast<u64>(g_pci_q_notify_off) * g_pci_notify_mult);
@@ -231,6 +255,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS
     // Poll Used ring for DMA completion
     const auto completed = virtio::wait_used(g_used->idx, g_last_used_idx, MINIOS_DRIVERS_VIRTIO_WAIT_CYCLES,
                                              arch::read_time, arch::cpu_relax);
+    wait.cycles += arch::read_time() - started;
     if (!completed || g_drop_next) {
         g_drop_next = false;
         g_queue_stalled = true;
@@ -255,7 +280,7 @@ bool do_virtio_io(u64 block_no, void* buf, u32 type, u32 length = MINIOS_DRIVERS
         return false;
     }
     if (type == MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE) {
-        memcpy(buf, g_dma_buf, length);
+        memcpy(buffers.destination, g_dma_buf, length);
     }
     return true;
 }
@@ -288,16 +313,16 @@ bool cache_store_locked(u64 block_no, const void* buf) {
     return true;
 }
 
-bool write_cache_block_locked(u64 block_no, const void* buf, u32 length) {
+bool write_cache_block_locked(DeviceWait& wait, u64 block_no, const void* buf, u32 length) {
     if (g_real_virtio) {
-        return do_virtio_io(block_no, const_cast<void*>(buf), MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE, length);
+        return do_virtio_io(wait, block_no, MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE, {.source = buf}, length);
     }
     memcpy(g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, buf, length);
     return true;
 }
 
 // 设备可以按任意顺序提交同一屏障前的脏块；这里固定为逆序。
-bool persist_write_cache_locked() {
+bool persist_write_cache_locked(DeviceWait& wait) {
     for (usize remaining = g_cache_count; remaining > 0; --remaining) {
         const auto slot = remaining - 1;
         const auto block = g_cache_blocks[slot];
@@ -307,21 +332,21 @@ bool persist_write_cache_locked() {
                 --g_reorder_fault_remaining;
             } else {
                 if (g_reorder_fault_torn) {
-                    (void)write_cache_block_locked(block, data, MINIOS_DRIVERS_VIRTIO_BLK_TORN_WRITE_BYTES);
+                    (void)write_cache_block_locked(wait, block, data, MINIOS_DRIVERS_VIRTIO_BLK_TORN_WRITE_BYTES);
                 }
                 g_reorder_fault_armed = false;
                 g_crashed = true;
                 return false;
             }
         }
-        const auto stored = write_cache_block_locked(block, data, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
+        const auto stored = write_cache_block_locked(wait, block, data, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
         if (!stored) {
             return false;
         }
     }
     g_cache_count = 0;
     if (g_real_virtio && g_flush_supported) {
-        return do_virtio_io(0, nullptr, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
+        return do_virtio_io(wait, 0, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
     }
     return true;
 }
@@ -679,10 +704,15 @@ void fail_read_once(u32 nth) {
     g_read_countdown = nth;
 }
 
+void set_wait_observer(WaitObserver observer) {
+    g_wait_observer.store(observer, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
 bool read_block(u64 block_no, void* buf) {
     if (block_no >= g_total_blocks) {
         return false;
     }
+    DeviceWait wait;
     sync::IrqLockGuard g(g_blk_lock);
     if (g_reorder_cache && cache_find_locked(block_no, buf)) {
         return true;
@@ -694,7 +724,7 @@ bool read_block(u64 block_no, void* buf) {
         }
     }
     if (g_real_virtio) {
-        return do_virtio_io(block_no, buf, MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE);
+        return do_virtio_io(wait, block_no, MINIOS_DRIVERS_VIRTIO_BLK_READ_TYPE, {.destination = buf});
     }
     memcpy(buf, g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     return true;
@@ -704,6 +734,7 @@ bool write_block(u64 block_no, const void* buf) {
     if (block_no >= g_total_blocks) {
         return false;
     }
+    DeviceWait wait;
     sync::IrqLockGuard g(g_blk_lock);
 
     if (g_crashed) {
@@ -721,13 +752,14 @@ bool write_block(u64 block_no, const void* buf) {
         return cache_store_locked(block_no, buf);
     }
     if (g_real_virtio) {
-        return do_virtio_io(block_no, const_cast<void*>(buf), MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE);
+        return do_virtio_io(wait, block_no, MINIOS_DRIVERS_VIRTIO_BLK_WRITE_TYPE, {.source = buf});
     }
     memcpy(g_ramdisk + block_no * MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, buf, MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES);
     return true;
 }
 
 bool flush() {
+    DeviceWait wait;
     sync::IrqLockGuard guard(g_blk_lock);
     if (g_crashed) {
         return false;
@@ -739,12 +771,12 @@ bool flush() {
         }
     }
     if (g_reorder_cache) {
-        return persist_write_cache_locked();
+        return persist_write_cache_locked(wait);
     }
     if (!g_real_virtio || !g_flush_supported) {
         return true;
     }
-    return do_virtio_io(0, nullptr, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
+    return do_virtio_io(wait, 0, MINIOS_DRIVERS_VIRTIO_BLK_FLUSH_TYPE);
 }
 
 void fail_flush_once(u32 nth) {

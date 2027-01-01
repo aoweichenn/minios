@@ -199,10 +199,11 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                             cur->cgroup_oom_pending.exchange(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
                         if (oom_pending) {
                             const auto finished_us = arch::timer::microseconds();
-                            auto* const group = cur->allocation_group ? cur->allocation_group : cur->cgroup;
-                            if (group && finished_us > fault_started_us) {
-                                proc::container::cgroup_note_memory_pressure(group, finished_us - fault_started_us,
-                                                                             finished_us - fault_started_us);
+                            if (finished_us > fault_started_us) {
+                                const auto elapsed_us = finished_us - fault_started_us;
+                                proc::container::cgroup_note_pressure(
+                                    *cur, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE, elapsed_us,
+                                    elapsed_us);
                             }
                             (void)proc::container::cgroup_handle_oom(*cur);
                             sched::exit_current(-9);

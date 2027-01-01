@@ -164,6 +164,8 @@ struct Task {
     proc::TimeNamespace* time_ns = nullptr;
     proc::TimeNamespace* time_for_children_ns = nullptr;
     proc::CgroupNamespace* cgroup_ns = nullptr;
+    // Serializes PSI sampling against migration and release of the task's group reference.
+    sync::IrqSpinLock psi_membership_lock{};
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

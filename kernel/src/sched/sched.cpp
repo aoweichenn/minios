@@ -539,10 +539,11 @@ void schedule_irqoff(bool prev_stays_runnable) {
         next->psi_ready_since_us = 0;
     }
     next->slice_remaining = next->slice_ticks;
-    if (ready_since_us && next->cgroup) {
+    if (ready_since_us) {
         const auto now_us = arch::timer::microseconds();
         if (now_us > ready_since_us) {
-            proc::container::cgroup_note_cpu_pressure(next->cgroup, now_us - ready_since_us, 0);
+            proc::container::cgroup_note_pressure(*next, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
+                                                  now_us - ready_since_us, 0);
         }
     }
 
@@ -2239,7 +2240,8 @@ void preempt_schedule() {
         sleep_ticks(task->throttle_until - now);
         const auto finished_us = arch::timer::microseconds();
         if (finished_us > started_us) {
-            proc::container::cgroup_note_cpu_pressure(task->cgroup, finished_us - started_us, finished_us - started_us);
+            proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_CPU_RESOURCE,
+                                                  finished_us - started_us, finished_us - started_us);
         }
         return;
     }

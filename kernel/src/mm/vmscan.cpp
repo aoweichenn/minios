@@ -895,9 +895,9 @@ bool prepare_user_page() {
     g_direct_pages.fetch_add(reclaimed);
     const auto finished_us = arch::timer::microseconds();
     auto* const task = sched::current();
-    auto* const group = task ? (task->allocation_group ? task->allocation_group : task->cgroup) : nullptr;
-    if (group && finished_us > started_us) {
-        proc::container::cgroup_note_memory_pressure(group, finished_us - started_us, finished_us - started_us);
+    if (task && finished_us > started_us) {
+        proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
+                                              finished_us - started_us, finished_us - started_us);
     }
     if (buddy::stats().free_pages > g_wmark_min) {
         return true;

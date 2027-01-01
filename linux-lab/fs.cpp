@@ -18165,6 +18165,12 @@ constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mou
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/parent/child/memory.oom.group";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/cpu.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/memory.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/io.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/cgroup.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/io.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_PARENT_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/cgroup.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/io.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PRESSURE[] = "/tmp/abi/cgroup-mount/cgroup.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_HIGH[] = "/tmp/abi/cgroup-mount/parent/child/memory.high";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_LOW[] = "/tmp/abi/cgroup-mount/parent/child/memory.low";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MIN[] = "/tmp/abi/cgroup-mount/parent/child/memory.min";
@@ -26930,6 +26936,159 @@ int32_t run_cgroup_oom_group_checks() {
     return result;
 }
 
+bool cgroup_pressure_visible(bool enabled) {
+    struct Resource {
+        const char* path;
+        const char* name;
+    };
+    constexpr Resource MINIOS_LAB_FS_CGROUP_PRESSURE_FILES[] = {
+        {MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE, "io.pressure"},
+        {MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE, "cpu.pressure"},
+        {MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE, "memory.pressure"},
+    };
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, enabled ? "1\n" : "0\n")) {
+        return false;
+    }
+    if (!directory_has_entry(MINIOS_LAB_FS_CGROUP_CHILD, "cgroup.pressure")) {
+        return false;
+    }
+    for (const auto& file : MINIOS_LAB_FS_CGROUP_PRESSURE_FILES) {
+        if (directory_has_entry(MINIOS_LAB_FS_CGROUP_CHILD, file.name) != enabled) {
+            return false;
+        }
+        if (!enabled) {
+            if (!cgroup_path_missing(file.path)) {
+                return false;
+            }
+            continue;
+        }
+        uint64_t some = 0;
+        uint64_t full = 0;
+        if (!cgroup_pressure_read(file.path, some, full) || some < full) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cgroup_sync_minifs() {
+    constexpr char MINIOS_LAB_FS_CGROUP_PRESSURE_PROBE_PATH[] = "/mnt/abi-psi";
+    constexpr char MINIOS_LAB_FS_CGROUP_PRESSURE_PROBE_DATA[] = "io-pressure\n";
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PROCS, "0\n")) {
+            _exit(1);
+        }
+        const auto fd = open(MINIOS_LAB_FS_CGROUP_PRESSURE_PROBE_PATH, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd < 0) {
+            _exit(1);
+        }
+        const auto written = write_text(fd, MINIOS_LAB_FS_CGROUP_PRESSURE_PROBE_DATA);
+        const auto synced = fsync(fd) == 0;
+        close(fd);
+        const auto removed = unlink(MINIOS_LAB_FS_CGROUP_PRESSURE_PROBE_PATH) == 0;
+        _exit(written && synced && removed ? 0 : 1);
+    }
+    return waited_child_ok(child);
+}
+
+// The reference image has PSI disabled. Use fresh groups without delegated
+// controllers so that a resource file accidentally tied to a controller fails.
+int32_t check_cgroup_io_pressure() {
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_ROOT_PRESSURE, "1\n") || !cgroup_pressure_visible(true)) {
+        return 1;
+    }
+    constexpr const char* MINIOS_LAB_FS_CGROUP_PRESSURE_BAD_VALUES[] = {"bad", "0x", "08", "1 0", "+", "1.0"};
+    constexpr const char* MINIOS_LAB_FS_CGROUP_PRESSURE_OUT_OF_RANGE[] = {"-1", "2", "0x2", "18446744073709551616"};
+    for (const auto* value : MINIOS_LAB_FS_CGROUP_PRESSURE_BAD_VALUES) {
+        if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, value, EINVAL)) {
+            return 2;
+        }
+    }
+    for (const auto* value : MINIOS_LAB_FS_CGROUP_PRESSURE_OUT_OF_RANGE) {
+        if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, value, ERANGE)) {
+            return 3;
+        }
+    }
+    uint64_t some = 0;
+    uint64_t full = 0;
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE, some, full)) {
+        return 4;
+    }
+    if (some || full) {
+        return 4;
+    }
+    uint64_t root_before = 0;
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE, root_before, full) || !cgroup_sync_minifs()) {
+        return 5;
+    }
+    uint64_t child_total = 0;
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE, child_total, full)) {
+        return 6;
+    }
+    if (child_total == 0 || full != child_total) {
+        return 7;
+    }
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_PARENT_IO_PRESSURE, some, full) || some != child_total) {
+        return 8;
+    }
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE, some, full) || some < root_before + child_total) {
+        return 9;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, "0\n") || !cgroup_pressure_visible(false)) {
+        return 10;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, "0\n") || !cgroup_sync_minifs()) {
+        return 11;
+    }
+    uint64_t parent_total = 0;
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_PARENT_IO_PRESSURE, parent_total, full) ||
+        parent_total <= child_total) {
+        return 12;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CHILD_PRESSURE, " +0x1\n") || !cgroup_pressure_visible(true)) {
+        return 13;
+    }
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE, some, full) || some != child_total) {
+        return 14;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_PRESSURE, "0") || !cgroup_sync_minifs()) {
+        return 15;
+    }
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_IO_PRESSURE, some, full) || some <= child_total) {
+        return 16;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PARENT_PRESSURE, "01\n")) {
+        return 17;
+    }
+    if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_PARENT_IO_PRESSURE, some, full) || some != parent_total) {
+        return 18;
+    }
+    return 0;
+}
+
+int32_t run_cgroup_io_pressure_checks() {
+    if (!running_minios()) {
+        return 0;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_PARENT, 0755) != 0) {
+        return 19;
+    }
+    if (mkdir(MINIOS_LAB_FS_CGROUP_CHILD, 0755) != 0) {
+        (void)rmdir(MINIOS_LAB_FS_CGROUP_PARENT);
+        return 19;
+    }
+    const auto result = check_cgroup_io_pressure();
+    const auto removed = rmdir(MINIOS_LAB_FS_CGROUP_CHILD) == 0;
+    if (rmdir(MINIOS_LAB_FS_CGROUP_PARENT) != 0 || !removed) {
+        return 20;
+    }
+    return result;
+}
+
 int32_t run_cgroup_cpu_pressure_checks() {
     if (!running_minios()) {
         return 0;
@@ -27623,7 +27782,7 @@ int32_t run_cgroup_threaded_mode() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX)) {
         return 11;
     }
-    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE)) {
+    if (running_minios() && cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE)) {
         return 11;
     }
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_HIGH)) {
@@ -29002,6 +29161,10 @@ int32_t cgroup_mount_child() {
     }
     if (rmdir(MINIOS_LAB_FS_CGROUP_OUTSIDE) != 0) {
         return 21;
+    }
+    const auto io_pressure_result = run_cgroup_io_pressure_checks();
+    if (io_pressure_result != 0) {
+        return 300 + io_pressure_result;
     }
     const auto cpu_pressure_result = run_cgroup_cpu_pressure_checks();
     if (cpu_pressure_result != 0) {

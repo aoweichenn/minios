@@ -11382,6 +11382,190 @@ bool image_address_checks() {
     return read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, after) && !memcmp(&before, &after, sizeof(after));
 }
 
+constexpr auto MINIOS_LAB_FS_MM_MAP_REQUEST = 14;
+constexpr auto MINIOS_LAB_FS_MM_MAP_SIZE_REQUEST = 15;
+constexpr auto MINIOS_LAB_FS_MM_MAP_BYTES = 104U;
+constexpr auto MINIOS_LAB_FS_MM_MAP_KEEP_EXE = UINT32_MAX;
+using LabImageField = decltype(LabStatx::mask);
+struct LabImageMap {
+    LabImageAddress start_code;
+    LabImageAddress end_code;
+    LabImageAddress start_data;
+    LabImageAddress end_data;
+    LabImageAddress start_brk;
+    LabImageAddress brk;
+    LabImageAddress start_stack;
+    LabImageAddress arg_start;
+    LabImageAddress arg_end;
+    LabImageAddress env_start;
+    LabImageAddress env_end;
+    const void* auxv;
+    LabImageField auxv_bytes;
+    LabImageField exe_fd;
+};
+static_assert(sizeof(LabImageMap) == MINIOS_LAB_FS_MM_MAP_BYTES);
+
+bool restore_image_map(const LabImageMap& request) {
+    return !prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_MAP_REQUEST, &request, sizeof(request), 0);
+}
+
+bool image_map_errors(LabImageMap request) {
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_MAP_SIZE_REQUEST, nullptr, 0, 0) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_MAP_REQUEST, nullptr, sizeof(request), 0) != -1 ||
+        errno != EFAULT) {
+        return false;
+    }
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_MAP_REQUEST, &request, sizeof(request) - 1, 0) != -1 ||
+        errno != EINVAL) {
+        return false;
+    }
+    request.exe_fd = MINIOS_LAB_FS_MM_MAP_KEEP_EXE - 1;
+    if (restore_image_map(request) || errno != EBADF) {
+        return false;
+    }
+    request.exe_fd = MINIOS_LAB_FS_MM_MAP_KEEP_EXE;
+    request.auxv_bytes = sizeof(LabAuxVector) + 1;
+    if (restore_image_map(request) || errno != EINVAL) {
+        return false;
+    }
+    request.auxv_bytes = 1;
+    request.auxv = nullptr;
+    if (restore_image_map(request) || errno != EINVAL) {
+        return false;
+    }
+    request.auxv = reinterpret_cast<const void*>(1);
+    if (restore_image_map(request) || errno != EFAULT) {
+        return false;
+    }
+    request.end_code = request.start_code;
+    return !restore_image_map(request) && errno == EINVAL;
+}
+
+bool image_map_file(LabImageMap request) {
+    constexpr auto MINIOS_LAB_FS_MM_MAP_PAGE_BYTES = 4096U;
+    const auto fd = open(MINIOS_LAB_FS_MM_EXE_SELF, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    request.exe_fd = static_cast<LabImageField>(fd);
+    if (!restore_image_map(request)) {
+        return false;
+    }
+    auto* const page = mmap(nullptr, MINIOS_LAB_FS_MM_MAP_PAGE_BYTES, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (page == MAP_FAILED) {
+        return false;
+    }
+    const auto stack = request.start_stack;
+    const LabAuxWord cleared = 0;
+    ++request.start_stack;
+    request.auxv = &cleared;
+    request.auxv_bytes = sizeof(cleared);
+    const auto busy = !restore_image_map(request) && errno == EBUSY;
+    (void)munmap(page, MINIOS_LAB_FS_MM_MAP_PAGE_BYTES);
+    (void)close(fd);
+    LabImageLayout actual{};
+    LabAuxVector vector{};
+    if (!busy || !read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, actual)) {
+        return false;
+    }
+    if (actual.stack != stack || !get_aux_vector(vector)) {
+        return false;
+    }
+    return !memcmp(vector, MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX));
+}
+
+bool image_map_worker() {
+    LabImageField size = 0;
+    if (prctl(MINIOS_LAB_FS_AUXV_SET_MM, MINIOS_LAB_FS_MM_MAP_SIZE_REQUEST, &size, 0, 0)) {
+        // Linux may omit the pair when CONFIG_CHECKPOINT_RESTORE is off.
+        const auto unavailable = errno == EINVAL;
+        return unavailable && !running_minios();
+    }
+    LabImageLayout before{};
+    LabAuxVector initial{};
+    if (size != sizeof(LabImageMap) || !read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, before)) {
+        return false;
+    }
+    if (!get_aux_vector(initial)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_MM_MAP_TEXT[] = "recovered\0";
+    char title[sizeof(MINIOS_LAB_FS_MM_MAP_TEXT)]{};
+    memcpy(title, MINIOS_LAB_FS_MM_MAP_TEXT, sizeof(title));
+    const auto address = reinterpret_cast<LabImageAddress>(title);
+    LabImageMap request{before.code_start,
+                        before.code_end,
+                        before.data_start,
+                        before.data_end,
+                        before.heap_start,
+                        static_cast<LabImageAddress>(syscall(SYS_brk, 0)),
+                        address,
+                        address,
+                        address + sizeof(title) - 1,
+                        before.env_start,
+                        before.env_end,
+                        MINIOS_LAB_FS_AUXV_PREFIX,
+                        sizeof(MINIOS_LAB_FS_AUXV_PREFIX),
+                        MINIOS_LAB_FS_MM_MAP_KEEP_EXE};
+    if (!image_map_errors(request)) {
+        return false;
+    }
+    LabImageLayout actual{};
+    LabAuxVector vector{};
+    if (!read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, actual) || memcmp(&actual, &before, sizeof(actual))) {
+        return false;
+    }
+    if (!get_aux_vector(vector) || memcmp(initial, vector, sizeof(vector))) {
+        return false;
+    }
+    if (running_minios()) {
+        const auto child = fork();
+        if (!child) {
+            _exit(image_map_file(request) ? 0 : 1);
+        }
+        if (child < 0 || !waited_child_ok(child)) {
+            return false;
+        }
+    }
+    if (!set_effective_capabilities(0)) {
+        return false;
+    }
+    request.exe_fd = 0;
+    if (restore_image_map(request) || errno != EPERM) {
+        return false;
+    }
+    request.exe_fd = MINIOS_LAB_FS_MM_MAP_KEEP_EXE;
+    if (!restore_image_map(request) || !get_aux_vector(vector)) {
+        return false;
+    }
+    LabAuxVector expected{};
+    memcpy(expected, MINIOS_LAB_FS_AUXV_PREFIX, sizeof(MINIOS_LAB_FS_AUXV_PREFIX));
+    if (memcmp(expected, vector, sizeof(expected)) ||
+        !image_text_matches(MINIOS_LAB_FS_IMAGE_ARGUMENTS, MINIOS_LAB_FS_MM_MAP_TEXT)) {
+        return false;
+    }
+    request.auxv = nullptr;
+    request.auxv_bytes = 0;
+    request.start_stack = before.stack;
+    if (!restore_image_map(request) || !read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, actual)) {
+        return false;
+    }
+    if (actual.stack != before.stack || actual.args_start != address) {
+        return false;
+    }
+    return get_aux_vector(vector) && !memcmp(expected, vector, sizeof(expected));
+}
+
+bool image_map_checks() {
+    const auto child = fork();
+    if (!child) {
+        _exit(image_map_worker() ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
 bool aux_vector_checks() {
     LabAuxVector before{};
     LabAuxVector after{};
@@ -11399,6 +11583,10 @@ bool aux_vector_checks() {
 }
 
 int32_t procinfo_auxv() {
+    if (!image_map_checks()) {
+        constexpr auto MINIOS_LAB_FS_MM_MAP_ERROR = 12;
+        return MINIOS_LAB_FS_MM_MAP_ERROR;
+    }
     if (!image_file_checks()) {
         constexpr auto MINIOS_LAB_FS_MM_EXE_ERROR = 11;
         return MINIOS_LAB_FS_MM_EXE_ERROR;

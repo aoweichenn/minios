@@ -91,6 +91,8 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_AUXV = 0x41555856;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_MM = 35;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_AUXV = 12;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_EXE_FILE = 13;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_MAP = 14;
+constexpr u64 MINIOS_PROC_LINUX_PRCTL_MM_MAP_SIZE = 15;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_PTRACER = 0x59616D61;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA = 0x53564D41;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_VMA_ANON_NAME = 0;
@@ -1376,6 +1378,7 @@ __attribute__((noinline)) i64 auxv_control(sched::Task& task, bool replace, vadd
     if (length && !copy_from_user(words, address, length)) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
+    sync::IrqLockGuard guard(task.mm->lock);
     return vector.replace(words, length) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
@@ -1438,24 +1441,111 @@ i64 check_image_file(const fs::File* file) {
     return fs::permission_allowed(inode, fs::MINIOS_FS_PERMISSION_EXECUTE_MASK) ? 0 : MINIOS_PROC_LINUX_EACCES_CODE;
 }
 
+using SavedAuxv = u64[abi::MINIOS_ABI_EXEC_AUXV_WORDS];
+struct ImageMap {
+    mm::ImageLayout layout;
+    vaddr_t auxv;
+    u32 auxv_bytes;
+    u32 exe_fd;
+};
+constexpr u32 MINIOS_PROC_LINUX_MM_MAP_BYTES = 104;
+constexpr usize MINIOS_PROC_LINUX_MM_MAP_AUXV_OFFSET = 88;
+constexpr u32 MINIOS_PROC_LINUX_MM_MAP_KEEP_FILE = UINT32_MAX;
+static_assert(sizeof(ImageMap) == MINIOS_PROC_LINUX_MM_MAP_BYTES);
+static_assert(offsetof(ImageMap, auxv) == MINIOS_PROC_LINUX_MM_MAP_AUXV_OFFSET);
+
+// All user inputs and any file reference have been acquired. Serialize
+// the last mapping check and publication with fork, mmap and brk. Drop
+// the displaced file only after releasing the address space lock.
+i64 publish_image(mm::MmStruct& space, detail::FileRef& file, const mm::ImageLayout* layout, const SavedAuxv* auxv) {
+    detail::FileRef old(nullptr);
+    sync::IrqLockGuard guard(space.lock);
+    if (file && space.executable_mapped_locked()) {
+        return MINIOS_PROC_LINUX_EBUSY_CODE;
+    }
+    if (auxv && (!space.auxv || !space.auxv->replace(*auxv, sizeof(*auxv)))) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (file) {
+        old.reset(space.executable.release());
+        space.executable.reset(file.release());
+    }
+    if (layout) {
+        space.layout = *layout;
+    }
+    return 0;
+}
+
 i64 set_image_file(sched::Task& task, u32 fd) {
     if (!userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     auto file = detail::lookup(fd);
     const auto error = check_image_file(file.get());
-    if (error) {
-        return error;
+    return error ? error : publish_image(*task.mm, file, nullptr, nullptr);
+}
+
+__attribute__((noinline)) i64 restore_image_map(sched::Task& task, vaddr_t address, usize bytes) {
+    if (bytes != sizeof(ImageMap) || !task.mm) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    detail::FileRef old(nullptr);
-    auto& space = *task.mm;
-    sync::IrqLockGuard guard(space.lock);
-    if (space.executable_mapped_locked()) {
-        return MINIOS_PROC_LINUX_EBUSY_CODE;
+    ImageMap request{};
+    if (!copy_from_user(&request, address, sizeof(request))) {
+        return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    old.reset(space.executable.release());
-    space.executable.reset(file.release());
-    return 0;
+    if (!request.layout.valid()) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    // Unlike PR_SET_MM_AUXV, a short vector here replaces the entire saved
+    // vector. Its unused suffix and final AT_NULL pair must be zero.
+    SavedAuxv words{};
+    if (request.auxv_bytes) {
+        if (!request.auxv || request.auxv_bytes > sizeof(words)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!copy_from_user(words, request.auxv, request.auxv_bytes)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    detail::FileRef file(nullptr);
+    if (request.exe_fd != MINIOS_PROC_LINUX_MM_MAP_KEEP_FILE) {
+        const auto& cred = task.credentials;
+        constexpr u64 MINIOS_PROC_LINUX_MM_RESTORE_CAPS =
+            userns::MINIOS_PROC_USERNS_CAP_CHECKPOINT_RESTORE | userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN;
+        if (!userns::capable(cred, cred.user_ns, MINIOS_PROC_LINUX_MM_RESTORE_CAPS)) {
+            return MINIOS_PROC_LINUX_EPERM_CODE;
+        }
+        file.reset(detail::lookup(request.exe_fd).release());
+        const auto error = check_image_file(file.get());
+        if (error) {
+            return error;
+        }
+    }
+    return publish_image(*task.mm, file, &request.layout, request.auxv_bytes ? &words : nullptr);
+}
+
+i64 set_mm_control(sched::Task& task, u64 field, vaddr_t address, usize bytes, u64 reserved) {
+    if (reserved) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (field == MINIOS_PROC_LINUX_PRCTL_MM_MAP_SIZE) {
+        const auto copied =
+            copy_to_user(address, &MINIOS_PROC_LINUX_MM_MAP_BYTES, sizeof(MINIOS_PROC_LINUX_MM_MAP_BYTES));
+        return copied ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (field == MINIOS_PROC_LINUX_PRCTL_MM_MAP) {
+        return restore_image_map(task, address, bytes);
+    }
+    if (field == MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
+        return auxv_control(task, true, address, bytes);
+    }
+    if (bytes || !task.mm) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (field == MINIOS_PROC_LINUX_PRCTL_MM_EXE_FILE) {
+        return set_image_file(task, static_cast<u32>(address));
+    }
+    return set_image_address(task, field, address);
 }
 
 i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5) {
@@ -1469,16 +1559,7 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return proc::ptrace::yama_set_ptracer(task, arg2);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_MM) {
-        if (arg5 || (arg4 && arg2 != MINIOS_PROC_LINUX_PRCTL_MM_AUXV)) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        if (arg2 == MINIOS_PROC_LINUX_PRCTL_MM_AUXV) {
-            return auxv_control(task, true, arg3, arg4);
-        }
-        if (arg2 == MINIOS_PROC_LINUX_PRCTL_MM_EXE_FILE && task.mm) {
-            return set_image_file(task, static_cast<u32>(arg3));
-        }
-        return set_image_address(task, arg2, arg3);
+        return set_mm_control(task, arg2, arg3, arg4, arg5);
     }
     if (arg4 || arg5) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

@@ -338,16 +338,18 @@ MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement) {
     if (!dst) {
         return nullptr;
     }
-    if (src->auxv) {
-        dst->auxv.reset(src->auxv->clone());
-        if (!dst->auxv) {
-            return nullptr;
-        }
-    }
     {
         // 克隆期间不允许失效扫描越过尚未填充的新地址空间。
         sync::IrqLockGuard registry(g_spaces_lock);
         sync::IrqLockGuard g(src->lock);
+        // A PR_SET_MM_MAP update can replace all three image components.
+        // Sample the vector under the same lock as the layout and file.
+        if (src->auxv) {
+            dst->auxv.reset(src->auxv->clone());
+            if (!dst->auxv) {
+                return nullptr;
+            }
+        }
         dst->linux_abi = src->linux_abi;
         dst->mdwe_flags = src->inherited_mdwe_locked();
         dst->thp_disable_flags = src->thp_disable_flags;

@@ -88,6 +88,12 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### 匿名页活跃度
+
+`memory.stat` 的 `inactive_anon` 随匿名页移入非活跃链表而增加，在重新提升、解除映射、写时复制或换出时扣除。`active_anon` 为其余匿名驻留用量。首次绑定已填充的地址空间时纳入此前老化的映射。
+
+`check_anon_lru_accounting` 覆盖绑定失败与重试、访问位触发提升、父子共享同一帧、写时复制、解除映射和退出后的祖先计费。`check_cgroup_swap_limit` 增加换出拒绝、成功和重新缺页的检查。待统一验证。
+
 ### 回收与缺页事件
 
 `memory.stat` 的 `pgscan` 和 `pgsteal` 已接入文件缓存及匿名帧的实际回收，分别列出 `direct`、`kswapd`、`proactive`。同步增加成功缺页、主缺页、透明大页缺页及换入换出事件。事件沿计费链累计，`memory_localevents` 只影响原有的事件文件。

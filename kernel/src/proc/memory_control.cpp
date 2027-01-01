@@ -289,6 +289,19 @@ void Cgroup::change_mapped_pages(const mm::MappedPages& pages, bool added) {
     }
 }
 
+void Cgroup::change_inactive_anon(u64 pages, bool added) {
+    const MemoryPath path(*this);
+    for (auto* cursor = this; cursor; cursor = cursor->memory_parent) {
+        auto& inactive = cursor->inactive_anon_pages;
+        if (added) {
+            inactive += pages;
+        } else {
+            KASSERT(inactive >= pages, "unbalanced inactive anonymous charge");
+            inactive -= pages;
+        }
+    }
+}
+
 bool Cgroup::try_charge_memory(u64 pages, bool hugetlb) {
     return charge_resident(*this, pages,
                            hugetlb ? ResidentKind::MINIOS_PROC_MEMORY_CHARGE_HUGETLB

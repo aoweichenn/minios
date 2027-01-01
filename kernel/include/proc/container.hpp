@@ -304,6 +304,7 @@ struct Cgroup {
     u64 memory_slab_bytes = 0;
     KernelMemoryClasses memory_classes{};
     mm::MappedPages mapped{};
+    u64 inactive_anon_pages = 0;
     VirtualMemoryEvents vm_events{};
     u64 memory_peak_pages = 0;
     // 自最近一次文件描述符峰值重置以来的共享水位，配合每个打开描述符的局部基线使用。
@@ -396,6 +397,9 @@ struct Cgroup {
     // Only reclassifies existing RSS. Caller pins the group and serializes
     // mapping changes. Takes the immutable ancestor path, O(depth), no allocation.
     void change_mapped_pages(const mm::MappedPages& pages, bool added);
+    // Reclassify charged anonymous mappings under the rmap lock. The space
+    // pins this group. O(depth), no allocation, independent of limits.
+    void change_inactive_anon(u64 pages, bool added);
     bool try_charge_memory(u64 pages, bool hugetlb = false);
     // Optional anonymous THP charge. Same locking and release as ordinary
     // memory. On refusal the caller retries one base page; no OOM event.

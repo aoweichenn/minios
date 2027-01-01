@@ -127,6 +127,39 @@ TrackedPage* find_tracked_locked(paddr_t pa) {
     return nullptr;
 }
 
+// The LRU tracks frames. RSS charges track mappings, including each fork
+// alias. All membership changes and the initial bind share g_vmscan_lock.
+void change_inactive_locked(MmStruct& space, bool added) {
+    if (added) {
+        ++space.inactive_anon_pages;
+    } else {
+        KASSERT(space.inactive_anon_pages, "unbalanced inactive anonymous mapping");
+        --space.inactive_anon_pages;
+    }
+    if (space.group) {
+        space.group->change_inactive_anon(1, added);
+    }
+}
+
+void set_active_locked(TrackedPage& page, bool active) {
+    KASSERT(page.active != active, "duplicate anonymous LRU transition");
+    page.active = active;
+    for (auto* link = page.rmap_list.next; link != &page.rmap_list; link = link->next) {
+        auto* const entry = lib::container_of(link, &RmapEntry::page_link);
+        change_inactive_locked(*entry->mm, !active);
+    }
+}
+
+void detach_rmap_locked(TrackedPage& page, RmapEntry& entry) {
+    if (!page.active) {
+        change_inactive_locked(*entry.mm, false);
+    }
+    entry.page_link.unlink();
+    KASSERT(page.rmap_count && g_rmap_entries, "unbalanced reverse mapping");
+    --page.rmap_count;
+    --g_rmap_entries;
+}
+
 void unlink_tracked_locked(TrackedPage* tp) {
     tp->lru_link.unlink();
     tp->hash_link.unlink();
@@ -283,6 +316,9 @@ bool rmap_add(paddr_t pa, MmStruct* mm, vaddr_t va) {
     }
 
     tp->rmap_list.push_back(&entry->page_link);
+    if (!tp->active) {
+        change_inactive_locked(*mm, true);
+    }
     ++tp->rmap_count;
     ++g_rmap_entries;
     return true;
@@ -306,14 +342,8 @@ void rmap_remove(paddr_t pa, MmStruct* mm, vaddr_t va) {
     for (lib::ListHead* cur = tp->rmap_list.next; cur != &tp->rmap_list; cur = cur->next) {
         RmapEntry* ent = lib::container_of(cur, &RmapEntry::page_link);
         if (ent->mm == mm && ent->va == page_va) {
-            ent->page_link.unlink();
+            detach_rmap_locked(*tp, *ent);
             delete ent;
-            if (tp->rmap_count > 0) {
-                --tp->rmap_count;
-            }
-            if (g_rmap_entries > 0) {
-                --g_rmap_entries;
-            }
             break;
         }
     }
@@ -341,14 +371,8 @@ void rmap_remove_all_mm(MmStruct* mm) {
                 lib::ListHead* rnext = rcur->next;
                 RmapEntry* ent = lib::container_of(rcur, &RmapEntry::page_link);
                 if (ent->mm == mm) {
-                    ent->page_link.unlink();
+                    detach_rmap_locked(*tp, *ent);
                     delete ent;
-                    if (tp->rmap_count > 0) {
-                        --tp->rmap_count;
-                    }
-                    if (g_rmap_entries > 0) {
-                        --g_rmap_entries;
-                    }
                 }
                 rcur = rnext;
             }
@@ -360,6 +384,7 @@ void rmap_remove_all_mm(MmStruct* mm) {
             cur = next_tp;
         }
     }
+    KASSERT(!mm->inactive_anon_pages, "inactive mappings survived address space teardown");
 }
 
 i64 swap_alloc_slot(proc::Cgroup* owner) {
@@ -591,7 +616,7 @@ static usize age_pages(usize max_scan, bool revisit, const proc::Cgroup* group =
             ++g_pte_a_refreshes;
         } else {
             // Cold on Active tail -> demote to Inactive LRU head
-            tp->active = false;
+            set_active_locked(*tp, false);
             if (g_active_pages > 0) {
                 --g_active_pages;
             }
@@ -711,11 +736,9 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
         if (valid_maps == 0) {
             // Stale tracked page: clean up
             while (!tp->rmap_list.empty()) {
-                lib::ListHead* rn = tp->rmap_list.pop_front();
-                delete lib::container_of(rn, &RmapEntry::page_link);
-                if (g_rmap_entries > 0) {
-                    --g_rmap_entries;
-                }
+                auto* const stale = lib::container_of(tp->rmap_list.next, &RmapEntry::page_link);
+                detach_rmap_locked(*tp, *stale);
+                delete stale;
             }
             unlink_tracked_locked(tp);
             delete tp;
@@ -725,7 +748,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
         if (accessed) {
             // Referenced while on Inactive LRU -> promote back to Active LRU!
             tp->lru_link.unlink();
-            tp->active = true;
+            set_active_locked(*tp, true);
             if (g_inactive_pages > 0) {
                 --g_inactive_pages;
             }
@@ -772,9 +795,7 @@ static usize shrink_cold(usize target_reclaim, MmStruct* owner, proc::container:
                 // Keep this mapping and the unvisited suffix for a later scan.
                 break;
             }
-            ent->page_link.unlink();
-            --tp->rmap_count;
-            --g_rmap_entries;
+            detach_rmap_locked(*tp, *ent);
             i32 level = 0;
             u64* pte = sv39::lookup_pte_raw(ent->mm->page_table, ent->va, &level);
             if (maps_frame(pte, level, pa)) {
@@ -1137,3 +1158,23 @@ VmScanStats stats() {
 }
 
 }  // namespace mm::vmscan
+
+bool mm::bind_memory_group(MmStruct* space, proc::Cgroup* group) {
+    sync::IrqLockGuard guard(vmscan::g_vmscan_lock);
+    if (space->group == group) {
+        return true;
+    }
+    if (space->group || !group) {
+        return false;
+    }
+    if (!group->try_charge_memory(space->rss_pages)) {
+        return false;
+    }
+    proc::container::get_cgroup(group);
+    space->group = group;
+    group->change_mapped_pages(space->mappings.mapped, true);
+    if (space->inactive_anon_pages) {
+        group->change_inactive_anon(space->inactive_anon_pages, true);
+    }
+    return true;
+}

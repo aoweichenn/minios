@@ -135,6 +135,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 `MSG_COPY` 要求 `IPC_NOWAIT` 且不能与 `MSG_EXCEPT` 同用，否则返回 `EINVAL`。`msgtyp` 为从 0 开始的序号，负数或越界返回 `ENOMSG`。缓冲区短时返回 `E2BIG`，同时指定 `MSG_NOERROR` 时按 Linux `copy_msg` 返回 `EINVAL`。复制成功或失败都保留原消息。普通接收中 `MSG_EXCEPT` 仅改变正类型的选择，类型 0 仍取队首。
 
+### `memory.stat` 匿名页活跃度（待验证）
+
+`active_anon` 和 `inactive_anon` 以字节报告本组及后代匿名驻留映射的活跃与非活跃部分，同一快照内两者之和为 `anon`。新缺页和换入页进入活跃链表，fork 共享页继承原帧状态。已换出的映射不计入这两项。
+
 ### `memory.stat` 回收与缺页事件（待验证）
 
 `pgscan` 和 `pgsteal` 分别为 `*_direct`、`*_kswapd`、`*_proactive` 三项之和。`pgfault`、`pgmajfault`、`thp_fault_alloc` 分别报告已处理的缺页、其中的主缺页和成功分配匿名透明大页的缺页。`pswpin`、`pswpout` 分别记录换入和换出页次。上述字段均为子树累计次数，不按字节换算。

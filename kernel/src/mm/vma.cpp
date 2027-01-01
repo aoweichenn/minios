@@ -177,23 +177,6 @@ void MmStruct::note_thp_splits_locked(usize leaves) {
     }
 }
 
-bool bind_memory_group(MmStruct* space, proc::Cgroup* group) {
-    if (space->group == group) {
-        return true;
-    }
-    if (space->group || !group) {
-        return false;
-    }
-    const auto charged = group->try_charge_memory(space->rss_pages);
-    if (!charged) {
-        return false;
-    }
-    group->refs.fetch_add(1);
-    space->group = group;
-    group->change_mapped_pages(space->mappings.mapped, true);
-    return true;
-}
-
 MmStruct* mm_create() {
     lib::ScopedOwner<MmStruct> mm(new MmStruct());
     if (!mm) {

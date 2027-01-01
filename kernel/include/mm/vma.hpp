@@ -163,6 +163,8 @@ struct MmStruct {
 
     // Per-process RSS & Deep-MM telemetry counters
     proc::Cgroup* group = nullptr;  // 持有引用，按驻留映射计费，换出后归还。
+    // Guarded by the rmap lock, including before the initial cgroup bind.
+    u64 inactive_anon_pages = 0;
     u64 rss_pages = 0;
     MappingStats mappings{};
     // Update only committed translations under lock. Adds follow charge;
@@ -196,6 +198,7 @@ void unmap_cached_pages(fs::Inode* inode);
 // 不分配，耗时与 VMA 和活动处理器数量有关。
 void protect_cached_page(fs::Inode* inode, u64 page_index, paddr_t pa);
 // 仅用于尚未发布的地址空间。按当前 RSS 一次记账，超限时保持原所有权和计数。
+// Serializes with rmap aging and swap-out. O(group depth), no allocation.
 [[nodiscard]] bool bind_memory_group(MmStruct* space, proc::Cgroup* group);
 MmStruct* mm_create();
 // 低层释放：调用者必须拥有最后一个引用或独占新地址空间。

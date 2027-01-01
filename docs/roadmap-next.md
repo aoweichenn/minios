@@ -96,6 +96,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [`memory.stat` 回收与缺页事件](next-progress.md#回收与缺页事件)已区分直接回收、后台回收和显式回收，待统一验证。
 
+[`memory.stat` 匿名页活跃度](next-progress.md#匿名页活跃度)已按反向映射跟踪老化、重新访问和换出，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

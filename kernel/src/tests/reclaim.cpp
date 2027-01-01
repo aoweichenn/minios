@@ -384,6 +384,59 @@ __attribute__((noinline)) void check_cgroup_memory_high_throttle(mm::MmStruct& s
     delete task;
 }
 
+__attribute__((noinline)) void check_anon_lru_accounting() {
+    constexpr char MINIOS_TESTS_RECLAIM_LRU_PARENT[] = "anon-lru";
+    constexpr char MINIOS_TESTS_RECLAIM_LRU_LEAF[] = "aliases";
+    constexpr usize MINIOS_TESTS_RECLAIM_LRU_ALIASES = 2;
+    using Group = lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup>;
+    Group parent(proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_LRU_PARENT, 0, 0));
+    KASSERT(parent, "anonymous LRU parent");
+    Group leaf(proc::container::cgroup_create_child(parent.get(), MINIOS_TESTS_RECLAIM_LRU_LEAF));
+    lib::ScopedOwner<MmStruct, mm_destroy> space(mm_create());
+    KASSERT(leaf && space, "anonymous LRU fixture");
+    const auto base =
+        mm_mmap_anon(space.get(), 0, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK);
+    KASSERT(base && do_page_fault(space.get(), base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE),
+            "anonymous LRU fault");
+    const auto age = [] {
+        vmscan::shrink_active_list();
+        vmscan::shrink_active_list();
+    };
+    const auto check = [&](u64 pages) {
+        KASSERT(leaf->inactive_anon_pages == pages, "inactive anonymous leaf charge");
+        KASSERT(parent->inactive_anon_pages == pages, "inactive anonymous ancestor charge");
+    };
+    age();
+    KASSERT(space->inactive_anon_pages == 1, "unbound inactive mapping");
+    leaf->memory_max_pages = 0;
+    KASSERT(!bind_memory_group(space.get(), leaf.get()), "inactive bind ignored memory limit");
+    check(0);
+    leaf->memory_max_pages = UINT64_MAX;
+    KASSERT(bind_memory_group(space.get(), leaf.get()), "bind inactive mapping");
+    check(1);
+    i32 level = 0;
+    auto* const pte = sv39::lookup_pte_raw(space->page_table, base, &level);
+    KASSERT(pte && !level, "missing inactive mapping");
+    *pte |= sv39::MINIOS_MM_PTE_ACCESSED_MASK;
+    KASSERT(!vmscan::shrink_inactive_list(1), "referenced page was swapped out");
+    check(0);
+    age();
+    check(1);
+    lib::ScopedOwner<MmStruct, mm_destroy> child(mm_clone_cow(space.get()));
+    KASSERT(child, "clone inactive page");
+    check(MINIOS_TESTS_RECLAIM_LRU_ALIASES);
+    KASSERT(do_page_fault(child.get(), base, arch::MINIOS_ARCH_EXC_STORE_PAGE_FAULT_CODE), "inactive COW fault");
+    check(1);
+    KASSERT(mm_munmap(space.get(), base, MINIOS_MM_PAGE_SIZE_BYTES), "unmap inactive page");
+    check(0);
+    age();
+    check(1);
+    child.reset();
+    check(0);
+    space.reset();
+    KASSERT(proc::container::cgroup_remove_child(parent.get(), MINIOS_TESTS_RECLAIM_LRU_LEAF), "remove LRU leaf");
+}
+
 void check_cgroup_swap_limit() {
     constexpr char MINIOS_TESTS_RECLAIM_SWAP_GROUP_NAME[] = "swap-limit";
     constexpr u8 MINIOS_TESTS_RECLAIM_SWAP_PATTERN = 0xA5;
@@ -409,6 +462,7 @@ void check_cgroup_swap_limit() {
     vmscan::shrink_active_list(64);
     const auto rejected = vmscan::shrink_inactive_list(1);
     KASSERT(rejected == 0, "swap: max=0 still swapped page out");
+    KASSERT(group->inactive_anon_pages == 1, "rejected swap lost inactive mapping");
     KASSERT(group->memory_swap_current_pages == 0, "swap: rejected page charged");
     KASSERT(group->memory_swap_max_events == 1, "swap: max event not counted");
     KASSERT(group->memory_swap_fail_events == 1, "swap: fail event not counted");
@@ -427,6 +481,7 @@ void check_cgroup_swap_limit() {
     group->memory_swap_high_pages = 0;
     const auto swapped = vmscan::shrink_inactive_list(1);
     KASSERT(swapped == 1, "swap: allowed page not swapped out");
+    KASSERT(!group->inactive_anon_pages, "swapped page still counted as inactive");
     KASSERT(group->memory_swap_current_pages == 1, "swap: page not charged to cgroup");
     KASSERT(group->zswap.pages == 1 && group->zswap.current_bytes, "swap: missing compressed charge");
     KASSERT(group->vm_events.direct.stolen == 1 && group->vm_events.swap_outs == 1, "direct reclaim event");
@@ -441,6 +496,7 @@ void check_cgroup_swap_limit() {
     KASSERT(sv39::is_swap_pte(*pte), "swap: page not converted to swap PTE");
     const auto restored = do_page_fault(space, base, arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE);
     KASSERT(restored, "swap: cgroup swap-in failed");
+    KASSERT(!group->inactive_anon_pages, "restored page did not enter the active LRU");
     KASSERT(group->memory_swap_current_pages == 0, "swap: swap-in did not uncharge cgroup");
     KASSERT(!group->zswap.pages && !group->zswap.current_bytes, "swap: stale compressed charge after fault");
     constexpr u64 MINIOS_TESTS_SWAP_DEMAND_AND_RESTORE_FAULTS = 2;
@@ -1229,6 +1285,7 @@ void check_reclaim() {
     check_slot_lifetime();
     check_zswap_limits();
     check_swap_io();
+    check_anon_lru_accounting();
     check_cgroup_swap_limit();
     check_reclaim_swappiness();
     check_cgroup_reclaim_protection();

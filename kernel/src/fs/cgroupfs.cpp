@@ -1434,6 +1434,7 @@ void render_vm_events(CgroupOutput& out, const proc::VirtualMemoryEvents& events
 
 void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     u64 pages = 0;
+    u64 inactive = 0;
     u64 slab = 0;
     u64 hugetlb = 0;
     proc::KernelMemoryClasses classes{};
@@ -1450,6 +1451,7 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
         events = group->vm_events;
         hugetlb = group->memory_hugetlb_pages;
         pages -= hugetlb + group->memory_kernel_pages + mapped.cached();
+        inactive = group->inactive_anon_pages;
     }
     const auto kernel = slab + classes.table_bytes + classes.stack_bytes;
     const auto anon = pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE;
@@ -1474,7 +1476,8 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     constexpr char MINIOS_FS_CGROUPFS_STAT_WRITEBACK_KEY[] = "\nfile_writeback ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_THP_FIELDS[] = "\nswapcached 0\nanon_thp ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS[] = "\nfile_thp 0\nshmem_thp ";
-    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_FIELDS[] = "\ninactive_anon 0\nactive_anon ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE[] = "\ninactive_anon ";
+    constexpr char MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE[] = "\nactive_anon ";
     out.append_text(MINIOS_FS_CGROUPFS_STAT_STACK_KEY);
     out.append_u64(classes.stack_bytes);
     out.append_text(MINIOS_FS_CGROUPFS_STAT_TABLES_KEY);
@@ -1495,8 +1498,10 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
     out.append_u64(mapped.thp_pages * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     out.append_text(MINIOS_FS_CGROUPFS_STAT_HUGE_FIELDS);
     out.append_u64(classes.shmem_huge_bytes);
-    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_FIELDS);
-    out.append_u64(anon);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_INACTIVE);
+    out.append_u64(inactive * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
+    out.append_text(MINIOS_FS_CGROUPFS_STAT_ANON_ACTIVE);
+    out.append_u64((pages - inactive) * MINIOS_FS_CGROUPFS_BYTES_PER_PAGE);
     constexpr char MINIOS_FS_CGROUPFS_STAT_INACTIVE_KEY[] = "\ninactive_file ";
     constexpr char MINIOS_FS_CGROUPFS_STAT_SLAB_FIELDS[] =
         "\nactive_file 0\nunevictable 0\nslab_reclaimable 0\nslab_unreclaimable ";

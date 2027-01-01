@@ -169,6 +169,12 @@ u32 proc_key_aux(const Inode* inode) {
     return static_cast<u32>(value & MINIOS_FS_PROCFS_KEY_AUX_MASK);
 }
 
+struct StatUsage {
+    bool thread;
+    sched::ResourceUsage own{};
+    sched::ResourceUsage children{};
+};
+
 struct StatusInfo {
     bool present = false;
     bool kernel_thread = false;
@@ -219,7 +225,7 @@ struct StatusInfo {
     u64 swap_pages = 0;
     u64 hugetlb_kib = 0;
     bool thp_enabled = false;
-    u64 runtime_ticks = 0;
+    StatUsage* usage = nullptr;  // Only stat needs a group-wide sample.
     u64 start_tick = 0;
     u32 last_cpu = 0;
     i32 exit_code = 0;
@@ -284,7 +290,6 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
             mm::mm_get(*space);
         }
         memcpy(info.name, task->name, sizeof(info.name));
-        info.runtime_ticks = task->runtime_ticks;
         info.start_tick = task->start_tick;
         info.last_cpu = task->last_cpu;
         info.exit_code = task->exit_code;
@@ -306,6 +311,14 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         ++info.levels;
     }
     const auto* const process = task->process;
+    if (info.usage) {
+        auto& usage = *info.usage;
+        const auto individual = usage.thread || task->leader;
+        usage.own = individual || !process ? task->resource_usage() : process->resource_usage_locked();
+        if (process) {
+            usage.children = process->children_usage;
+        }
+    }
     if (!process) {
         return;
     }
@@ -791,8 +804,14 @@ usize render_timer_slack_ns(char* tmp, usize capacity, u32 pid) {
     return lib::ksnprintf(tmp, capacity, "%lu\n", task->timer_slack_ns);
 }
 
-usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
+usize render_pid_stat(char* tmp, usize capacity, u32 pid, bool thread) {
+    constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_FIRST = 10;
+    StatUsage usage{thread};
     StatusInfo info{};
+    info.usage = &usage;
+    if (!pid && sched::current()) {
+        pid = sched::current()->group_leader().visible_pid();
+    }
     read_task_status(pid, info);
     if (!info.present) {
         return 0;
@@ -810,11 +829,15 @@ usize render_pid_stat(char* tmp, usize capacity, u32 pid) {
     };
     append("%u (%s) %c %u %u %u ", info.pid, info.name, task_state_char(info.state), info.ppid, info.namespace_pgids[0],
            info.namespace_sids[0]);
+    const u64 counters[] = {usage.own.minor_faults,      usage.children.minor_faults, usage.own.major_faults,
+                            usage.children.major_faults, usage.own.user_ticks,        usage.own.system_ticks,
+                            usage.children.user_ticks,   usage.children.system_ticks};
+    constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_END = MINIOS_FS_PROCFS_STAT_USAGE_FIRST + sizeof(counters) / sizeof(u64);
     for (u32 field = 7; field <= 52; ++field) {
         if (field == 8) {
             append("%s", "-1");
-        } else if (field == 14) {
-            append("%lu", info.runtime_ticks);
+        } else if (field >= MINIOS_FS_PROCFS_STAT_USAGE_FIRST && field < MINIOS_FS_PROCFS_STAT_USAGE_END) {
+            append("%lu", counters[field - MINIOS_FS_PROCFS_STAT_USAGE_FIRST]);
         } else if (field == 18) {
             append("%s", "20");
         } else if (field == 20) {
@@ -1018,7 +1041,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
         return render_comm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
-        return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
+        return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux != 0);
     }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_SCHEDSTAT_KIND) {
         return render_schedstat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
@@ -3047,7 +3070,9 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
     if (pid != 0 && !status_task_exists(pid)) {
         return {};
     }
-    auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid);
+    const auto thread_stat = kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID &&
+                             proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
+    auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid, thread_stat);
     return {inode};
 }
 

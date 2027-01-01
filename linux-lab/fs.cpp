@@ -10770,6 +10770,99 @@ bool procinfo_io_views() {
     return aggregate;
 }
 
+struct StatUsage {
+    uint_least64_t minor = 0;
+    uint_least64_t child_minor = 0;
+    uint_least64_t major = 0;
+    uint_least64_t child_major = 0;
+    uint_least64_t user_ticks = 0;
+    uint_least64_t system_ticks = 0;
+    uint_least64_t child_user_ticks = 0;
+    uint_least64_t child_system_ticks = 0;
+};
+
+bool read_stat_usage(const char* path, StatUsage& usage) {
+    constexpr auto MINIOS_LAB_FS_STAT_USAGE_BUFFER_BYTES = 2048;
+    constexpr auto MINIOS_LAB_FS_STAT_USAGE_TAIL_CAPACITY = 64;
+    constexpr auto MINIOS_LAB_FS_STAT_USAGE_TAIL_COUNT = 49;
+    // parse_proc_stat returns field 4 at index zero.
+    constexpr auto MINIOS_LAB_FS_STAT_USAGE_FIRST_INDEX = 6;
+    char text[MINIOS_LAB_FS_STAT_USAGE_BUFFER_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    auto pid = UINT64_C(0);
+    char state = 0;
+    decltype(pid) values[MINIOS_LAB_FS_STAT_USAGE_TAIL_CAPACITY]{};
+    decltype(sizeof(text)) count = 0;
+    if (!parse_proc_stat(text, pid, state, values, count) || count != MINIOS_LAB_FS_STAT_USAGE_TAIL_COUNT) {
+        return false;
+    }
+    auto index = MINIOS_LAB_FS_STAT_USAGE_FIRST_INDEX;
+    usage.minor = values[index++];
+    usage.child_minor = values[index++];
+    usage.major = values[index++];
+    usage.child_major = values[index++];
+    usage.user_ticks = values[index++];
+    usage.system_ticks = values[index++];
+    usage.child_user_ticks = values[index++];
+    usage.child_system_ticks = values[index];
+    return true;
+}
+
+constexpr char MINIOS_LAB_FS_STAT_USAGE_SELF[] = "/proc/self/stat";
+constexpr auto MINIOS_LAB_FS_STAT_FAULT_PAGE_BYTES = 4096;
+constexpr auto MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT = 8;
+
+bool fault_stat_pages() {
+    constexpr auto MINIOS_LAB_FS_STAT_FAULT_BYTES =
+        MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT * MINIOS_LAB_FS_STAT_FAULT_PAGE_BYTES;
+    auto* const mapping =
+        mmap(nullptr, MINIOS_LAB_FS_STAT_FAULT_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return false;
+    }
+    auto* const data = static_cast<volatile uint_least8_t*>(mapping);
+    for (auto page = 0; page < MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT; ++page) {
+        data[page * MINIOS_LAB_FS_STAT_FAULT_PAGE_BYTES] = 1;
+    }
+    return !munmap(mapping, MINIOS_LAB_FS_STAT_FAULT_BYTES);
+}
+
+bool procinfo_stat_usage() {
+    StatUsage before{};
+    StatUsage after{};
+    if (!read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, before) || !fault_stat_pages()) {
+        return false;
+    }
+    if (!read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, after)) {
+        return false;
+    }
+    if (after.minor < before.minor + MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT || after.major < before.major) {
+        return false;
+    }
+    if (after.user_ticks < before.user_ticks || after.system_ticks < before.system_ticks) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(fault_stat_pages() ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    StatUsage waited{};
+    if (!read_stat_usage(MINIOS_LAB_FS_STAT_USAGE_SELF, waited)) {
+        return false;
+    }
+    if (waited.child_minor < after.child_minor + MINIOS_LAB_FS_STAT_FAULT_PAGE_COUNT ||
+        waited.child_major < after.child_major) {
+        return false;
+    }
+    return waited.child_user_ticks >= after.child_user_ticks && waited.child_system_ticks >= after.child_system_ticks;
+}
+
 bool procinfo_schedule_views(uint32_t pid) {
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_FIELD_COUNT = 3;
     constexpr size_t MINIOS_LAB_FS_SCHEDSTAT_BUFFER_BYTES = 4096;
@@ -18144,6 +18237,11 @@ int32_t procinfo() {
         constexpr auto MINIOS_LAB_FS_PROCINFO_IO_FAILURE = 148;
         umask(saved_mask);
         return MINIOS_LAB_FS_PROCINFO_IO_FAILURE;
+    }
+    if (!procinfo_stat_usage()) {
+        constexpr auto MINIOS_LAB_FS_PROCINFO_STAT_USAGE_FAILURE = 149;
+        umask(saved_mask);
+        return MINIOS_LAB_FS_PROCINFO_STAT_USAGE_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "oom_score")) {
         umask(saved_mask);

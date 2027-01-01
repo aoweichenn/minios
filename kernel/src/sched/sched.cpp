@@ -390,6 +390,7 @@ void finish_exit(Task* prev, Task* leader) {
             traced_zombie = tracer != nullptr;
             if (prev->process) {
                 prev->process->collected_io.add(prev->io_snapshot());
+                prev->process->retired_usage.add(prev->resource_usage());
             }
             prev->member_link.unlink();
             prev->all_link.unlink();
@@ -1643,6 +1644,7 @@ bool begin_exec() {
             if (detached && owner->workers.load() == static_cast<u32>(caller_is_worker)) {
                 if (caller_is_worker) {
                     p.collected_io.add(owner->io_snapshot());
+                    p.retired_usage.add(owner->resource_usage());
                     owner->all_link.unlink();
                     self->pid = owner->pid;
                     self->ns_pid = owner->ns_pid;
@@ -2264,7 +2266,10 @@ void on_timer_tick() {
                 pcpu.need_resched = true;
             }
         }
-        ++cur->runtime_ticks;
+        const auto* const frame = cur->active_frame;
+        const auto user = frame && !(frame->sstatus & arch::MINIOS_ARCH_SSTATUS_SPP_MASK);
+        auto& ticks = user ? cur->user_ticks : cur->system_ticks;
+        ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         if (cur->process) {
             cur->process->cpu_ticks.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
         }
@@ -2345,7 +2350,7 @@ void dump_ps() {
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"
                                                                                      : "ZOMBIE  ";
         fs::output::print("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
-                          t->runtime_ticks, t->name);
+                          t->runtime_ticks(), t->name);
     }
 }
 

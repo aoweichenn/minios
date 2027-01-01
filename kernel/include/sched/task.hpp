@@ -125,6 +125,21 @@ struct ScheduleStats {
     }
 };
 
+// One thread, a whole thread group, or the sum of waited-for children.
+struct ResourceUsage {
+    u64 minor_faults = 0;
+    u64 major_faults = 0;
+    u64 user_ticks = 0;
+    u64 system_ticks = 0;
+
+    void add(const ResourceUsage& other) {
+        this->minor_faults += other.minor_faults;
+        this->major_faults += other.major_faults;
+        this->user_ticks += other.user_ticks;
+        this->system_ticks += other.system_ticks;
+    }
+};
+
 // Byte and syscall counters for /proc/<pid>/io. Aggregation follows Linux
 // unsigned counter arithmetic. Callers hold the source and destination locks.
 struct IoCounters {
@@ -176,7 +191,19 @@ struct Task {
     u64 vdeadline = 0;
     u64 slice_ticks = MINIOS_SCHED_TASK_SLICE_TICKS;
     u64 slice_remaining = MINIOS_SCHED_TASK_SLICE_TICKS;
-    u64 runtime_ticks = 0;
+    // Updated only by the running task. Readers can sample concurrently,
+    // including from the timer interrupt, without acquiring the task registry.
+    lib::Atomic<u64> user_ticks{0};
+    lib::Atomic<u64> system_ticks{0};
+    lib::Atomic<u64> minor_faults{0};
+    lib::Atomic<u64> major_faults{0};
+    [[nodiscard]] u64 runtime_ticks() const { return this->user_ticks.load() + this->system_ticks.load(); }
+    [[nodiscard]] ResourceUsage resource_usage() const {
+        return {.minor_faults = this->minor_faults.load(),
+                .major_faults = this->major_faults.load(),
+                .user_ticks = this->user_ticks.load(),
+                .system_ticks = this->system_ticks.load()};
+    }
     u64 start_tick = 0;
     u64 wake_tick = 0;
     u64 psi_ready_since_us = 0;  // 进入运行队列时的单调时间，用于 CPU PSI some 统计。

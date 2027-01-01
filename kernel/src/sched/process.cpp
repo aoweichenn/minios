@@ -11,6 +11,17 @@
 #include <sched/sched.hpp>
 
 namespace sched {
+ResourceUsage Process::resource_usage_locked() const {
+    auto usage = this->retired_usage;
+    if (this->owner) {
+        usage.add(this->owner->resource_usage());
+    }
+    for (auto* link = this->members.next; link != &this->members; link = link->next) {
+        usage.add(lib::container_of(link, &Task::member_link)->resource_usage());
+    }
+    return usage;
+}
+
 void JobId::assign(const Task& leader) {
     *this = {};
     this->numbers_[0] = leader.pid;
@@ -1341,6 +1352,8 @@ i64 wait_process(WaitOptions options, i32& status) {
             if (retired && retired->process && retired->process->parent == &process) {
                 process.collected_io.add(retired->process->collected_io);
                 process.collected_io.add(retired->io_snapshot());
+                process.children_usage.add(retired->process->resource_usage_locked());
+                process.children_usage.add(retired->process->children_usage);
             }
         }
         if (retired) {
@@ -2482,7 +2495,7 @@ bool process_thread_runtime_ticks(Process& process, u32 global_pid, u64& ticks) 
     if (!target) {
         return false;
     }
-    ticks = target->runtime_ticks;
+    ticks = target->runtime_ticks();
     return true;
 }
 

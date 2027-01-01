@@ -20,6 +20,8 @@
 
 进程与线程新增 [I/O 计数](next-progress.md#进程和线程的-io-计数)，区分用户传输、块读取、首次写脏和脏页丢弃，待统一验证。
 
+[`stat` 缺页和处理器时间](next-progress.md#stat-缺页和处理器时间)已区分线程、线程组和已收割子进程，待统一验证。
+
 安全随机源已接入 [VirtIO RNG 和 HMAC_DRBG](next-progress.md#安全随机源)，包括周期性重新播种、`getrandom`、随机设备、`AT_RANDOM` 与 ESP-CBC 初始化向量。待统一验证。
 
 [内存与交换分层计费](next-progress.md#内存与交换分层计费)已接入子树用量、峰值、硬上限和软限流。待统一验证。

@@ -4234,7 +4234,7 @@ i64 clock_gettime_call(sched::Task& task, u64 clock, vaddr_t dst) {
                 ticks = task.process->cpu_ticks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
             }
         } else {
-            ticks = task.runtime_ticks;
+            ticks = task.runtime_ticks();
         }
         const auto ns_value = ticks > UINT64_MAX / MINIOS_PROC_LINUX_CPU_CLOCK_TICK_NS
                                   ? UINT64_MAX

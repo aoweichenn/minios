@@ -32,6 +32,20 @@ bool map_fresh_page_locked(MmStruct& space, vaddr_t va, paddr_t pa, u64 flags) {
 
 namespace {
 
+// Count each resolved translation once. A debugger touching another address
+// space and the loader populating an unpublished image do not fault on behalf
+// of a running thread in that address space.
+void account_fault(const MmStruct& space, proc::container::PageFaultKind kind) {
+    using enum proc::container::PageFaultKind;
+    proc::container::note_page_fault(space.group, kind);
+    auto* const task = sched::current();
+    if (task && task->mm == &space) {
+        const auto major = kind == MINIOS_PROC_MEMORY_FAULT_FILE_READ || kind == MINIOS_PROC_MEMORY_FAULT_SWAP_IN;
+        auto& faults = major ? task->major_faults : task->minor_faults;
+        faults.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+}
+
 // 先保留配额，再分配并安装翻译。提交前的所有错误路径自动撤销记账。
 class ResidentCharge {
 public:
@@ -174,8 +188,7 @@ bool resolve_file_fault(MmStruct* mm, vaddr_t va, const FileMapping& mapping, bo
         installed = install_file_page_locked(mm, va, mapping, page, write);
         if (installed) {
             using enum proc::container::PageFaultKind;
-            proc::container::note_page_fault(mm->group, block_read ? MINIOS_PROC_MEMORY_FAULT_FILE_READ
-                                                                   : MINIOS_PROC_MEMORY_FAULT_MINOR);
+            account_fault(*mm, block_read ? MINIOS_PROC_MEMORY_FAULT_FILE_READ : MINIOS_PROC_MEMORY_FAULT_MINOR);
             arch::sfence_vma_addr(va);
             ++mm->file_faults;
             vmscan::note_file_fault();
@@ -223,7 +236,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
     ++mm->huge_faults;
     charge.commit();
     mm->change_thp_locked(1, true);
-    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_THP);
+    account_fault(*mm, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_THP);
     vmscan::note_huge_alloc();
     return true;
 }
@@ -277,7 +290,7 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
         --mm->swap_pages;
     }
     vmscan::note_swap_in();
-    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_SWAP_IN);
+    account_fault(*mm, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_SWAP_IN);
     return true;
 }
 
@@ -448,7 +461,7 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool
     arch::sfence_vma_addr(page_va);
     ++mm->demand_faults;
     charge.commit();
-    proc::container::note_page_fault(mm->group, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
+    account_fault(*mm, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
     return true;
 }
 }  // namespace
@@ -498,8 +511,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
             if (!(*pte & sv39::MINIOS_MM_PTE_SHARED_FILE_MASK)) {
                 const auto resolved = resolve_cow_locked(mm, page_va, pte, level);
                 if (resolved) {
-                    proc::container::note_page_fault(mm->group,
-                                                     proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
+                    account_fault(*mm, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
                 }
                 return resolved;
             }
@@ -507,8 +519,7 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
         if (hugetlb) {
             const auto installed = detail::install_hugetlb_locked(*mm, *vma, page_va, write);
             if (installed) {
-                proc::container::note_page_fault(mm->group,
-                                                 proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
+                account_fault(*mm, proc::container::PageFaultKind::MINIOS_PROC_MEMORY_FAULT_MINOR);
             }
             return installed;
         }

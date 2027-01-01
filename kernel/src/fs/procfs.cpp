@@ -1152,6 +1152,7 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                "mprotect_calls      %lu\n"
                                "tlb_shootdowns      %lu (targeted=%lu, ipi_sent=%lu, saved=%lu)\n"
                                "watermarks_pages    min=%lu low=%lu high=%lu\n"
+                               "io_flusher_min      %lu\n"
                                "kasan_checks        %lu (oob=%lu, uaf=%lu, dfree=%lu, q=%lu)\n"
                                "buddy_orders_0_10   %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
                                bs.free_pages, bs.managed_pages, vs.active_pages, vs.inactive_pages, vs.rmap_entries,
@@ -1161,11 +1162,11 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
                                vs.oom_kills, vs.huge_allocs, vs.huge_splits, tmpfs_huge.active_blocks,
                                tmpfs_huge.total_allocations, tmpfs_huge.fallback_allocations, vs.file_mmap_faults,
                                vs.mprotect_calls, ts.total_shootdowns, ts.targeted_shootdowns, ts.remote_ipis_sent,
-                               ts.remote_ipis_saved, vs.wmark_min, vs.wmark_low, vs.wmark_high, ks.checks_passed,
-                               ks.oob_caught, ks.uaf_caught, ks.double_free_caught, ks.quarantined, bs.free_blocks[0],
-                               bs.free_blocks[1], bs.free_blocks[2], bs.free_blocks[3], bs.free_blocks[4],
-                               bs.free_blocks[5], bs.free_blocks[6], bs.free_blocks[7], bs.free_blocks[8],
-                               bs.free_blocks[9], bs.free_blocks[10]);
+                               ts.remote_ipis_saved, vs.wmark_min, vs.wmark_low, vs.wmark_high, vs.wmark_flusher,
+                               ks.checks_passed, ks.oob_caught, ks.uaf_caught, ks.double_free_caught, ks.quarantined,
+                               bs.free_blocks[0], bs.free_blocks[1], bs.free_blocks[2], bs.free_blocks[3],
+                               bs.free_blocks[4], bs.free_blocks[5], bs.free_blocks[6], bs.free_blocks[7],
+                               bs.free_blocks[8], bs.free_blocks[9], bs.free_blocks[10]);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CGROUPS_KIND) {
         total = proc::container::format_proc_cgroups(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES);
     } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_UPTIME_KIND) {

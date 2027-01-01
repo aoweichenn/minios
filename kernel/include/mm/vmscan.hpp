@@ -39,6 +39,7 @@ struct VmScanStats {
     u64 file_mmap_faults;
     u64 mprotect_calls;
     u64 wmark_min;
+    u64 wmark_flusher;
     u64 wmark_low;
     u64 wmark_high;
 };
@@ -131,6 +132,10 @@ void start_reclaimer();
 // 文件页分配前调用，低于低水位时通知后台线程，不执行磁盘 I/O。
 void notify_file_pressure();
 bool prepare_user_page();
+/// Allocate user fault data without reclaim or sleeping. Only order-zero
+/// flusher faults can use the reserve. Same ownership, failure (zero) and
+/// bounded splitting cost as buddy::alloc_pages. Safe under the mm lock.
+[[nodiscard]] paddr_t alloc_fault_pages(usize order, bool zeroed);
 
 // ---------------------------------------------------------------------------
 // OOM Killer (Linux oom_badness scoring)

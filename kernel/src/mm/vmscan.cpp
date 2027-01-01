@@ -98,13 +98,16 @@ lib::Atomic<u64> g_file_mmap_faults{0};
 lib::Atomic<u64> g_mprotect_calls{0};
 
 constexpr usize MINIOS_MM_RECLAIM_BATCH_PAGES = 32;
+constexpr u64 MINIOS_MM_RECLAIM_FLUSHER_RESERVE_PAGES = 32;
+constexpr u64 MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES = 64;
+static_assert(MINIOS_MM_RECLAIM_FLUSHER_RESERVE_PAGES < MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES);
 constexpr usize MINIOS_MM_RECLAIM_AGING_PASSES = 2;
 constexpr usize MINIOS_MM_VMSCAN_RECLAIM_ALL_PAGES = ~static_cast<usize>(0);
 sched::WaitQueueHead g_reclaim_wait;
 lib::Atomic<bool> g_reclaim_requested{false};
 lib::Atomic<u64> g_background_pages{0};
 lib::Atomic<u64> g_direct_pages{0};
-u64 g_wmark_min = 64;
+u64 g_wmark_min = MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES;
 u64 g_wmark_low = 128;
 u64 g_wmark_high = 256;
 
@@ -208,8 +211,8 @@ void init() {
 
     BuddyStats bs = buddy::stats();
     g_wmark_min = bs.managed_pages / 128ULL;
-    if (g_wmark_min < 64ULL) {
-        g_wmark_min = 64ULL;
+    if (g_wmark_min < MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES) {
+        g_wmark_min = MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES;
     }
     if (g_wmark_min > 4096ULL) {
         g_wmark_min = 4096ULL;
@@ -884,6 +887,19 @@ void notify_file_pressure() {
     }
 }
 
+static u64 fault_floor_pages(usize order) {
+    const auto* const task = sched::current();
+    if (order || !task) {
+        return g_wmark_min;
+    }
+    return task->io_flusher ? g_wmark_min - MINIOS_MM_RECLAIM_FLUSHER_RESERVE_PAGES : g_wmark_min;
+}
+
+paddr_t alloc_fault_pages(usize order, bool zeroed) {
+    // Another CPU can allocate between the slow path and installing the PTE.
+    return buddy::alloc_pages(order, zeroed, fault_floor_pages(order));
+}
+
 bool prepare_user_page() {
     const auto free = buddy::stats().free_pages;
     if (free >= g_wmark_low) {
@@ -905,7 +921,7 @@ bool prepare_user_page() {
         proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
                                               finished_us - started_us, finished_us - started_us);
     }
-    if (buddy::stats().free_pages > g_wmark_min) {
+    if (buddy::stats().free_pages > fault_floor_pages(0)) {
         return true;
     }
     // 保留必要的内核页。当前缺页者自行退出，避免异步持有其他进程的裸指针。
@@ -1049,6 +1065,7 @@ VmScanStats stats() {
     st.mprotect_calls = g_mprotect_calls.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     st.reclaimed = {.direct = g_direct_pages.load(), .background = g_background_pages.load()};
     st.wmark_min = g_wmark_min;
+    st.wmark_flusher = g_wmark_min - MINIOS_MM_RECLAIM_FLUSHER_RESERVE_PAGES;
     st.wmark_low = g_wmark_low;
     st.wmark_high = g_wmark_high;
     return st;

@@ -32,7 +32,8 @@ void init(const MemoryLayout& layout, paddr_t kernel_end_pa);
 
 /// 并发安全。返回连续的 2^order 页，失败返回 0。调用者持有该块并按原阶归还。
 /// 拆分最多执行最大阶数次，清零在释放锁之后进行。
-paddr_t alloc_pages(usize order = 0, bool zeroed = false);
+/// The optional free-page floor is checked atomically with removal of the entire block.
+paddr_t alloc_pages(usize order = 0, bool zeroed = false, u64 floor_pages = 0);
 
 // 按当前任务的内核组配额保留整块，成功后 free_pages 自动归还配额。
 // 仅用于独占固定阶的内核分配。匿名用户页独立按 RSS 计费。

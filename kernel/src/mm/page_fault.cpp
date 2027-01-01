@@ -86,7 +86,7 @@ struct FileMapping {
 };
 
 bool map_private_copy(MmStruct* mm, vaddr_t va, paddr_t source, u64 flags) {
-    const auto pa = buddy::alloc_page(/*zeroed=*/false);
+    const auto pa = vmscan::alloc_fault_pages(0, /*zeroed=*/false);
     if (!pa) {
         return false;
     }
@@ -191,7 +191,7 @@ bool try_huge_page_locked(MmStruct* mm, const VmArea& area, vaddr_t va) {
     if (!charge) {
         return false;
     }
-    const auto pa = buddy::alloc_pages(sv39::MINIOS_MM_SV39_INDEX_BITS, /*zeroed=*/true);
+    const auto pa = vmscan::alloc_fault_pages(sv39::MINIOS_MM_SV39_INDEX_BITS, /*zeroed=*/true);
     if (!pa) {
         return false;
     }
@@ -245,7 +245,7 @@ bool swap_in_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, u64* pte) 
         return false;
     }
     u64 slot = sv39::swap_pte_slot(*pte);
-    paddr_t pa = buddy::alloc_page(/*zeroed=*/false);
+    const auto pa = vmscan::alloc_fault_pages(0, /*zeroed=*/false);
     if (pa == 0) {
         return false;
     }
@@ -310,7 +310,7 @@ bool break_private_page_locked(MmStruct* mm, vaddr_t page_va, u64* pte, i32 leve
     Page* old_page = buddy::pa_to_page(old_pa);
     u32 refs = old_page->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
     if (refs > 1) {
-        paddr_t new_pa = buddy::alloc_page(/*zeroed=*/false);
+        const auto new_pa = vmscan::alloc_fault_pages(0, /*zeroed=*/false);
         if (new_pa == 0) {
             return false;
         }
@@ -432,7 +432,7 @@ bool map_anonymous_locked(MmStruct* mm, vaddr_t page_va, const VmArea* vma, bool
     if (!charge) {
         return false;
     }
-    paddr_t pa = buddy::alloc_page(/*zeroed=*/true);
+    const auto pa = vmscan::alloc_fault_pages(0, /*zeroed=*/true);
     if (pa == 0) {
         return false;
     }

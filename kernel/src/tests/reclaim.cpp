@@ -478,6 +478,45 @@ __attribute__((noinline)) void check_cgroup_reclaim_protection() {
     lib::kprintf("[reclaim] cgroup memory.low/min protection: PASS\n");
 }
 
+__attribute__((noinline)) void check_flusher_reclaim() {
+    constexpr char MINIOS_TESTS_RECLAIM_FLUSHER_GROUP[] = "flusher";
+    constexpr usize MINIOS_TESTS_RECLAIM_FLUSHER_CACHE_PAGES = 2;
+    const auto before = proc::container::group_count();
+    auto* const group = proc::container::create_cgroup(MINIOS_TESTS_RECLAIM_FLUSHER_GROUP, 0, 0);
+    KASSERT(group, "flusher group");
+    fs::Inode inode{};
+    inode.init_lists();
+    fs::InodeOps ops{};
+    auto writes = 0U;
+    inode.fs_priv = &writes;
+    inode.iops = &ops;
+    ops.write_page = [](fs::Inode* target, u64, const void*) {
+        ++*static_cast<u32*>(target->fs_priv);
+        return true;
+    };
+    {
+        proc::container::AllocationScope scope(group);
+        auto* const dirty = fs::page_cache::get_page(&inode, 0);
+        auto* const clean = fs::page_cache::get_page(&inode, 1);
+        KASSERT(dirty && clean, "flusher cache pages");
+        fs::page_cache::mark_dirty(dirty);
+        fs::page_cache::release_page(dirty);
+        fs::page_cache::release_page(clean);
+    }
+    auto& flusher = sched::current()->io_flusher;
+    const auto previous = flusher;
+    flusher = true;
+    const auto reclaimed = vmscan::reclaim_cgroup_pages(group, MINIOS_TESTS_RECLAIM_FLUSHER_CACHE_PAGES);
+    KASSERT(reclaimed == 1 && !writes, "flusher must skip the dirty LRU tail and reclaim the clean page");
+    KASSERT(!vmscan::reclaim_cgroup_pages(group, 1) && !writes, "flusher started recursive writeback");
+    KASSERT(fs::page_cache::sync_inode(&inode) && writes == 1, "explicit flusher writeback");
+    KASSERT(vmscan::reclaim_cgroup_pages(group, 1) == 1, "flusher did not evict a clean page");
+    flusher = previous;
+    KASSERT(inode.cached_pages.empty(), "flusher left a cache entry");
+    proc::container::destroy_cgroup(group);
+    KASSERT(proc::container::group_count() == before, "flusher leaked a charge");
+}
+
 void check_oom_selection() {
     sched::Task* self = sched::current();
     KASSERT(vmscan::oom_badness(self) == 0, "deep-mm: PID 1 / kernel task must be OOM-immune!");
@@ -984,6 +1023,7 @@ void check_reclaim() {
     check_swap_io();
     check_cgroup_swap_limit();
     check_cgroup_reclaim_protection();
+    check_flusher_reclaim();
     check_oom_selection();
     check_file_mappings();
     check_thp_policy();
@@ -995,11 +1035,43 @@ void check_reclaim() {
     check_kasan();
 }
 #ifdef MINIOS_MM_RECLAIM_TEST_ENABLED
+static void check_flusher_reserve() {
+    const auto watermarks = vmscan::stats();
+    KASSERT(watermarks.wmark_flusher < watermarks.wmark_min && watermarks.wmark_flusher, "invalid flusher floor");
+    auto& flusher = sched::current()->io_flusher;
+    const auto previous = flusher;
+    flusher = false;
+    paddr_t head = 0;
+    while (buddy::stats().free_pages > watermarks.wmark_min) {
+        const auto page = buddy::alloc_page(false);
+        KASSERT(page, "reserve fixture");
+        *arch::direct_ptr<paddr_t>(page) = head;
+        head = page;
+    }
+    KASSERT(!vmscan::alloc_fault_pages(0, false), "ordinary fault used flusher reserve");
+    flusher = true;
+    KASSERT(!vmscan::alloc_fault_pages(1, false), "higher-order fault used flusher reserve");
+    for (auto pages = watermarks.wmark_min; pages > watermarks.wmark_flusher; --pages) {
+        const auto page = vmscan::alloc_fault_pages(0, false);
+        KASSERT(page, "flusher reserve unavailable");
+        *arch::direct_ptr<paddr_t>(page) = head;
+        head = page;
+    }
+    KASSERT(!vmscan::alloc_fault_pages(0, false), "flusher consumed kernel reserve");
+    flusher = previous;
+    while (head) {
+        const auto page = head;
+        head = *arch::direct_ptr<paddr_t>(page);
+        buddy::free_page(page);
+    }
+}
+
 void check_pressure() {
     const auto initial = vmscan::stats();
     KASSERT(initial.reclaimed.direct && initial.oom_kills, "expected direct reclaim + bounded OOM");
     lib::kprintf("[reclaim] direct swap: PASS (pages=%lu)\n", initial.reclaimed.direct);
     fs::page_cache::shrink_lru(0);
+    check_flusher_reserve();
     auto* const file = fs::open("/mnt/reclaim", fs::MINIOS_FS_OPEN_CREATE_MASK | fs::MINIOS_FS_OPEN_RDWR_MODE |
                                                     fs::MINIOS_FS_OPEN_TRUNCATE_MASK);
     // 连同终止字节落盘，读回逐字节核对完整缓冲区。

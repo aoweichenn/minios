@@ -154,13 +154,16 @@ void init(const MemoryLayout& layout, paddr_t kernel_end_pa) {
     KASSERT(g_free_pages == g_managed_pages, "initial Buddy balance");
 }
 
-paddr_t alloc_pages(usize order, bool zeroed) {
+paddr_t alloc_pages(usize order, bool zeroed, u64 floor_pages) {
     if (order > MINIOS_MM_BUDDY_MAX_ORDER) {
         return 0;
     }
     paddr_t result = 0;
     {
         sync::IrqLockGuard guard(g_lock);
+        if (g_free_pages < floor_pages || g_free_pages - floor_pages < (1ULL << order)) {
+            return 0;
+        }
         result = take_block(order);
     }
     if (result != 0 && zeroed) {

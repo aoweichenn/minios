@@ -9,6 +9,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <sched/sched.hpp>
 
 namespace fs::page_cache {
 
@@ -137,7 +138,16 @@ proc::Cgroup* cached_page_owner(const CachedPage& page) {
     return descriptor->flags & mm::MINIOS_MM_PAGE_CHARGED_MASK ? descriptor->slab.owner : nullptr;
 }
 
-CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages) {
+void detach_clean_locked(CachedPage& page) {
+    erase_page_locked(*page.inode, page);
+    page.lru_link.unlink();
+    page.inode_link.unlink();
+    page.invalidated = true;
+    --g_cached_pages;
+    ++g_evictions;
+}
+
+CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pages, bool clean_only) {
     sync::IrqLockGuard guard(g_pc_lock);
     if (g_cached_pages <= retain_pages) {
         return nullptr;
@@ -147,8 +157,18 @@ CachedPage* pin_candidate(proc::container::MemoryReclaim& scan, usize retain_pag
         if (page->refcount || mm::buddy::pa_to_page(page->data_pa)->refcount.load() != 1) {
             continue;
         }
+        if (clean_only && (page->dirty || page->writing)) {
+            continue;
+        }
         if (!scan.allows(cached_page_owner(*page))) {
             continue;
+        }
+        if (clean_only) {
+            // No unlocked writeback, inode final put or race with redirty.
+            // Only the page and its charge survive dropping g_pc_lock.
+            ++page->refcount;
+            detach_clean_locked(*page);
+            return page;
         }
         if (!pin_cached_inode(page->inode)) {
             continue;
@@ -172,12 +192,7 @@ bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
         const auto ready = ok && clean;
         const auto eligible = exclusive && ready;
         if (eligible && scan.allows(owner)) {
-            erase_page_locked(*page->inode, *page);
-            page->lru_link.unlink();
-            page->inode_link.unlink();
-            page->invalidated = true;
-            --g_cached_pages;
-            ++g_evictions;
+            detach_clean_locked(*page);
             evicted = true;
         } else if (!page->invalidated && scan.root()) {
             page->lru_link.unlink();
@@ -195,13 +210,19 @@ bool evict_pinned(CachedPage* page, proc::container::MemoryReclaim& scan) {
 
 usize scan_cache(proc::container::MemoryReclaim& scan, usize budget_pages, usize retain_pages) {
     usize evicted = 0;
+    const auto* const task = sched::current();
+    const auto clean_only = task && task->io_flusher;
     const auto attempts = stats().cached_pages;
     for (usize index = 0; index < attempts && evicted < budget_pages; ++index) {
-        auto* const page = pin_candidate(scan, retain_pages);
+        auto* const page = pin_candidate(scan, retain_pages, clean_only);
         if (!page) {
             break;
         }
-        if (evict_pinned(page, scan)) {
+        if (clean_only) {
+            scan.note_eviction(cached_page_owner(*page));
+            release_page(page);
+            ++evicted;
+        } else if (evict_pinned(page, scan)) {
             ++evicted;
         } else if (!scan.root()) {
             // Preserve a global writeback failure for the caller's next retry.

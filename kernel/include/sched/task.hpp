@@ -280,7 +280,7 @@ struct Task {
     u32 ptrace_zombie_pgid = 0;
     u32 ptrace_zombie_global_pgid = 0;
     lib::ListHead ptrace_zombie_link{};
-    bool io_flusher = false;                                   // PR_SET_IO_FLUSHER; 仅保存状态
+    bool io_flusher = false;  // Current thread only: clean reclaim and bounded order-zero fault reserve.
     u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口
     lib::Atomic<bool> io_canceled{false};                      // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};

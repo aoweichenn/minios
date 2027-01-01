@@ -8853,6 +8853,43 @@ bool thp_advised_policy_checks() {
     return status_number_equals(text, MINIOS_LAB_FS_THP_STATUS_NAME, 1);
 }
 
+void* clear_thread_flusher(void* raw) {
+    auto& inherited = *static_cast<bool*>(raw);
+    const auto initial = prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0);
+    const auto reset = prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0);
+    const auto final_state = prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0);
+    inherited = initial == 1 && !reset && !final_state;
+    return nullptr;
+}
+
+bool flusher_inheritance() {
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        auto inherited = false;
+        (void)clear_thread_flusher(&inherited);
+        _exit(inherited ? 0 : 1);
+    }
+    auto status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+        return false;
+    }
+    if (WEXITSTATUS(status) || prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) != 1) {
+        return false;
+    }
+    auto inherited = false;
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, clear_thread_flusher, &inherited) != 0) {
+        return false;
+    }
+    if (pthread_join(worker, nullptr) != 0 || !inherited) {
+        return false;
+    }
+    return prctl(PR_GET_IO_FLUSHER, 0, 0, 0, 0) == 1;
+}
+
 int32_t procinfo_misc_prctls() {
     if (!procinfo_mdwe()) {
         constexpr int32_t MINIOS_LAB_FS_MDWE_CHECK_ERROR = 30;
@@ -8923,6 +8960,10 @@ int32_t procinfo_misc_prctls() {
     }
     if (prctl(PR_SET_IO_FLUSHER, 2, 0, 0, 0) != -1 || errno != EINVAL) {
         return 18;
+    }
+    if (running_minios() && !flusher_inheritance()) {
+        constexpr auto MINIOS_LAB_FS_FLUSHER_INHERITANCE_ERROR = 32;
+        return MINIOS_LAB_FS_FLUSHER_INHERITANCE_ERROR;
     }
     if (prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0) != 0) {
         return 19;

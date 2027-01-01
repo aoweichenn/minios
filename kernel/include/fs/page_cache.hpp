@@ -81,8 +81,8 @@ bool sync_inode(Inode* inode);
 // 调用方须已阻止并发修改并撤销旧映射。非零截断先同步保留范围。时间与缓存页数成正比。
 void discard_inode(Inode* inode);
 
-// Shrink cache to <= target_pages by evicting least-recently-used pages
-// (writing back dirty ones)
+// Best-effort LRU eviction down to target_pages. A thread marked as an
+// I/O flusher may only detach clean, unpinned pages in either reclaim API.
 usize shrink_lru(usize target_pages);
 /// Run the current reclaim pass over at most one LRU of candidates. Borrow
 /// the scan; writeback may block. Return the number evicted, up to budget_pages.

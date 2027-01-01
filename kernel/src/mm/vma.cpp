@@ -1534,7 +1534,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
     detail::HugeReservations reservations;
     auto* const shared = request.shared ? area->shared_huge.get() : nullptr;
     const auto base = request.file && shared ? request.offset : start;
-    if (request.reserve && !reservations.prepare(space, base, base + bytes, shared)) {
+    if (request.reserve && !reservations.prepare(space, base, base + bytes, area->shared_huge.get(), request.shared)) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     if (request.placement == HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE &&

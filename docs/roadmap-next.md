@@ -182,6 +182,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [hugetlbfs 文件映射](next-progress.md#hugetlbfs-文件映射)已接入共享块、私有副本和截断处理，待统一验证。
 
+[hugetlbfs 挂载额度](next-progress.md#hugetlbfs-挂载额度)已接入 `size`、`min_size`、百分比和挂载容量查询，待统一验证。
+
 ### 从哪里出发
 
 | 已有的基础 | 下一步要跨过的边界 |

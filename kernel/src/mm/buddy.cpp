@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <lib/new.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -10,6 +11,19 @@
 #include <proc/container.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
+
+namespace mm {
+// The mount, its backing objects and each loan hold independent references.
+// The buddy lock protects used and the reserved list. Reserved blocks have
+// no cgroup owner until assigned to a mapping or file.
+struct HugeSubpool {
+    lib::Atomic<u32> refs{1};
+    u64 maximum = 0;
+    u64 minimum = 0;
+    u64 used = 0;
+    lib::ListHead reserved{};
+};
+}  // namespace mm
 
 namespace mm::buddy {
 namespace {
@@ -302,8 +316,8 @@ bool set_hugetlb_persistent(u64 pages) {
     return true;
 }
 
-Page* take_hugetlb() {
-    sync::IrqLockGuard guard(g_lock);
+namespace {
+Page* take_hugetlb_locked() {
     if (auto* const link = g_huge_idle.pop_front()) {
         --g_huge.idle;
         return lib::container_of(link, &Page::link);
@@ -319,15 +333,99 @@ Page* take_hugetlb() {
     return g_index.find(pa);
 }
 
+void return_hugetlb_locked(Page& page) {
+    if (g_huge.total > g_huge.persistent) {
+        --g_huge.total;
+        page.refcount.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+        coalesce(&page, g_index.address(page), MINIOS_MM_BUDDY_HUGE_ORDER);
+        return;
+    }
+    page.refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    g_huge_idle.push_back(&page.link);
+    ++g_huge.idle;
+}
+
+void drain_subpool_locked(HugeSubpool& pool) {
+    while (auto* const link = pool.reserved.pop_front()) {
+        return_hugetlb_locked(*lib::container_of(link, &Page::link));
+    }
+}
+}  // namespace
+
+HugeSubpool* create_hugetlb_subpool(u64 maximum, u64 minimum) {
+    if (minimum > maximum || minimum > MINIOS_MM_HUGETLB_POOL_LIMIT) {
+        return nullptr;
+    }
+    lib::ScopedOwner<HugeSubpool> pool(new HugeSubpool{});
+    if (!pool) {
+        return nullptr;
+    }
+    pool->maximum = maximum;
+    pool->minimum = minimum;
+    sync::IrqLockGuard guard(g_lock);
+    for (u64 i = 0; i < minimum; ++i) {
+        auto* const page = take_hugetlb_locked();
+        if (!page) {
+            drain_subpool_locked(*pool);
+            return nullptr;
+        }
+        pool->reserved.push_back(&page->link);
+    }
+    return pool.release();
+}
+
+HugeSubpool* retain_hugetlb_subpool(HugeSubpool* pool) {
+    if (pool) {
+        pool->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    }
+    return pool;
+}
+
+void put_hugetlb_subpool(HugeSubpool* pool) {
+    if (!pool || pool->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER) != 1) {
+        return;
+    }
+    lib::ScopedOwner<HugeSubpool> last(pool);
+    sync::IrqLockGuard guard(g_lock);
+    constexpr char MINIOS_MM_HUGETLB_OUTSTANDING_ERROR[] = "hugetlb mount still has outstanding blocks";
+    KASSERT(!pool->used, MINIOS_MM_HUGETLB_OUTSTANDING_ERROR);
+    drain_subpool_locked(*pool);
+}
+
+u64 hugetlb_subpool_used(const HugeSubpool& pool) {
+    sync::IrqLockGuard guard(g_lock);
+    return pool.used;
+}
+
+Page* take_hugetlb(HugeSubpool* pool) {
+    sync::IrqLockGuard guard(g_lock);
+    if (pool && pool->used >= pool->maximum) {
+        return nullptr;
+    }
+    auto* const link = pool ? pool->reserved.pop_front() : nullptr;
+    auto* const page = link ? lib::container_of(link, &Page::link) : take_hugetlb_locked();
+    if (!page) {
+        return nullptr;
+    }
+    if (pool) {
+        ++pool->used;
+    }
+    page[1].subpool = retain_hugetlb_subpool(pool);
+    return page;
+}
+
 void mark_hugetlb_resident() {
     sync::IrqLockGuard guard(g_lock);
     KASSERT(g_huge.resident < g_huge.total - g_huge.idle, "hugetlb charge without reservation");
     ++g_huge.resident;
 }
 
-static void recycle_hugetlb(Page& page, paddr_t pa) {
+static void recycle_hugetlb(Page& page) {
     const auto& charge = page.hugetlb;
     const auto resident = charge.resident != nullptr;
+    auto& tail = (&page)[1];
+    lib::ScopedOwner<HugeSubpool, put_hugetlb_subpool> pool(tail.subpool);
+    new (&tail.slab) SlabMetadata{};
     proc::container::release_hugetlb(charge.reservation, charge.resident, resident && charge.accounted);
     // Releasing the charge can destroy a cgroup. Do it before g_lock.
     sync::IrqLockGuard guard(g_lock);
@@ -337,14 +435,17 @@ static void recycle_hugetlb(Page& page, paddr_t pa) {
     }
     page.flags = 0;
     new (&page.slab) SlabMetadata{};
-    if (g_huge.total > g_huge.persistent) {
-        --g_huge.total;
-        coalesce(&page, pa, MINIOS_MM_BUDDY_HUGE_ORDER);
-        return;
+    if (pool) {
+        constexpr char MINIOS_MM_HUGETLB_QUOTA_ERROR[] = "hugetlb mount charge underflow";
+        KASSERT(pool->used, MINIOS_MM_HUGETLB_QUOTA_ERROR);
+        --pool->used;
+        if (pool->used < pool->minimum) {
+            page.refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            pool->reserved.push_back(&page.link);
+            return;
+        }
     }
-    page.refcount.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    g_huge_idle.push_back(&page.link);
-    ++g_huge.idle;
+    return_hugetlb_locked(page);
 }
 
 u32 put_huge_page(paddr_t pa) {
@@ -354,7 +455,7 @@ u32 put_huge_page(paddr_t pa) {
     KASSERT(prev > 0, "put_huge_page refcount underflow");
     if (prev == 1) {
         if (page->is_hugetlb()) {
-            recycle_hugetlb(*page, pa);
+            recycle_hugetlb(*page);
             return 0;
         }
         page->flags &= ~MINIOS_MM_PAGE_HUGE_MASK;

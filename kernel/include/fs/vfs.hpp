@@ -943,6 +943,9 @@ struct TmpfsMountConfig {
     bool has_gid = false;
     u32 max_inodes = 0;
     u64 max_pages = 0;
+    // hugetlbfs counts whole 2 MiB blocks. Explicit zero is a valid cap.
+    u64 max_huge_pages = UINT64_MAX;
+    u64 min_huge_pages = UINT64_MAX;
     bool noswap = false;
     TmpfsHugePolicy huge_policy = TmpfsHugePolicy::MINIOS_FS_TMPFS_HUGE_NEVER;
     TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;

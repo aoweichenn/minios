@@ -431,6 +431,8 @@ RV64 `readv`（65）、`writev`（66）、`preadv`（69）、`pwritev`（70）�
 
 ### 显式大页
 
+`hugetlbfs` 挂载额度（待验证）：`size` 和 `min_size` 接受字节数、二进制大小后缀或持久大页池的百分比，均向下取整到 2 MiB。两项使用同一份挂载时的池大小。显式 `size=0` 禁止分配，省略 `size` 则只受全机和分组额度限制。最小值超过最大值返回 `EINVAL`，无法满足最小值返回 `ENOMEM`。`statmount` 和 `mountinfo` 以字节列出有效值，`statfs` 以大页为单位报告上限和余量。
+
 开发版 `hugetlbfs`（待验证）：初始用户命名空间的 `CAP_SYS_ADMIN` 可挂载，接受 `pagesize=2M`、`mode`、`uid`、`gid`、`nr_inodes`。`truncate`、`ftruncate` 和映射偏移要求 2 MiB 对齐。文件先扩展后映射，支持 `MAP_SHARED`、`MAP_PRIVATE`，可省略 `MAP_HUGETLB`。`read` 和 `pread` 可读取已映射内容；普通 `write` 返回 `EINVAL`，通过共享可写映射更新文件。文件缩短后访问原映射越过新末尾的部分会触发 `SIGBUS`。
 
 开发版持久池（待验证）：`/proc/sys/vm/nr_hugepages` 和 `nr_overcommit_hugepages` 分别读写持久页数及临时页上限，要求初始用户命名空间的 `CAP_SYS_ADMIN` 才能修改。两项都接受 0～16 的十进制页数，非法输入返回 `EINVAL`，合计最多实际分配 16 张。增大持久池后应读回实际页数，缩小不会撤销已有映射。

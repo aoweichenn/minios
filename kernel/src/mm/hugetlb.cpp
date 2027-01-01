@@ -25,6 +25,7 @@ struct SharedHugeObject {
         Page* page = nullptr;
     };
     lib::Atomic<u32> refs{1};
+    lib::ScopedOwner<HugeSubpool, buddy::put_hugetlb_subpool> pool{nullptr};
     sync::IrqSpinLock lock;
     u64 size_bytes = UINT64_MAX;
     Slot slots[MINIOS_MM_HUGETLB_POOL_LIMIT]{};
@@ -41,12 +42,12 @@ sched::Task* charging_task(const MmStruct& space) {
     return task && task->mm == &space ? task : nullptr;
 }
 
-Page* reserve_block(MmStruct& space, vaddr_t address) {
+Page* reserve_block(MmStruct& space, vaddr_t address, HugeSubpool* pool) {
     auto* const owner = proc::container::reserve_hugetlb(charging_task(space), space.group);
     if (!owner) {
         return nullptr;
     }
-    auto* const page = buddy::take_hugetlb();
+    auto* const page = buddy::take_hugetlb(pool);
     if (!page) {
         proc::container::release_hugetlb(owner, nullptr, false);
         return nullptr;
@@ -70,8 +71,8 @@ void put_shared(SharedHugeObject* object) {
     delete object;
 }
 
-Page* activate(MmStruct& space, vaddr_t base, Page* reserved) {
-    lib::ScopedOwner<Page, release_block> fresh(reserved ? nullptr : reserve_block(space, base));
+Page* activate(MmStruct& space, vaddr_t base, Page* reserved, HugeSubpool* pool) {
+    lib::ScopedOwner<Page, release_block> fresh(reserved ? nullptr : reserve_block(space, base, pool));
     if (!reserved && !fresh) {
         return nullptr;
     }
@@ -87,12 +88,12 @@ Page* activate(MmStruct& space, vaddr_t base, Page* reserved) {
     return page;
 }
 
-Page* materialize(MmStruct& space, vaddr_t base) {
+Page* materialize(MmStruct& space, vaddr_t base, HugeSubpool* pool) {
     auto& list = space.hugetlb_reservations;
     for (auto* link = list.next; link != &list; link = link->next) {
         auto* const page = lib::container_of(link, &Page::link);
         if (page->hugetlb.address == base) {
-            auto* const active = activate(space, base, page);
+            auto* const active = activate(space, base, page, pool);
             if (active) {
                 link->unlink();
             }
@@ -101,7 +102,7 @@ Page* materialize(MmStruct& space, vaddr_t base) {
     }
     // A private fork does not inherit unused reservations. Its first touch
     // and COW faults follow the same path as MAP_NORESERVE.
-    return activate(space, base, nullptr);
+    return activate(space, base, nullptr, pool);
 }
 
 void add_slot(SharedHugeObject& object, vaddr_t base, Page* page) {
@@ -126,7 +127,7 @@ Page* map_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
     auto* page = find_slot(object, base);
     if (!page || !page->hugetlb.resident) {
         const auto fresh = !page;
-        page = activate(space, base, page);
+        page = activate(space, base, page, object.pool.get());
         if (!page) {
             return nullptr;
         }
@@ -139,8 +140,8 @@ Page* map_shared_locked(MmStruct& space, SharedHugeObject& object, u64 base) {
     return page;
 }
 
-Page* private_block(MmStruct& space, vaddr_t base, Page* source) {
-    auto* const page = materialize(space, base);
+Page* private_block(MmStruct& space, vaddr_t base, Page* source, HugeSubpool* pool) {
+    auto* const page = materialize(space, base, pool);
     if (!page) {
         return nullptr;
     }
@@ -156,7 +157,7 @@ Page* private_block(MmStruct& space, vaddr_t base, Page* source) {
 Page* fault_block(MmStruct& space, const VmArea& area, vaddr_t base, bool write, u64& flags) {
     auto* const object = area.shared_huge.get();
     if (!object) {
-        return private_block(space, base, nullptr);
+        return private_block(space, base, nullptr, nullptr);
     }
     const auto file = (area.flags & MINIOS_MM_VMA_FILE_MASK) != 0;
     const auto offset = file ? area.vm_pgoff * MINIOS_MM_PAGE_SIZE_BYTES + (base - area.start) : base;
@@ -177,7 +178,7 @@ Page* fault_block(MmStruct& space, const VmArea& area, vaddr_t base, bool write,
         buddy::get_page(buddy::page_to_pa(source));
         return source;
     }
-    return private_block(space, base, source);
+    return private_block(space, base, source, object->pool.get());
 }
 }  // namespace
 
@@ -202,7 +203,7 @@ SharedHugeRef::~SharedHugeRef() {
     put_shared(this->object_);
 }
 
-bool SharedHugeRef::create(u64 size_bytes) {
+bool SharedHugeRef::create(u64 size_bytes, HugeSubpool* pool) {
     if (this->object_) {
         return false;
     }
@@ -211,6 +212,7 @@ bool SharedHugeRef::create(u64 size_bytes) {
         return false;
     }
     this->object_->size_bytes = size_bytes;
+    this->object_->pool.reset(buddy::retain_hugetlb_subpool(pool));
     return true;
 }
 
@@ -262,15 +264,16 @@ HugeReservations::~HugeReservations() {
     }
 }
 
-bool HugeReservations::prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* shared) {
+bool HugeReservations::prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* backing, bool shared) {
+    auto* const pool = backing ? backing->pool.get() : nullptr;
     for (auto va = start; va < end; va += MINIOS_MM_HUGETLB_BLOCK_BYTES) {
-        if (shared) {
-            sync::IrqLockGuard guard(shared->lock);
-            if (find_slot(*shared, va)) {
+        if (shared && backing) {
+            sync::IrqLockGuard guard(backing->lock);
+            if (find_slot(*backing, va)) {
                 continue;
             }
         }
-        auto* const page = reserve_block(space, va);
+        auto* const page = reserve_block(space, va, pool);
         if (!page) {
             return false;
         }
@@ -337,7 +340,12 @@ bool copy_hugetlb_locked(MmStruct& space, vaddr_t address, u64& pte, bool writab
     const auto old_pa = sv39::pte_to_pa(pte);
     auto pa = old_pa;
     if (buddy::pa_to_page(old_pa)->refcount.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) > 1) {
-        auto* const copy = materialize(space, base);
+        const auto* const area = mm_find_vma(&space, base);
+        if (!area) {
+            return false;
+        }
+        auto* const backing = area->shared_huge.get();
+        auto* const copy = materialize(space, base, backing ? backing->pool.get() : nullptr);
         if (!copy) {
             return false;
         }

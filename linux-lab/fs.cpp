@@ -41744,15 +41744,18 @@ bool tmpfs_huge_write_page(int fd, off_t offset, uint8_t pattern) {
 
 constexpr char MINIOS_LAB_FS_HUGETLBFS_TYPE[] = "hugetlbfs";
 constexpr char MINIOS_LAB_FS_HUGETLBFS_SOURCE[] = "none";
-constexpr char MINIOS_LAB_FS_HUGETLBFS_OPTIONS[] = "pagesize=2M,mode=0700";
+constexpr char MINIOS_LAB_FS_HUGETLBFS_OPTIONS[] = "pagesize=2M,mode=0700,size=7M,min_size=2M";
 constexpr char MINIOS_LAB_FS_HUGETLBFS_INVALID_OPTIONS[] = "pagesize=4K";
+constexpr auto MINIOS_LAB_FS_HUGETLBFS_QUOTA_BLOCKS = 3U;
 constexpr uint32_t MINIOS_LAB_FS_HUGETLBFS_DIRECTORY_MODE = 0700;
 constexpr uint32_t MINIOS_LAB_FS_HUGETLBFS_FILE_MODE = 0600;
 constexpr uint8_t MINIOS_LAB_FS_HUGETLBFS_SHARED_VALUE = 69;
 constexpr uint8_t MINIOS_LAB_FS_HUGETLBFS_PRIVATE_VALUE = 83;
 constexpr int32_t MINIOS_LAB_FS_HUGETLBFS_RW = PROT_READ | PROT_WRITE;
 
-bool hugetlbfs_truncated_fault(volatile uint8_t* page) {
+using LabHugeByte = decltype(MINIOS_LAB_FS_HUGETLBFS_SHARED_VALUE);
+
+bool hugetlbfs_bus_fault(const volatile void* page) {
     const auto child = fork();
     if (child < 0) {
         return false;
@@ -41762,7 +41765,7 @@ bool hugetlbfs_truncated_fault(volatile uint8_t* page) {
         if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) {
             _exit(1);
         }
-        (void)*page;
+        (void)*static_cast<volatile LabHugeByte*>(page);
         _exit(1);
     }
     int32_t status = 0;
@@ -41770,6 +41773,43 @@ bool hugetlbfs_truncated_fault(volatile uint8_t* page) {
         return false;
     }
     return WTERMSIG(status) == SIGBUS;
+}
+
+bool hugetlbfs_space(LabStatfsWord blocks, LabStatfsWord free_blocks) {
+    LabStatfs stats{};
+    if (syscall(SYS_statfs, MINIOS_LAB_FS_HUGE_MOUNT, &stats)) {
+        return false;
+    }
+    const auto available = stats.free_blocks == free_blocks && stats.available_blocks == free_blocks;
+    return stats.blocks == blocks && available;
+}
+
+bool hugetlbfs_reject_mapping(decltype(STDIN_FILENO) fd, LabStatfsWord length, decltype(MAP_PRIVATE) flags) {
+    auto* const page = mmap(nullptr, length, PROT_READ, flags, fd, 0);
+    if (page == MAP_FAILED) {
+        return errno == ENOMEM;
+    }
+    (void)munmap(page, length);
+    return false;
+}
+
+bool hugetlbfs_other_inode() {
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_SECOND_PATH[] = "/tmp/abi/tmpfs-huge/second";
+    const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
+    const auto fd =
+        open(MINIOS_LAB_FS_HUGETLBFS_SECOND_PATH, O_RDWR | O_CREAT | O_EXCL, MINIOS_LAB_FS_HUGETLBFS_FILE_MODE);
+    if (fd < 0) {
+        return false;
+    }
+    const auto ready = !unlink(MINIOS_LAB_FS_HUGETLBFS_SECOND_PATH) && !ftruncate(fd, length);
+    const auto denied = ready && hugetlbfs_reject_mapping(fd, length, MAP_SHARED);
+    auto* const lazy = mmap(nullptr, length, PROT_READ, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    (void)close(fd);
+    if (lazy == MAP_FAILED) {
+        return false;
+    }
+    const auto fault = hugetlbfs_bus_fault(lazy);
+    return !munmap(lazy, length) && (denied && fault);
 }
 
 bool hugetlbfs_aliases(int32_t fd, void* shared, void* alias, void* private_view) {
@@ -41793,7 +41833,10 @@ bool hugetlbfs_aliases(int32_t fd, void* shared, void* alias, void* private_view
     if (pread(fd, &value, 1, length) != 1 || value != MINIOS_LAB_FS_HUGETLBFS_SHARED_VALUE) {
         return false;
     }
-    if (ftruncate(fd, length) || !hugetlbfs_truncated_fault(second)) {
+    if (!hugetlbfs_space(MINIOS_LAB_FS_HUGETLBFS_QUOTA_BLOCKS, 0) || !hugetlbfs_other_inode()) {
+        return false;
+    }
+    if (ftruncate(fd, length) || !hugetlbfs_bus_fault(second)) {
         return false;
     }
     if (ftruncate(fd, file_bytes) || second[0] != 0) {
@@ -41810,6 +41853,13 @@ bool hugetlbfs_file_checks(int32_t fd) {
     const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
     const auto file_bytes = length + length;
     if (ftruncate(fd, 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    const auto excess = (MINIOS_LAB_FS_HUGETLBFS_QUOTA_BLOCKS + 1) * length;
+    if (ftruncate(fd, excess) || !hugetlbfs_reject_mapping(fd, excess, MAP_SHARED)) {
+        return false;
+    }
+    if (!hugetlbfs_space(MINIOS_LAB_FS_HUGETLBFS_QUOTA_BLOCKS, MINIOS_LAB_FS_HUGETLBFS_QUOTA_BLOCKS)) {
         return false;
     }
     if (ftruncate(fd, file_bytes)) {
@@ -41840,12 +41890,83 @@ bool hugetlbfs_file_checks(int32_t fd) {
     return munmap(shared, file_bytes) == 0 && passed;
 }
 
+auto mount_huge(const char* options) {
+    return syscall(SYS_mount, MINIOS_LAB_FS_HUGETLBFS_SOURCE, MINIOS_LAB_FS_HUGE_MOUNT, MINIOS_LAB_FS_HUGETLBFS_TYPE, 0,
+                   options);
+}
+
+bool hugetlbfs_minimum() {
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_MINIMUM_OPTIONS[] = "size=100%,min_size=100%";
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_TOO_LARGE[] = "min_size=4M";
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_SINGLE_BLOCK[] = "1\n";
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_MEMINFO[] = "/proc/meminfo";
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_RESERVED[] = "HugePages_Rsvd: 1\n";
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_RELEASED[] = "HugePages_Rsvd: 0\n";
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGETLBFS_SINGLE_BLOCK) ||
+        !write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_EMPTY)) {
+        return false;
+    }
+    if (mount_huge(MINIOS_LAB_FS_HUGETLBFS_TOO_LARGE) != -1 || errno != ENOMEM) {
+        return false;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_HUGETLBFS_MEMINFO, MINIOS_LAB_FS_HUGETLBFS_RELEASED) ||
+        mount_huge(MINIOS_LAB_FS_HUGETLBFS_MINIMUM_OPTIONS)) {
+        return false;
+    }
+    const auto length = MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
+    const auto reserved = hugetlbfs_space(1, 1) &&
+                          cgroup_file_contains(MINIOS_LAB_FS_HUGETLBFS_MEMINFO, MINIOS_LAB_FS_HUGETLBFS_RESERVED);
+    const auto isolated = hugetlbfs_reject_mapping(-1, length, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS);
+    const auto fd = open(MINIOS_LAB_FS_HUGE_FILE, O_RDWR | O_CREAT | O_EXCL, MINIOS_LAB_FS_HUGETLBFS_FILE_MODE);
+    auto reused = false;
+    if (fd >= 0) {
+        (void)unlink(MINIOS_LAB_FS_HUGE_FILE);
+        if (!ftruncate(fd, length)) {
+            auto* const page = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (page != MAP_FAILED) {
+                const auto used = hugetlbfs_space(1, 0) && !*static_cast<volatile LabHugeByte*>(page);
+                reused = !munmap(page, length) && used;
+            }
+        }
+        (void)close(fd);
+    }
+    const auto returned =
+        hugetlbfs_space(1, 1) && hugetlbfs_reject_mapping(-1, length, MINIOS_LAB_FS_HUGETLB_MAP_FLAGS);
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_HUGE_MOUNT, 0)) {
+        return false;
+    }
+    const auto released = cgroup_file_contains(MINIOS_LAB_FS_HUGETLBFS_MEMINFO, MINIOS_LAB_FS_HUGETLBFS_RELEASED);
+    const auto passed = (reserved && isolated) && (reused && returned);
+    return passed && released;
+}
+
+bool hugetlbfs_mount_options() {
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_EFFECTIVE_BOUNDS[] = "size=6291456,min_size=2097152";
+    constexpr auto MINIOS_LAB_FS_HUGETLBFS_OPTIONS_MASK = UINT64_C(0x80);
+    LabMountIds ids{};
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_HUGE_MOUNT, ids)) {
+        return false;
+    }
+    const LabMountRequest request{.mount = ids.unique, .parameter = MINIOS_LAB_FS_HUGETLBFS_OPTIONS_MASK};
+    LabStatmount info{};
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 0)) {
+        return false;
+    }
+    return statmount_string(info, info.options, nullptr) &&
+           strstr(info.strings + info.options, MINIOS_LAB_FS_HUGETLBFS_EFFECTIVE_BOUNDS);
+}
+
 bool hugetlbfs_checks() {
-    const auto mount_huge = [](const char* options) {
-        return syscall(SYS_mount, MINIOS_LAB_FS_HUGETLBFS_SOURCE, MINIOS_LAB_FS_HUGE_MOUNT,
-                       MINIOS_LAB_FS_HUGETLBFS_TYPE, 0, options);
-    };
+    constexpr char MINIOS_LAB_FS_HUGETLBFS_INVALID_LIMITS[] = "size=1M,min_size=2M";
     if (mount_huge(MINIOS_LAB_FS_HUGETLBFS_INVALID_OPTIONS) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (mount_huge(MINIOS_LAB_FS_HUGETLBFS_INVALID_LIMITS) != -1 || errno != EINVAL) {
+        return false;
+    }
+    const auto minimum = hugetlbfs_minimum();
+    const auto reset = write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_TARGET, MINIOS_LAB_FS_HUGE_POOL_EMPTY);
+    if (!write_text_to_path(MINIOS_LAB_FS_HUGE_POOL_SURPLUS, MINIOS_LAB_FS_HUGE_POOL_DEFAULT) || !(minimum && reset)) {
         return false;
     }
     if (mount_huge(MINIOS_LAB_FS_HUGETLBFS_OPTIONS)) {
@@ -41856,7 +41977,7 @@ bool hugetlbfs_checks() {
     const auto counted = fd >= 0 && statfs_pair(MINIOS_LAB_FS_HUGE_FILE, fd, stats);
     const auto geometry =
         stats.type == MINIOS_LAB_FS_STATFS_HUGETLB_MAGIC && stats.block_bytes == MINIOS_LAB_FS_HUGETLB_PAGE_BYTES;
-    const auto passed = (counted && geometry) && hugetlbfs_file_checks(fd);
+    const auto passed = (counted && geometry) && (hugetlbfs_mount_options() && hugetlbfs_file_checks(fd));
     if (fd >= 0) {
         (void)close(fd);
     }

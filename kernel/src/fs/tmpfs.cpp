@@ -69,6 +69,7 @@ struct TmpInodeData {
 
 struct TmpfsSuperData {
     char options[MINIOS_FS_MOUNT_OPTIONS_BYTES]{};
+    lib::ScopedOwner<mm::HugeSubpool, mm::buddy::put_hugetlb_subpool> subpool{nullptr};
     lib::Atomic<u32> inodes_used{0};
     lib::Atomic<u64> pages_used{0};
     u32 max_inodes = 0;
@@ -90,6 +91,8 @@ bool describe_options(Superblock& sb, TmpfsSuperData& data, const TmpfsMountConf
     constexpr char MINIOS_FS_TMPFS_GID_FORMAT[] = ",gid=%u";
     constexpr char MINIOS_FS_TMPFS_PAGES_FORMAT[] = ",nr_blocks=%lu";
     constexpr char MINIOS_FS_TMPFS_INODES_FORMAT[] = ",nr_inodes=%u";
+    constexpr char MINIOS_FS_HUGETLB_MAX_SIZE_FORMAT[] = ",size=%lu";
+    constexpr char MINIOS_FS_HUGETLB_MIN_SIZE_FORMAT[] = ",min_size=%lu";
     constexpr char MINIOS_FS_TMPFS_POLICIES_FORMAT[] = "%s%s%s%s";
     constexpr char MINIOS_FS_TMPFS_NO_OPTION[] = "";
     constexpr char MINIOS_FS_TMPFS_NO_SWAP_OPTION[] = ",noswap";
@@ -111,6 +114,14 @@ bool describe_options(Superblock& sb, TmpfsSuperData& data, const TmpfsMountConf
     if (config.max_inodes) {
         used +=
             lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_INODES_FORMAT, config.max_inodes);
+    }
+    if (config.max_huge_pages != UINT64_MAX) {
+        const auto bytes = config.max_huge_pages * mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+        used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_HUGETLB_MAX_SIZE_FORMAT, bytes);
+    }
+    if (config.min_huge_pages != UINT64_MAX) {
+        const auto bytes = config.min_huge_pages * mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+        used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_HUGETLB_MIN_SIZE_FORMAT, bytes);
     }
     const auto huge = static_cast<usize>(config.huge_policy);
     const auto mpol = static_cast<usize>(config.mpol_policy);
@@ -137,7 +148,7 @@ bool tmpfs_usage(const Superblock& sb, FilesystemUsage& usage) {
     }
     // A concurrent over-quota charge can be visible until it rolls back.
     // Clamp at zero instead of reporting a wrapped free count.
-    const auto pages = data.pages_used.load();
+    const auto pages = data.subpool ? mm::buddy::hugetlb_subpool_used(*data.subpool) : data.pages_used.load();
     const auto files = data.inodes_used.load();
     usage.blocks = data.max_pages;
     usage.free_blocks = pages < data.max_pages ? data.max_pages - pages : 0;
@@ -450,7 +461,8 @@ Inode* make_tmp_inode(Superblock* sb, InodeType type) {
     const auto huge = sb && !strcmp(sb->fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE);
     if (huge && type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
         auto* const data = static_cast<TmpInodeData*>(ino->fs_priv);
-        if (!data->huge_file.create(0)) {
+        const auto& super = *static_cast<const TmpfsSuperData*>(sb->fs_priv);
+        if (!data->huge_file.create(0, super.subpool.get())) {
             delete data;
             delete ino;
             return nullptr;
@@ -1370,8 +1382,17 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
     constexpr char MINIOS_FS_TMPFS_RAMFS_TYPE[] = "ramfs";
     sb->magic =
         !strcmp(fs_type, MINIOS_FS_TMPFS_RAMFS_TYPE) ? MINIOS_FS_RAMFS_SUPER_MAGIC : MINIOS_FS_TMPFS_SUPER_MAGIC;
-    if (!strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
+    if (config && !strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
         sb->magic = MINIOS_FS_HUGETLBFS_SUPER_MAGIC;
+        if (config->max_huge_pages != UINT64_MAX || config->min_huge_pages != UINT64_MAX) {
+            const auto minimum = config->min_huge_pages == UINT64_MAX ? 0 : config->min_huge_pages;
+            super_data->subpool.reset(mm::buddy::create_hugetlb_subpool(config->max_huge_pages, minimum));
+            if (!super_data->subpool) {
+                delete super_data;
+                return nullptr;
+            }
+            super_data->max_pages = config->max_huge_pages == UINT64_MAX ? 0 : config->max_huge_pages;
+        }
     }
     if (config && !describe_options(*sb, *super_data, *config)) {
         delete super_data;

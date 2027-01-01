@@ -7,6 +7,7 @@ namespace proc {
 struct Cgroup;
 }
 namespace mm {
+struct HugeSubpool;
 // 按位记录物理页用途。只有空闲块头带有 FREE 标志。
 constexpr u8 MINIOS_MM_PAGE_FREE_MASK = 1U << 0;
 constexpr u8 MINIOS_MM_PAGE_RESERVED_MASK = 1U << 1;
@@ -51,6 +52,9 @@ struct Page {
     union {
         SlabMetadata slab{};
         HugeTlbMetadata hugetlb;
+        // Only the first tail descriptor of an explicit huge page uses
+        // this member. The head is already full with cgroup metadata.
+        HugeSubpool* subpool;
     };
 
     bool is_hugetlb() const {

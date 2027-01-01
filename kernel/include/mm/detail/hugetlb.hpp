@@ -8,6 +8,7 @@ struct Inode;
 }
 
 namespace mm {
+struct HugeSubpool;
 struct MmStruct;
 struct VmArea;
 
@@ -23,7 +24,8 @@ public:
     SharedHugeRef(const SharedHugeRef& other);
     SharedHugeRef& operator=(const SharedHugeRef& other);
     ~SharedHugeRef();
-    [[nodiscard]] bool create(u64 size_bytes = UINT64_MAX);
+    // Named objects retain their optional mount quota through last release.
+    [[nodiscard]] bool create(u64 size_bytes = UINT64_MAX, HugeSubpool* pool = nullptr);
     [[nodiscard]] SharedHugeObject* get() const { return this->object_; }
     // Named objects only. Reads copy at most length bytes into kernel
     // storage. Resize requires an aligned size and the inode mutation lock.
@@ -44,7 +46,9 @@ public:
     HugeReservations(const HugeReservations&) = delete;
     HugeReservations& operator=(const HugeReservations&) = delete;
     ~HugeReservations();
-    [[nodiscard]] bool prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* shared);
+    // Both private and shared file mappings draw from the backing pool.
+    // Only shared aliases may reuse existing slots at the same file offset.
+    [[nodiscard]] bool prepare(MmStruct& space, vaddr_t start, vaddr_t end, SharedHugeObject* backing, bool shared);
     void commit(MmStruct& space, SharedHugeObject* shared);
 
 private:

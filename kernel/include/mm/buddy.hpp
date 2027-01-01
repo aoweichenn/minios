@@ -59,11 +59,21 @@ paddr_t page_to_pa(const Page* page);
 u32 get_page(paddr_t pa);
 u32 put_page(paddr_t pa);
 u32 put_huge_page(paddr_t pa);
+// Mount-owned HugeTLB quota. Creation allocates a descriptor and reserves
+// minimum blocks atomically, or returns null without retaining any blocks.
+// UINT64_MAX means no maximum. All counts are in huge pages. Retain and
+// usage require a live reference, run in O(1), and never allocate. Last put
+// returns the unused minimum to the global pool in O(minimum).
+[[nodiscard]] HugeSubpool* create_hugetlb_subpool(u64 maximum, u64 minimum);
+[[nodiscard]] HugeSubpool* retain_hugetlb_subpool(HugeSubpool* pool);
+void put_hugetlb_subpool(HugeSubpool* pool);
+[[nodiscard]] u64 hugetlb_subpool_used(const HugeSubpool& pool);
 // Explicit 2 MiB blocks only. Under the buddy lock, borrow an idle block
 // or grow within the surplus budget. Null on exhaustion. Caller installs
 // charge metadata before publication and zeroes before mapping. Mark each
 // newly resident block once; the last put_huge_page returns it to the pool.
-[[nodiscard]] Page* take_hugetlb();
+// An optional mount pool is pinned by the block until its last put.
+[[nodiscard]] Page* take_hugetlb(HugeSubpool* pool = nullptr);
 void mark_hugetlb_resident();
 // Resize at most MINIOS_MM_HUGETLB_POOL_LIMIT blocks. Invalid counts leave
 // the pool unchanged. Growth stops at physical exhaustion; read back the

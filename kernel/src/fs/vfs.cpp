@@ -5059,12 +5059,47 @@ bool parse_tmpfs_mpol_policy(const char* value, usize length, TmpfsMpolPolicy& p
     return false;
 }
 
+bool parse_hugetlb_option(const char* key, usize key_bytes, const char* value, usize length, u64 persistent,
+                          TmpfsMountConfig& config) {
+    constexpr char MINIOS_FS_HUGETLB_PAGE_SIZE_KEY[] = "pagesize";
+    constexpr char MINIOS_FS_HUGETLB_MAX_SIZE_KEY[] = "size";
+    constexpr char MINIOS_FS_HUGETLB_MIN_SIZE_KEY[] = "min_size";
+    constexpr auto MINIOS_FS_HUGETLB_BLOCK_BYTES = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    u64 parsed = 0;
+    bool percent = false;
+    if (!parse_tmpfs_number(value, length, parsed, percent)) {
+        return false;
+    }
+    if (tmpfs_option_key(key, key_bytes, MINIOS_FS_HUGETLB_PAGE_SIZE_KEY)) {
+        return !percent && parsed == MINIOS_FS_HUGETLB_BLOCK_BYTES;
+    }
+    auto pages = parsed / MINIOS_FS_HUGETLB_BLOCK_BYTES;
+    if (percent) {
+        if (persistent && parsed > UINT64_MAX / persistent) {
+            return false;
+        }
+        pages = parsed * persistent / MINIOS_FS_TMPFS_SIZE_PERCENT_DIVISOR;
+        if (pages > UINT64_MAX / MINIOS_FS_HUGETLB_BLOCK_BYTES) {
+            return false;
+        }
+    }
+    if (tmpfs_option_key(key, key_bytes, MINIOS_FS_HUGETLB_MAX_SIZE_KEY)) {
+        config.max_huge_pages = pages;
+        return true;
+    }
+    if (tmpfs_option_key(key, key_bytes, MINIOS_FS_HUGETLB_MIN_SIZE_KEY)) {
+        config.min_huge_pages = pages;
+        return true;
+    }
+    return false;
+}
+
 bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool allow_uid_gid) {
     if (!data || !data[0]) {
         return true;
     }
     const auto hugetlb = !strcmp(config.fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE);
-    constexpr char MINIOS_FS_HUGETLB_PAGE_SIZE_KEY[] = "pagesize";
+    const auto persistent = hugetlb ? mm::buddy::hugetlb_pool().persistent : 0;
     const char* cursor = data;
     while (*cursor) {
         const char* end = cursor;
@@ -5142,15 +5177,8 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             }
             config.max_inodes = static_cast<u32>(inodes);
         } else if (hugetlb) {
-            if (!tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, MINIOS_FS_HUGETLB_PAGE_SIZE_KEY)) {
-                return false;
-            }
-            u64 bytes = 0;
-            bool percent = false;
-            if (!parse_tmpfs_number(value, value_length, bytes, percent) || percent) {
-                return false;
-            }
-            if (bytes != mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES) {
+            if (!parse_hugetlb_option(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, value, value_length, persistent,
+                                      config)) {
                 return false;
             }
         } else if (tmpfs_option_key(cursor, MINIOS_FS_CGROUP2_OPTION_KEY_LENGTH, "nr_blocks")) {
@@ -5191,7 +5219,7 @@ bool parse_tmpfs_mount_options(const char* data, TmpfsMountConfig& config, bool 
             }
         }
     }
-    return true;
+    return config.min_huge_pages == UINT64_MAX || config.min_huge_pages <= config.max_huge_pages;
 }
 
 FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, const char* data) {

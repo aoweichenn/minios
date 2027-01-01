@@ -852,6 +852,55 @@ struct IpcIdentifiers {
     IpcIdentifiers& operator=(const IpcIdentifiers&) = delete;
 };
 
+bool shm_mapping_lifetime() {
+    constexpr auto MINIOS_LAB_SYSVIPC_LIFETIME_MODE = IPC_CREAT | 0600;
+    constexpr auto MINIOS_LAB_SYSVIPC_LIFETIME_PAGE_BYTES = MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES;
+    IpcIdentifiers ids;
+    ids.segment = shmget(IPC_PRIVATE, 1, MINIOS_LAB_SYSVIPC_LIFETIME_MODE);
+    if (ids.segment < 0) {
+        return false;
+    }
+    auto* const base = static_cast<uint_least8_t*>(shmat(ids.segment, nullptr, 0));
+    if (base == MAP_FAILED) {
+        return false;
+    }
+    *base = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    enum class Action { kDetach, kUnmap, kExit };
+    constexpr Action MINIOS_LAB_SYSVIPC_LIFETIME_ACTIONS[] = {Action::kDetach, Action::kUnmap, Action::kExit};
+    for (const auto action : MINIOS_LAB_SYSVIPC_LIFETIME_ACTIONS) {
+        const auto child = fork();
+        if (!child) {
+            if (syscall(SYS_unshare, MINIOS_LAB_SYSVIPC_CLONE_NEWIPC_FLAG) || *base != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+                _exit(1);
+            }
+            if (action == Action::kDetach && shmdt(base)) {
+                _exit(1);
+            }
+            if (action == Action::kUnmap && munmap(base, MINIOS_LAB_SYSVIPC_LIFETIME_PAGE_BYTES)) {
+                _exit(1);
+            }
+            _exit(0);
+        }
+        shmid_ds status{};
+        if (!wait_ipc_worker(child) || shmctl(ids.segment, IPC_STAT, &status)) {
+            return false;
+        }
+        if (status.shm_nattch != 1 || status.shm_lpid != child) {
+            return false;
+        }
+    }
+    if (shmctl(ids.segment, IPC_RMID, nullptr)) {
+        return false;
+    }
+    const auto removed = ids.segment;
+    ids.segment = -1;
+    if (munmap(base, MINIOS_LAB_SYSVIPC_LIFETIME_PAGE_BYTES)) {
+        return false;
+    }
+    shmid_ds status{};
+    return is_error(shmctl(removed, IPC_STAT, &status), EINVAL);
+}
+
 bool shm_detach_fragments() {
     constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_PAGE_BYTES = MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES;
     constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_PAGES = 5;
@@ -1442,6 +1491,10 @@ int32_t run_tests() {
     if (!shm_detach_fragments()) {
         constexpr auto MINIOS_LAB_SYSVIPC_FRAGMENT_ERROR = 655;
         return MINIOS_LAB_SYSVIPC_FRAGMENT_ERROR;
+    }
+    if (!shm_mapping_lifetime()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_LIFETIME_ERROR = 656;
+        return MINIOS_LAB_SYSVIPC_LIFETIME_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

@@ -22,6 +22,7 @@
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/calls.hpp>
+#include <proc/ipc.hpp>
 #include <sched/sched.hpp>
 #include <sched/task.hpp>
 #include <tests/boot.hpp>
@@ -125,6 +126,42 @@ static void test_tmpfs_limits() {
     close(file);
     KASSERT(unlink(MINIOS_FS_TEST_FILE_PATH), "删除临时文件失败");
     lib::kprintf("[limits] tmpfs sparse 1 GiB + sync: PASS\n");
+}
+
+static void test_shm_mapping_lifetime() {
+    constexpr usize MINIOS_FS_TEST_SHM_MAPPING_PAGES = 3;
+    constexpr usize MINIOS_FS_TEST_SHM_MAPPING_BYTES = MINIOS_FS_TEST_SHM_MAPPING_PAGES * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    constexpr u32 MINIOS_FS_TEST_SHM_MAPPING_RW = mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK;
+    lib::ScopedOwner<proc::IpcNamespace, proc::ipc::put> ns(proc::ipc::clone(nullptr, nullptr));
+    lib::ScopedOwner<mm::MmStruct, mm::mm_put> space(mm::mm_create());
+    KASSERT(ns && space, "shared memory lifetime setup");
+    auto& slot = ns->shm_segments[0];
+    slot.file = open_temporary();
+    KASSERT(slot.file, "missing shared memory file");
+    slot.used = true;
+    slot.owner = ns.get();
+    slot.file->inode->size = MINIOS_FS_TEST_SHM_MAPPING_BYTES;
+    slot.file->inode->shm_segment = true;
+    slot.file->inode->shm_owner = &slot;
+    slot.pending_attaches = 1;
+    slot.removed = true;
+    KASSERT(!slot.retire_locked(), "retired a pending attachment");
+    const auto base = mm::mm_mmap_file(space.get(), slot.file, 0, MINIOS_FS_TEST_SHM_MAPPING_BYTES,
+                                       MINIOS_FS_TEST_SHM_MAPPING_RW, true);
+    slot.pending_attaches = 0;
+    KASSERT(base && slot.attachments == 1, "missing initial attachment");
+    const auto middle = base + mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(mm::mm_mprotect(space.get(), middle, mm::MINIOS_MM_PAGE_SIZE_BYTES, mm::MINIOS_MM_VMA_READ_MASK),
+            "split shared memory");
+    KASSERT(slot.attachments == MINIOS_FS_TEST_SHM_MAPPING_PAGES, "missing split attachments");
+    KASSERT(mm::mm_mprotect(space.get(), middle, mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_FS_TEST_SHM_MAPPING_RW),
+            "merge shared memory");
+    KASSERT(slot.attachments == 1, "unbalanced merge");
+    space->live_processes.fetch_add(1);
+    mm::mm_leave_process(*space);
+    KASSERT(slot.used && slot.attachments == 1, "shared mm detached too early");
+    mm::mm_leave_process(*space);
+    KASSERT(!slot.used && ns->refs.load() == 1, "final detach retained the slot or namespace");
 }
 
 static void test_shm_resident_pages() {
@@ -2425,6 +2462,7 @@ void check_filesystems() {
     test_minifs_verity_persistence();
     test_tmpfs_limits();
     test_shm_resident_pages();
+    test_shm_mapping_lifetime();
     test_shm_reclaim_lock();
     test_shm_lock_during_writeback();
     test_vfs_limits();

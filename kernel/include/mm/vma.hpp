@@ -125,6 +125,9 @@ struct MappingStats {
 struct MmStruct {
     // 多个非线程进程可通过 CLONE_VM 共享地址空间，最后一个引用释放页表。
     lib::Atomic<u32> refs{1};
+    // Live thread groups sharing this mm. Temporary procfs references and
+    // zombies keep the page table alive but do not own IPC attachments.
+    lib::Atomic<u32> live_processes{1};
     sync::IrqSpinLock lock;
     sv39::PageTable* page_table = nullptr;
     lib::ListHead vmas{};
@@ -275,13 +278,14 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // 检查范围是否与现有 VMA 重叠或完全被 VMA 覆盖；用于 Linux mmap/msync 参数校验。
 [[nodiscard]] bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length);
 [[nodiscard]] bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length);
-// 统计指定 inode 在所有地址空间中的共享文件映射数量，用于 SysV shm_nattch。
-[[nodiscard]] usize mm_count_shared_mappings(const fs::Inode* inode);
 // Detach all surviving System V fragments with the original base start.
 // Under the address space lock, scan VMAs once and unmap matching leaves
-// without allocation. On success the caller owns an inode reference; on
-// failure the output is null and all mappings are intact.
-[[nodiscard]] bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode);
+// without allocation. On failure all mappings are intact. Final file and
+// namespace releases occur outside that lock.
+[[nodiscard]] bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start);
+// Called once per departing thread group at exit or exec, before dropping
+// its mm reference. Last owner detaches all System V VMAs in one pass.
+void mm_leave_process(MmStruct& space);
 
 constexpr u32 MINIOS_MM_PAGE_FAULT_SIGBUS = 7;
 constexpr u32 MINIOS_MM_PAGE_FAULT_SIGSEGV = 11;

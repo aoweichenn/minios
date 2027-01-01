@@ -2434,10 +2434,7 @@ struct SysvipcView {
             if (!segment.used) {
                 continue;
             }
-            const auto attached = segment.attachment_count();
-            if (segment.removed && !attached) {
-                continue;
-            }
+            const auto attached = segment.attachments;
             this->append(MINIOS_FS_PROCFS_SYSVIPC_SHM_FORMAT, segment.key, segment.id, segment.status_mode(),
                          segment.size, segment.cpid.visible(this->pid.get()), segment.lpid.visible(this->pid.get()),
                          attached, this->uid(segment.uid), this->gid(segment.gid), this->uid(segment.cuid),

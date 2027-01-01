@@ -10,6 +10,7 @@ namespace fs {
 struct File;
 }
 namespace proc {
+struct IpcNamespace;
 namespace userns {
 struct UserNamespace;
 }
@@ -90,13 +91,23 @@ struct IpcShmSegment {
     sched::JobId cpid{};
     sched::JobId lpid{};
     u32 pending_attaches = 0;  // Pins the slot while shmat drops the namespace lock.
+    IpcNamespace* owner = nullptr;
+    usize attachments = 0;
     fs::File* file = nullptr;
 
     // Borrow the segment under its IPC namespace lock. The status flags
     // are shared by shmctl and procfs and do not change permission checks.
     [[nodiscard]] u32 status_mode() const;
-    // No allocation. Counts shared VMAs in the address space registry.
-    [[nodiscard]] usize attachment_count() const;
+    // With the namespace lock held, retire a removed slot once the last
+    // attachment and pending request are gone. Caller closes the result
+    // after unlocking. No allocation, O(1).
+    [[nodiscard]] fs::File* retire_locked();
+    // Each published VMA holds one reference to the original namespace.
+    // Open under a pending shmat or another VMA. Close after unlinking,
+    // outside the address space lock unless another VMA is guaranteed live.
+    // Both take the IPC lock. Final close may destroy the bounded namespace.
+    void open_mapping();
+    void close_mapping(bool record_detach);
     // No allocation or I/O. Scans the segment's bounded tmpfs offsets.
     [[nodiscard]] usize resident_pages() const;
 };

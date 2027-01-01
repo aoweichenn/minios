@@ -22,6 +22,7 @@ struct MountNamespace;
 struct PidNamespace;
 struct UtsNamespace;
 struct IpcNamespace;
+struct IpcShmSegment;
 struct NetworkNamespace;
 struct TimeNamespace;
 struct CgroupNamespace;
@@ -342,6 +343,9 @@ struct Inode {
     bool anonymous = false;
     // 仅由 System V 共享内存段持有并映射的无名 tmpfs inode，用于 shmdt 识别。
     bool shm_segment = false;
+    // Only an in-flight attachment or a live System V VMA may follow this
+    // back-reference. Each pins the segment slot in its original namespace.
+    proc::IpcShmSegment* shm_owner = nullptr;
     // Writers hold the IPC namespace and page cache locks in that order.
     // Status and reclaim readers hold the corresponding one of those locks.
     bool shm_locked = false;

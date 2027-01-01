@@ -15,6 +15,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <proc/ipc.hpp>
 
 namespace mm {
 void MappingStats::change_range(u32 flags, usize bytes, bool added) {
@@ -86,6 +87,44 @@ namespace {
 
 sync::IrqSpinLock g_spaces_lock;
 lib::ListHead g_spaces;
+
+void open_shm_mapping(const VmArea& area) {
+    const auto* const inode = area.vm_inode.get();
+    if (inode && inode->shm_owner) {
+        inode->shm_owner->open_mapping();
+    }
+}
+
+void close_shm_mapping(const VmArea& area, bool record_detach) {
+    const auto* const inode = area.vm_inode.get();
+    if (inode && inode->shm_owner) {
+        inode->shm_owner->close_mapping(record_detach);
+    }
+}
+
+// Last close can destroy a tmpfs inode and revisit the address space
+// registry. Use removed VMA links to defer that work past the mm lock.
+class RetiredMappings {
+public:
+    RetiredMappings() = default;
+    RetiredMappings(const RetiredMappings&) = delete;
+    RetiredMappings& operator=(const RetiredMappings&) = delete;
+    ~RetiredMappings() {
+        while (auto* const link = this->areas_.pop_front()) {
+            auto* const area = lib::container_of(link, &VmArea::link);
+            close_shm_mapping(*area, true);
+            delete area;
+        }
+    }
+    void remove_locked(MmStruct& mm, VmArea& area) {
+        mm.mappings.change_range(area.flags, area.end - area.start, false);
+        area.link.unlink();
+        this->areas_.push_back(&area.link);
+    }
+
+private:
+    lib::ListHead areas_{};
+};
 
 inline u64 align_up_page(u64 v) {
     return (v + mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL) & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1ULL);
@@ -209,6 +248,8 @@ void mm_destroy(MmStruct* mm) {
     while (!mm->vmas.empty()) {
         lib::ListHead* node = mm->vmas.pop_front();
         VmArea* vma = lib::container_of(node, &VmArea::link);
+        // A failed fork can leave a partially cloned, unpublished space.
+        close_shm_mapping(*vma, false);
         delete vma;
     }
     if (mm->page_table) {
@@ -297,6 +338,7 @@ MmStruct* mm_clone_cow(MmStruct* src) {
             memcpy(dvma->anon_name, svma->anon_name, sizeof(dvma->anon_name));
             dvma->link.init();
             dst->vmas.push_back(&dvma->link);
+            open_shm_mapping(*dvma);
         }
 
         sync::IrqLockGuard child_guard(dst->lock);
@@ -383,6 +425,7 @@ void merge_neighbors(MmStruct* mm) {
         if (mergeable(*left, *right)) {
             left->end = right->end;
             right->link.unlink();
+            close_shm_mapping(*right, true);
             delete right;
         } else {
             cur = cur->next;
@@ -626,6 +669,7 @@ vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t
     node->start = start;
     node->end = start + bytes;
     pos->push_back(&node->link);
+    open_shm_mapping(*node);
     mm->mappings.change_range(node->flags, bytes, true);
 #ifdef MINIOS_MM_VMA_RB_TREE_ENABLED
     const auto index_active = !mm->vma_index.empty();
@@ -638,6 +682,7 @@ vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t
         if (mergeable(*left, *node)) {
             left->end = node->end;
             node->link.unlink();
+            close_shm_mapping(*node, true);
             delete node;
             joined = left;
             inserted = false;
@@ -656,6 +701,7 @@ vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t
 #endif
             joined->end = right->end;
             right->link.unlink();
+            close_shm_mapping(*right, true);
             delete right;
         }
     }
@@ -672,7 +718,7 @@ vaddr_t link_area_locked(MmStruct* mm, lib::ListHead* pos, VmArea* node, vaddr_t
     return start;
 }
 
-bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end);
+bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end, RetiredMappings& retired);
 
 vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, usize alignment, bool fixed = false,
                  bool no_replace = false) {
@@ -697,6 +743,7 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
         }
     }
     const auto bytes = (length + alignment - 1) & ~(alignment - 1);
+    RetiredMappings retired;
     sync::IrqLockGuard guard(mm->lock);
     if (fixed) {
         if (no_replace || bytes > MINIOS_MM_VMA_MAP_END - hint) {
@@ -704,7 +751,7 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
         }
         // Reserve the replacement before splitting or removing the old VMAs.
         lib::ScopedOwner<VmArea> node(new VmArea(area));
-        if (!node || !erase_locked(mm, hint, hint + bytes)) {
+        if (!node || !erase_locked(mm, hint, hint + bytes, retired)) {
             return 0;
         }
         return link_area_locked(mm, insertion_position(mm, hint), node.release(), hint, bytes);
@@ -801,6 +848,7 @@ void split_area(VmArea* left, vaddr_t boundary, VmArea* right) {
     }
     left->end = boundary;
     left->link.push_front(&right->link);
+    open_shm_mapping(*right);
 }
 
 bool prepare_boundaries(MmStruct* mm, vaddr_t start, vaddr_t end) {
@@ -846,13 +894,7 @@ bool isolate_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
     return true;
 }
 
-void remove_area_locked(MmStruct& mm, VmArea* area) {
-    mm.mappings.change_range(area->flags, area->end - area->start, false);
-    area->link.unlink();
-    delete area;
-}
-
-bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
+bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end, RetiredMappings& retired) {
     if (!isolate_locked(mm, start, end)) {
         return false;
     }
@@ -865,7 +907,7 @@ bool erase_locked(MmStruct* mm, vaddr_t start, vaddr_t end) {
         auto* const vma = area_of(cur);
         cur = cur->next;
         if (vma->start >= start && vma->end <= end) {
-            remove_area_locked(*mm, vma);
+            retired.remove_locked(*mm, *vma);
         }
     }
     return true;
@@ -1117,8 +1159,9 @@ bool mm_munmap(MmStruct* mm, vaddr_t start, usize length) {
     if (!mm || !valid_range(start, length)) {
         return false;
     }
+    RetiredMappings retired;
     sync::IrqLockGuard guard(mm->lock);
-    return erase_locked(mm, start, align_up_page(start + length));
+    return erase_locked(mm, start, align_up_page(start + length), retired);
 }
 
 bool mm_madvise_dontneed(MmStruct* mm, vaddr_t start, usize length) {
@@ -1219,37 +1262,11 @@ bool mm_range_overlaps(MmStruct* mm, vaddr_t start, usize length) {
     return false;
 }
 
-usize mm_count_shared_mappings(const fs::Inode* inode) {
-    if (!inode) {
-        return 0;
-    }
-    usize count = 0;
-    sync::IrqLockGuard registry(g_spaces_lock);
-    for (auto* link = g_spaces.next; link != &g_spaces; link = link->next) {
-        auto* const space = lib::container_of(link, &MmStruct::registry_link);
-        sync::IrqLockGuard guard(space->lock);
-        for (auto* cur = space->vmas.next; cur != &space->vmas; cur = cur->next) {
-            const auto* const area = area_of(cur);
-            if (!(area->flags & MINIOS_MM_VMA_FILE_MASK)) {
-                continue;
-            }
-            if (!(area->flags & MINIOS_MM_VMA_SHARED_MASK)) {
-                continue;
-            }
-            if (area->vm_inode.get() == inode) {
-                ++count;
-            }
-        }
-    }
-    return count;
-}
-
-bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_inode) {
-    detached_inode = nullptr;
-    if (!mm || !valid_range(start, MINIOS_MM_PAGE_SIZE_BYTES)) {
-        return false;
-    }
-    constexpr u32 MINIOS_MM_VMA_SHM_FILE_FLAGS = MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_SHARED_MASK;
+namespace {
+// Zero is outside user space and selects all attachments on exit or exec.
+bool detach_shm(MmStruct* mm, vaddr_t start) {
+    RetiredMappings retired;
+    const fs::Inode* detached_inode = nullptr;
     sync::IrqLockGuard guard(mm->lock);
     // A surviving fragment can identify its original base even if the first
     // page has been unmapped. Never span holes, aliases or a replacement VMA.
@@ -1257,27 +1274,41 @@ bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start, fs::Inode*& detached_ino
     while (cur != &mm->vmas) {
         auto* const area = area_of(cur);
         cur = cur->next;
-        if (area->start < start || (area->flags & MINIOS_MM_VMA_SHM_FILE_FLAGS) != MINIOS_MM_VMA_SHM_FILE_FLAGS) {
+        const auto* const inode = area->vm_inode.get();
+        if (!inode || !inode->shm_owner) {
             continue;
         }
-        if (area->vm_pgoff != ((area->start - start) >> MINIOS_MM_PAGE_OFFSET_BITS)) {
-            continue;
-        }
-        auto* const inode = area->vm_inode.get();
-        if (!inode || !inode->shm_segment) {
+        const auto matches =
+            area->start >= start && area->vm_pgoff == ((area->start - start) >> MINIOS_MM_PAGE_OFFSET_BITS);
+        if (start && !matches) {
             continue;
         }
         if (!detached_inode) {
-            fs::inode_get_ref(inode);
             detached_inode = inode;
             clear_index(*mm);
         }
-        if (inode == detached_inode) {
+        if (!start || inode == detached_inode) {
             unmap_range_locked(mm, area->start, area->end, area);
-            remove_area_locked(*mm, area);
+            retired.remove_locked(*mm, *area);
         }
     }
     return detached_inode != nullptr;
+}
+}  // namespace
+
+bool mm_detach_shm_mapping(MmStruct* mm, vaddr_t start) {
+    if (!mm || !valid_range(start, MINIOS_MM_PAGE_SIZE_BYTES)) {
+        return false;
+    }
+    return detach_shm(mm, start);
+}
+
+void mm_leave_process(MmStruct& space) {
+    const auto previous = space.live_processes.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+    KASSERT(previous, "address space owner underflow");
+    if (previous == 1) {
+        (void)detach_shm(&space, 0);
+    }
 }
 
 bool mm_range_mapped(MmStruct* mm, vaddr_t start, usize length) {
@@ -1411,6 +1442,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     const auto bytes = align_down_mega(request.length + MINIOS_MM_VMA_HUGETLB_BYTES - 1);
+    RetiredMappings retired;
     sync::IrqLockGuard guard(space.lock);
     const auto selected = huge_address_locked(space, request, bytes);
     if (selected < 0) {
@@ -1456,7 +1488,7 @@ i64 mm_mmap_hugetlb(MmStruct& space, const HugeMapRequest& request) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     if (request.placement == HugePlacement::MINIOS_MM_HUGETLB_PLACEMENT_REPLACE &&
-        !erase_locked(&space, start, start + bytes)) {
+        !erase_locked(&space, start, start + bytes, retired)) {
         return MINIOS_MM_HUGETLB_MAP_NO_MEMORY;
     }
     auto* const pos = insertion_position(&space, start);
@@ -1551,6 +1583,7 @@ vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
     if (!mm) {
         return 0;
     }
+    RetiredMappings retired;
     sync::IrqLockGuard guard(mm->lock);
     if (new_brk < mm->brk_start || new_brk >= MINIOS_MM_VMA_MAP_END) {
         return mm->brk;
@@ -1564,7 +1597,7 @@ vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
             return mm->brk;
         }
     } else if (new_end < old_end) {
-        if (!erase_locked(mm, new_end, old_end)) {
+        if (!erase_locked(mm, new_end, old_end, retired)) {
             return mm->brk;
         }
     }

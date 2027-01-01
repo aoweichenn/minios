@@ -1265,6 +1265,9 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 parent->members.push_back(&child->member_link);
             } else {
                 auto& process = *child->process;
+                if (options.share_vm) {
+                    child->mm->live_processes.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+                }
                 process.owner = child;
                 process.parent = actual_parent;
                 parent->job_link.push_back(&process.job_link);
@@ -2033,6 +2036,7 @@ namespace {
         auto& leader = self->group_leader();
         const auto members = leader.active_members.fetch_sub(1);
         if (members == 1) {
+            mm::mm_leave_process(*self->mm);
             proc::linux_abi::detail::release_process_locks(self->process);
             proc::linux_abi::detail::release_process_sysvipc(self->process);
             proc::linux_abi::detail::release_process_timers(self->process);

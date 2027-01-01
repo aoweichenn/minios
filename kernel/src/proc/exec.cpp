@@ -623,6 +623,7 @@ public:
                 task.process);
         }
         if (previous) {
+            mm::mm_leave_process(*previous);
             mm::mm_put(previous);
         }
     }

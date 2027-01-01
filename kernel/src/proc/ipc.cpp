@@ -1,8 +1,10 @@
+#include <arch/timer.hpp>
 #include <fs/vfs.hpp>
+#include <lib/panic.hpp>
 #include <lib/string.hpp>
-#include <mm/vma.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
+#include <sched/sched.hpp>
 
 namespace proc {
 u32 IpcShmSegment::status_mode() const {
@@ -13,8 +15,43 @@ u32 IpcShmSegment::status_mode() const {
            (locked ? MINIOS_PROC_IPC_SHM_LOCKED_MODE : 0);
 }
 
-usize IpcShmSegment::attachment_count() const {
-    return this->file && this->file->inode ? mm::mm_count_shared_mappings(this->file->inode) : 0;
+fs::File* IpcShmSegment::retire_locked() {
+    if (!this->removed || this->pending_attaches) {
+        return nullptr;
+    }
+    if (this->attachments) {
+        return nullptr;
+    }
+    auto* const retired = this->file;
+    retired->inode->shm_owner = nullptr;
+    *this = {};
+    return retired;
+}
+
+void IpcShmSegment::open_mapping() {
+    auto* const ns = this->owner;
+    ipc::get(ns);
+    sync::IrqLockGuard guard(ns->lock);
+    ++this->attachments;
+    this->atime = arch::timer::ticks() / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+    this->lpid.assign(sched::current()->group_leader());
+}
+
+void IpcShmSegment::close_mapping(bool record_detach) {
+    auto* const ns = this->owner;
+    fs::File* retired = nullptr;
+    {
+        sync::IrqLockGuard guard(ns->lock);
+        KASSERT(this->attachments, "shared memory attachment underflow");
+        --this->attachments;
+        if (record_detach) {
+            this->dtime = arch::timer::ticks() / arch::timer::MINIOS_ARCH_TIMER_TICK_HZ;
+            this->lpid.assign(sched::current()->group_leader());
+        }
+        retired = this->retire_locked();
+    }
+    fs::close(retired);
+    ipc::put(ns);
 }
 
 usize IpcShmSegment::resident_pages() const {
@@ -71,6 +108,8 @@ void put(IpcNamespace* ns) {
     auto* const owner = ns->user_ns;
     for (auto& segment : ns->shm_segments) {
         if (segment.used && segment.file) {
+            KASSERT(!segment.attachments && !segment.pending_attaches, "destroying a pinned shared segment");
+            segment.file->inode->shm_owner = nullptr;
             fs::close(segment.file);
             segment.file = nullptr;
         }

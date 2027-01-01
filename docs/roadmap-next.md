@@ -126,6 +126,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [`CLONE_INTO_CGROUP` 创建与计费](next-progress.md#clone_into_cgroup-创建与计费)已将目标组校验、PID 配额、复制地址空间的计费和失败回滚接到同一创建路径，待统一验证。
 
+[`clone3` 线程创建](next-progress.md#clone3-线程创建)支持同时取得线程 pidfd、设置 TID 和选择同一资源域下的线程化组，待统一验证。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

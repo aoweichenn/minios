@@ -13,7 +13,7 @@ namespace proc::pidfd {
 
 // Allocate an unpublished pidfd for clone. Returns one file reference or
 // null. Pass its identity to the scheduler before publishing the descriptor.
-[[nodiscard]] fs::File* create();
+[[nodiscard]] fs::File* create(bool thread);
 [[nodiscard]] bool is_pidfd(const fs::File& file);
 // Borrow the immutable binding while holding a file reference. O(1),
 // no locking or allocation. Other file types return null.

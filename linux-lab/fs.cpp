@@ -25399,14 +25399,53 @@ extern "C" [[noreturn]] void lab_clone3_thread_child_main() {
         result |= 8;
     }
     g_lab_clone3_result = result;
-    g_lab_clone3_stage = 1;
-    while (!g_lab_clone3_go) {
+    __atomic_store_n(&g_lab_clone3_stage, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_lab_clone3_go, __ATOMIC_ACQUIRE)) {
         asm volatile("" ::: "memory");
     }
     lab_raw_exit(result);
 }
 
-int32_t run_clone3_thread_checks() {
+bool cgroup_procs_has_pid(const char* path, decltype(UINT32_MAX) pid);
+
+bool watch_clone_thread(decltype(STDIN_FILENO) ep, decltype(STDIN_FILENO) fd) {
+    if (ep < 0 || fcntl(fd, F_GETFD) != FD_CLOEXEC) {
+        return false;
+    }
+    const auto flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & (O_ACCMODE | O_EXCL)) != (O_RDWR | O_EXCL)) {
+        return false;
+    }
+    epoll_event watch{};
+    watch.events = EPOLLIN;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch) || epoll_wait(ep, &watch, 1, 0)) {
+        return false;
+    }
+    return syscall(SYS_pidfd_send_signal, fd, 0, nullptr, 0) == 0;
+}
+
+bool clone_thread_gone(decltype(STDIN_FILENO) ep, decltype(STDIN_FILENO) fd) {
+    epoll_event event{};
+    for (auto attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
+        const auto ready = epoll_wait(ep, &event, 1, 0);
+        if (ready < 0) {
+            return false;
+        }
+        if (ready && (event.events & EPOLLIN)) {
+            if (syscall(SYS_pidfd_send_signal, fd, 0, nullptr, 0) == -1 && errno == ESRCH) {
+                return true;
+            }
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+int32_t run_clone3_thread_checks(bool with_pidfd = false, decltype(STDIN_FILENO) group = -1,
+                                 decltype(EINVAL) expected = 0) {
+    constexpr auto MINIOS_LAB_FS_CLONE_THREAD_BAD_PIDFD = 7;
+    constexpr auto MINIOS_LAB_FS_CLONE_THREAD_BAD_PLACEMENT = 8;
+    constexpr auto MINIOS_LAB_FS_CLONE_THREAD_BAD_EXIT = 9;
     auto* const stack = mmap(nullptr, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) {
@@ -25433,9 +25472,22 @@ int32_t run_clone3_thread_checks() {
     args.tls = MINIOS_LAB_FS_USERNS_CLONE3_TLS_VALUE;
     args.parent_tid = reinterpret_cast<uint64_t>(&parent_tid);
     args.child_tid = reinterpret_cast<uint64_t>(&child_tid);
+    auto pidfd = -1;
+    if (with_pidfd) {
+        args.flags |= MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PIDFD;
+        args.pidfd = reinterpret_cast<decltype(args.pidfd)>(&pidfd);
+    }
+    if (group >= 0) {
+        args.flags |= MINIOS_LAB_FS_USERNS_CLONE3_CLONE_INTO_CGROUP;
+        args.cgroup = static_cast<decltype(args.cgroup)>(group);
+    }
     const auto child = lab_riscv_clone3(&args, sizeof(args));
     if (child < 0) {
         (void)munmap(stack, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES);
+        const auto untouched = parent_tid == UINT32_MAX && child_tid == UINT32_MAX;
+        if (child == -expected && pidfd == -1 && untouched) {
+            return 0;
+        }
         return 2;
     }
     int32_t result = 0;
@@ -25444,12 +25496,12 @@ int32_t run_clone3_thread_checks() {
     }
     if (!result) {
         for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
-            if (g_lab_clone3_stage == 1) {
+            if (__atomic_load_n(&g_lab_clone3_stage, __ATOMIC_ACQUIRE)) {
                 break;
             }
             sched_yield();
         }
-        if (g_lab_clone3_stage != 1) {
+        if (!__atomic_load_n(&g_lab_clone3_stage, __ATOMIC_ACQUIRE)) {
             result = 5;
         } else if (child_tid != static_cast<uint32_t>(child)) {
             result = 4;
@@ -25457,22 +25509,36 @@ int32_t run_clone3_thread_checks() {
             result = 20 + g_lab_clone3_result;
         }
     }
-    if (!result) {
-        g_lab_clone3_go = 1;
-        asm volatile("" ::: "memory");
-        for (int32_t attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
-            if (child_tid == 0) {
-                break;
-            }
-            sched_yield();
-        }
-        if (child_tid != 0) {
-            result = 6;
-        } else if (g_lab_clone3_result != 0) {
-            result = 20 + g_lab_clone3_result;
+    const auto ep = with_pidfd ? epoll_create1(EPOLL_CLOEXEC) : -1;
+    if (with_pidfd && !watch_clone_thread(ep, pidfd)) {
+        result = MINIOS_LAB_FS_CLONE_THREAD_BAD_PIDFD;
+    }
+    if (group >= 0) {
+        const auto placed = cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, parent_tid);
+        if (expected || !placed) {
+            result = MINIOS_LAB_FS_CLONE_THREAD_BAD_PLACEMENT;
         }
     }
-    g_lab_clone3_go = 1;
+    __atomic_store_n(&g_lab_clone3_go, 1, __ATOMIC_RELEASE);
+    for (auto attempt = 0; attempt < MINIOS_LAB_FS_USERNS_CLONE3_WAIT_ITERATIONS; ++attempt) {
+        if (!__atomic_load_n(&child_tid, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        sched_yield();
+    }
+    if (__atomic_load_n(&child_tid, __ATOMIC_ACQUIRE)) {
+        // The worker may still use both this frame and its own stack.
+        _exit(MINIOS_LAB_FS_CLONE_THREAD_BAD_EXIT);
+    }
+    if (ep >= 0) {
+        if (!result && !clone_thread_gone(ep, pidfd)) {
+            result = MINIOS_LAB_FS_CLONE_THREAD_BAD_EXIT;
+        }
+        close(ep);
+    }
+    if (pidfd >= 0) {
+        close(pidfd);
+    }
     (void)munmap(stack, MINIOS_LAB_FS_USERNS_CLONE3_STACK_BYTES);
     return result;
 }
@@ -28346,6 +28412,11 @@ int32_t run_clone3_time_namespace() {
     const auto thread_result = run_clone3_thread_checks();
     if (thread_result != 0) {
         return 300 + thread_result;
+    }
+    const auto thread_pidfd = run_clone3_thread_checks(true);
+    if (thread_pidfd) {
+        constexpr auto MINIOS_LAB_FS_USERNS_THREAD_PIDFD_FAILURE = 350;
+        return MINIOS_LAB_FS_USERNS_THREAD_PIDFD_FAILURE + thread_pidfd;
     }
     const auto pidfd_result = run_clone3_pidfd_checks();
     if (pidfd_result != 0) {
@@ -32092,6 +32163,8 @@ int32_t run_cgroup_pid_namespace_migration() {
     return result;
 }
 
+bool rejected_clone_target(decltype(STDIN_FILENO) fd, decltype(EINVAL) expected);
+
 bool delegated_group_move(pid_t worker) {
     // The leader is outside the delegated subtree, but the specified TID
     // and destination are both inside it. Reject the whole move.
@@ -32106,7 +32179,11 @@ bool delegated_group_move(pid_t worker) {
             _exit(1);
         }
         const auto fd = open(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_PROCS, O_WRONLY);
+        const auto outside = open(MINIOS_LAB_FS_CGROUP_THREAD_ROOT, O_RDONLY | O_DIRECTORY);
         if (fd < 0 || syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG)) {
+            _exit(1);
+        }
+        if (outside < 0 || !rejected_clone_target(outside, ENOENT)) {
             _exit(1);
         }
         _exit(write(fd, text, strlen(text)) == -1 && errno == ENOENT ? 0 : 1);
@@ -32123,6 +32200,23 @@ bool delegated_group_move(pid_t worker) {
         return false;
     }
     return cgroup_procs_has_pid(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_THREADS, worker);
+}
+
+bool clone_into_threaded_groups() {
+    const auto invalid = open(MINIOS_LAB_FS_CGROUP_THREAD_INVALID, O_RDONLY | O_DIRECTORY);
+    const auto other = open(MINIOS_LAB_FS_CGROUP_THREAD_OTHER, O_RDONLY | O_DIRECTORY);
+    const auto grand = open(MINIOS_LAB_FS_CGROUP_THREAD_GRAND, O_RDONLY | O_DIRECTORY);
+    const auto bad_domain = invalid >= 0 && rejected_clone_target(invalid, EOPNOTSUPP);
+    const auto crossed = other >= 0 && !run_clone3_thread_checks(true, other, EOPNOTSUPP);
+    const auto placed = grand >= 0 && !run_clone3_thread_checks(true, grand);
+    const decltype(STDIN_FILENO) descriptors[] = {invalid, other, grand};
+    for (const auto fd : descriptors) {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    const auto rejected = bad_domain && crossed;
+    return rejected && placed;
 }
 
 int32_t run_cgroup_threaded_mode() {
@@ -32228,6 +32322,10 @@ int32_t run_cgroup_threaded_mode() {
     }
     if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE, MINIOS_LAB_FS_CGROUP_TYPE_THREADED)) {
         return 15;
+    }
+    if (running_minios() && !clone_into_threaded_groups()) {
+        constexpr auto MINIOS_LAB_FS_CGROUP_THREAD_PLACEMENT_FAILURE = 75;
+        return MINIOS_LAB_FS_CGROUP_THREAD_PLACEMENT_FAILURE;
     }
     __atomic_store_n(&g_lab_cgroup_thread_tid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_lab_cgroup_thread_stop, 0, __ATOMIC_RELEASE);

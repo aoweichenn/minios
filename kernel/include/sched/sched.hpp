@@ -48,8 +48,13 @@ struct PidRequest {
     const u32* values = nullptr;
     usize count = 0;
 };
+struct PidfdOutput {
+    PidIdentity* identity = nullptr;  // Borrowed until publication; child retains on success.
+    vaddr_t address = 0;              // Parent's prepared output word.
+    u32 descriptor = 0;               // Reserved until fork returns.
+};
 struct ForkOptions {
-    PidIdentity* pid_identity = nullptr;  // Borrowed until publication; child retains on success.
+    PidfdOutput pidfd{};
     bool same_parent = false;
     bool inherit_ptrace = false;
     bool untraced = false;
@@ -87,6 +92,9 @@ struct ThreadStart {
     vaddr_t parent_tid;
     vaddr_t child_tid;
     vaddr_t clear_tid;
+    PidfdOutput pidfd{};
+    proc::Cgroup* cgroup = nullptr;  // Optional pinned placement in the caller's domain.
+    const PidRequest* requested_pids = nullptr;
 };
 
 // 复制当前用户寄存器并共享组长资源。发布前分配任务和内核栈，失败返回负 errno。

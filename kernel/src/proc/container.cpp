@@ -3066,6 +3066,12 @@ i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool 
     return 0;
 }
 
+i64 check_child_placement(const sched::Task& parent, const sched::Task& child) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    auto* const target = child.cgroup ? child.cgroup : &g_root_cgroup;
+    return check_fork_target_locked(parent, target, child.leader != nullptr);
+}
+
 void release_clone_namespaces(CloneNamespaces& namespaces) {
     if (namespaces.pid_ns) {
         put_pid_ns(namespaces.pid_ns);

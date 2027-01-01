@@ -649,6 +649,10 @@ void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup&
 // No allocation. Takes the hierarchy lock before parent membership.
 [[nodiscard]] i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target = nullptr,
                           bool enforce_pids_limit = false);
+// Recheck an explicit placement under the task registry just before publication.
+// The child owns its reservation. Takes the hierarchy lock, walks ancestors
+// without allocation and returns 0 or negative errno. Does not change counts.
+[[nodiscard]] i64 check_child_placement(const sched::Task& parent, const sched::Task& child);
 void detach(sched::Task& task);
 
 // 一次 clone/unshare 请求中已创建但尚未交给任务的命名空间引用集合。

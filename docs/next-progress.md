@@ -88,6 +88,10 @@
 
 `userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
 
+### `clone3` 线程创建
+
+`userns` 保留原线程用例，并增加 `CLONE_THREAD | CLONE_PIDFD` 对照，检查 TID、TLS、描述符标志、信号 0、退出清零与 epoll 就绪。MiniOS 分支同时指定 `CLONE_INTO_CGROUP`，在工作线程退出前读取目标 `cgroup.threads`；覆盖跨资源域、无效域和 `nsdelegate` 拒绝。仍为 43 项对照，待统一验证。
+
 ### `CLONE_INTO_CGROUP` 创建与计费
 
 新进程直接在指定组中预留成员和 PID 额度。独立复制的地址空间按目标资源域收取初始 RSS，共享地址空间保留原归属。`cgroup_clone_placement` 检查目录 fd 0、已删除组、内部进程约束、PID 额度耗尽、RSS 限制、失败时的 pidfd 输出及计数回滚。MiniOS 分支待统一验证。

@@ -3385,8 +3385,9 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
     return 0;
 }
 
-i64 clone3_thread_call(arch::trap::TrapFrame& frame, const Clone3Arguments& args) {
-    const auto flags = args.flags;
+i64 clone3_thread_call(arch::trap::TrapFrame& frame, const Clone3Arguments& args, vaddr_t stack_top,
+                       const sched::PidfdOutput& output, Cgroup* group, const sched::PidRequest* pids) {
+    const auto flags = args.flags & ~(MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG | MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG);
     if ((flags & ~MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
@@ -3396,18 +3397,8 @@ i64 clone3_thread_call(arch::trap::TrapFrame& frame, const Clone3Arguments& args
     if (args.exit_signal != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!args.stack || !args.stack_size) {
+    if (!stack_top || stack_top % MINIOS_PROC_LINUX_CLONE_STACK_ALIGNMENT) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    const auto stack_top = args.stack + args.stack_size;
-    if (stack_top <= args.stack) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (stack_top % MINIOS_PROC_LINUX_CLONE_STACK_ALIGNMENT != 0) {
-        return MINIOS_PROC_LINUX_EINVAL_CODE;
-    }
-    if (!syscall::prepare_user_write(stack_top - 1, 1)) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     const auto parent = (flags & MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG) != 0 ? args.parent_tid : 0;
     const auto child_set = (flags & MINIOS_PROC_LINUX_CLONE_CHILD_SETTID_FLAG) != 0 ? args.child_tid : 0;
@@ -3431,6 +3422,9 @@ i64 clone3_thread_call(arch::trap::TrapFrame& frame, const Clone3Arguments& args
         .parent_tid = parent,
         .child_tid = child_set,
         .clear_tid = child_clear,
+        .pidfd = output,
+        .cgroup = group,
+        .requested_pids = pids,
     };
     return sched::spawn_user_thread(frame, start);
 }
@@ -3538,6 +3532,61 @@ u32 fork_ptrace_event(const sched::ForkOptions& options, u64 exit_signal) {
     return proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE;
 }
 
+// Keep the slot invisible until the PID binding has been published. Every
+// failure path, including failed thread setup, cancels the reservation.
+class ClonePidfd {
+public:
+    ClonePidfd() = default;
+    ClonePidfd(const ClonePidfd&) = delete;
+    ClonePidfd& operator=(const ClonePidfd&) = delete;
+    ClonePidfd(ClonePidfd&&) = delete;
+    ClonePidfd& operator=(ClonePidfd&&) = delete;
+    ~ClonePidfd() {
+        if (this->slot_ >= 0) {
+            this->table_->finish_fd(this->slot_, nullptr, false);
+        }
+    }
+
+    [[nodiscard]] i64 prepare(const sched::Task& task, vaddr_t address, bool thread) {
+        if (address % alignof(u32)) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!syscall::prepare_user_write(address, sizeof(u32))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+        if (!task.fd_table) {
+            return MINIOS_PROC_LINUX_EBADF_CODE;
+        }
+        this->file_.reset(proc::pidfd::create(thread));
+        if (!this->file_) {
+            return MINIOS_PROC_LINUX_ENOMEM_CODE;
+        }
+        this->table_ = task.fd_table;
+        this->slot_ = this->table_->reserve_fd();
+        if (this->slot_ < 0) {
+            return this->slot_;
+        }
+        this->output_ = {proc::pidfd::identity(*this->file_), address, static_cast<u32>(this->slot_)};
+        return 0;
+    }
+
+    [[nodiscard]] const sched::PidfdOutput& output() const { return this->output_; }
+
+    [[nodiscard]] i64 finish(i64 result) {
+        if (result > 0 && this->slot_ >= 0) {
+            this->table_->finish_fd(this->slot_, this->file_.release(), true);
+            this->slot_ = -1;
+        }
+        return result;
+    }
+
+private:
+    detail::FileRef file_{nullptr};
+    fs::FdTable* table_ = nullptr;
+    i32 slot_ = -1;
+    sched::PidfdOutput output_{};
+};
+
 i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address, u64 size) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
@@ -3563,6 +3612,17 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     const auto namespace_flags = effective_flags & MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK;
     const auto fork_flags = effective_flags & MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK;
     const auto thread_mode = (effective_flags & MINIOS_PROC_LINUX_CLONE_THREAD_FLAG) != 0;
+    if (cgroup_requested && size < MINIOS_PROC_LINUX_CLONE3_ARGS_BYTES) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (args.flags & MINIOS_PROC_LINUX_CLONE_DETACHED_FLAG) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    const auto writes_parent_tid = (args.flags & MINIOS_PROC_LINUX_CLONE_PARENT_SETTID_FLAG) != 0;
+    const auto shared_output = writes_parent_tid && args.pidfd == args.parent_tid;
+    if (pidfd_requested && shared_output) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
     if ((args.flags & ~(MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK | MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK |
                         MINIOS_PROC_LINUX_CLONE_THREAD_ALLOWED_MASK | MINIOS_PROC_LINUX_CLONE_PIDFD_FLAG |
                         MINIOS_PROC_LINUX_CLONE_INTO_CGROUP_FLAG | MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG |
@@ -3575,24 +3635,15 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
-    if (thread_mode) {
-        if (namespace_flags != 0 || pidfd_requested) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        if (fork_flags != 0) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        if (cgroup_requested) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        return clone3_thread_call(frame, args);
+    if (thread_mode && (namespace_flags || fork_flags)) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto non_thread_allowed = MINIOS_PROC_LINUX_CLONE3_NAMESPACE_MASK |
                                     MINIOS_PROC_LINUX_CLONE_FORK_OPTIONAL_MASK | MINIOS_PROC_LINUX_CLONE_VM_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_FILES_FLAG | MINIOS_PROC_LINUX_CLONE_FS_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG | MINIOS_PROC_LINUX_CLONE_CLEAR_SIGHAND_FLAG |
                                     MINIOS_PROC_LINUX_CLONE_IO_FLAG | MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG;
-    if ((effective_flags & ~non_thread_allowed) != 0) {
+    if (!thread_mode && (effective_flags & ~non_thread_allowed)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if ((effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0) {
@@ -3667,82 +3718,36 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
         }
         cgroup_file.reset(loaded.release());
     }
-    detail::FileRef pidfd_file(nullptr);
-    i32 pidfd_fd = -1;
+    ClonePidfd pidfd;
     if (pidfd_requested) {
-        if (!args.pidfd || args.pidfd % alignof(u32) != 0) {
-            return MINIOS_PROC_LINUX_EINVAL_CODE;
-        }
-        if (!syscall::prepare_user_write(args.pidfd, sizeof(u32))) {
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        pidfd_file.reset(proc::pidfd::create());
-        if (!pidfd_file) {
-            return MINIOS_PROC_LINUX_ENOMEM_CODE;
-        }
-        if (!task.fd_table) {
-            return MINIOS_PROC_LINUX_EBADF_CODE;
-        }
-        pidfd_fd = task.fd_table->reserve_fd();
-        if (pidfd_fd < 0) {
-            return pidfd_fd;
+        const auto error = pidfd.prepare(task, args.pidfd, thread_mode);
+        if (error) {
+            return error;
         }
     }
-    const auto finish_pidfd = [&](i64 result) -> i64 {
-        if (!pidfd_requested) {
-            return result;
-        }
-        if (result <= 0) {
-            task.fd_table->finish_fd(pidfd_fd, nullptr, false);
-            return result;
-        }
-        const auto fd_value = static_cast<u32>(pidfd_fd);
-        if (!copy_to_user(args.pidfd, &fd_value, sizeof(fd_value))) {
-            task.fd_table->finish_fd(pidfd_fd, nullptr, false);
-            return MINIOS_PROC_LINUX_EFAULT_CODE;
-        }
-        task.fd_table->finish_fd(pidfd_fd, pidfd_file.release(), true);
-        return result;
-    };
     const sched::PidRequest pid_request{requested_tids.values, requested_tids.count};
     const sched::PidRequest* const request = requested_tids.count != 0 ? &pid_request : nullptr;
-    if (effective_flags == 0) {
-        const auto validation = validate_set_tid_request(task, requested_tids, active_pid_ns);
-        if (validation) {
-            return finish_pidfd(validation);
-        }
-        auto options = clone_fork_options(fork_flags);
-        options.pid_identity = pidfd_file ? proc::pidfd::identity(*pidfd_file) : nullptr;
-        options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
-        options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
-        options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
-        options.share_sighand = (effective_flags & MINIOS_PROC_LINUX_CLONE_SIGHAND_FLAG) != 0;
-        options.share_io = (effective_flags & MINIOS_PROC_LINUX_CLONE_IO_FLAG) != 0;
-        options.share_sysvsem = (effective_flags & MINIOS_PROC_LINUX_CLONE_SYSVSEM_FLAG) != 0;
-        options.clear_sighand = clear_sighand_requested;
-        options.user_stack = user_stack;
-        const auto event = fork_ptrace_event(options, args.exit_signal);
-        const auto child = sched::fork_current_task(&frame, false, target_cgroup, request, event, options);
-        return finish_pidfd(child);
-    }
     auto& process = *task.process;
-    const auto validation = validate_namespace_creation(process, effective_flags);
+    const auto validation = validate_namespace_creation(process, namespace_flags);
     if (validation) {
-        return finish_pidfd(validation);
+        return validation;
     }
     proc::container::CloneNamespaces namespaces{};
-    const auto created = create_clone_namespaces(task, effective_flags, namespaces);
+    const auto created = create_clone_namespaces(task, namespace_flags, namespaces);
     if (created) {
-        return finish_pidfd(created);
+        return created;
     }
     auto* const target_ns = namespaces.pid_ns ? namespaces.pid_ns : active_pid_ns;
     const auto tid_validation = validate_set_tid_request(task, requested_tids, target_ns);
     if (tid_validation) {
         proc::container::release_clone_namespaces(namespaces);
-        return finish_pidfd(tid_validation);
+        return tid_validation;
+    }
+    if (thread_mode) {
+        return pidfd.finish(clone3_thread_call(frame, args, user_stack, pidfd.output(), target_cgroup, request));
     }
     auto options = clone_fork_options(fork_flags);
-    options.pid_identity = pidfd_file ? proc::pidfd::identity(*pidfd_file) : nullptr;
+    options.pidfd = pidfd.output();
     options.share_vm = (effective_flags & MINIOS_PROC_LINUX_CLONE_VM_FLAG) != 0;
     options.share_files = (effective_flags & MINIOS_PROC_LINUX_CLONE_FILES_FLAG) != 0;
     options.share_fs = (effective_flags & MINIOS_PROC_LINUX_CLONE_FS_FLAG) != 0;
@@ -3752,12 +3757,15 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     options.clear_sighand = clear_sighand_requested;
     options.user_stack = user_stack;
     const auto event = fork_ptrace_event(options, args.exit_signal);
+    if (!namespace_flags) {
+        return pidfd.finish(sched::fork_current_task(&frame, false, target_cgroup, request, event, options));
+    }
     const auto child =
         sched::fork_current_task_with_namespaces(&frame, namespaces, target_cgroup, request, event, options);
     if (child < 0) {
         proc::container::release_clone_namespaces(namespaces);
     }
-    return finish_pidfd(child);
+    return pidfd.finish(child);
 }
 
 i64 unshare_call(sched::Task& task, u64 flags) {

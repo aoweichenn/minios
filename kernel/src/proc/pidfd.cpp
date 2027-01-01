@@ -233,14 +233,18 @@ bool single_scope_flag(u64 flags) {
 
 }  // namespace
 
-fs::File* create() {
+fs::File* create(bool thread) {
     lib::ScopedOwner<PidFdState> state(new PidFdState());
     if (!state || !state->target) {
         return nullptr;
     }
+    state->thread = thread;
     auto* const file =
         fs::create_anon_file(fs::InodeType::MINIOS_FS_INODE_PIDFD_TYPE, &MINIOS_PROC_PIDFD_FILE_OPS, state.get());
     if (file) {
+        if (thread) {
+            file->flags |= fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
+        }
         (void)state.release();
     }
     return file;
@@ -268,19 +272,15 @@ i64 open_call(i32 pid, u64 flags) {
     if (!task || !task->fd_table) {
         return MINIOS_PROC_PIDFD_EBADF_CODE;
     }
-    lib::ScopedOwner<fs::File, fs::file_put> file(create());
+    lib::ScopedOwner<fs::File, fs::file_put> file(create((flags & MINIOS_PROC_PIDFD_THREAD_FLAG) != 0));
     if (!file) {
         return MINIOS_PROC_PIDFD_ENOMEM_CODE;
     }
     auto& state = *static_cast<PidFdState*>(file->priv);
-    state.thread = (flags & MINIOS_PROC_PIDFD_THREAD_FLAG) != 0;
     OpenSearch search{static_cast<u32>(pid), state};
     sched::for_each_task(scan_open, &search);
     if (search.error) {
         return search.error;
-    }
-    if (state.thread) {
-        file->flags |= fs::MINIOS_FS_OPEN_EXCLUSIVE_MASK;
     }
     if (flags & MINIOS_PROC_PIDFD_NONBLOCK_FLAG) {
         file->flags |= fs::MINIOS_FS_PIPE_NONBLOCK_MASK;

@@ -699,9 +699,15 @@ vaddr_t map_area(MmStruct* mm, const VmArea& area, vaddr_t hint, usize length, u
     const auto bytes = (length + alignment - 1) & ~(alignment - 1);
     sync::IrqLockGuard guard(mm->lock);
     if (fixed) {
-        if (!erase_locked(mm, hint, hint + bytes)) {
+        if (no_replace || bytes > MINIOS_MM_VMA_MAP_END - hint) {
             return 0;
         }
+        // Reserve the replacement before splitting or removing the old VMAs.
+        lib::ScopedOwner<VmArea> node(new VmArea(area));
+        if (!node || !erase_locked(mm, hint, hint + bytes)) {
+            return 0;
+        }
+        return link_area_locked(mm, insertion_position(mm, hint), node.release(), hint, bytes);
     }
     return insert_locked(mm, area, align_down_page(hint), bytes, alignment, MINIOS_MM_VMA_MAP_END);
 }
@@ -1308,7 +1314,10 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
         return 0;
     }
     const auto writable = ino->iops->write_page && (file->flags & fs::MINIOS_FS_OPEN_RDWR_MODE);
-    const auto readonly_shared = shared && !writable;
+    // The segment's internal file is always RDWR. SHM_RDONLY is a ceiling
+    // on this attachment, including all of its future VMA fragments.
+    const auto readonly_attach = ino->shm_segment && !(prot_flags & MINIOS_MM_VMA_WRITE_MASK);
+    const auto readonly_shared = shared && (!writable || readonly_attach);
     if (readonly_shared && (prot_flags & MINIOS_MM_VMA_WRITE_MASK)) {
         return 0;
     }
@@ -1331,6 +1340,9 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     }
     if (readonly_shared) {
         area.flags |= MINIOS_MM_VMA_READONLY_SHARED_MASK;
+    }
+    if (ino->shm_segment && !(prot_flags & MINIOS_MM_VMA_EXEC_MASK)) {
+        area.flags |= MINIOS_MM_VMA_NOEXEC_MASK;
     }
     area.vm_inode = MappedInode(file->inode);
     auto* const file_path = new char[abi::MINIOS_ABI_FILE_PATH_BYTES]();
@@ -1482,10 +1494,13 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
                 }
                 return false;
             }
-            if ((prot & MINIOS_MM_VMA_EXEC_MASK) && (area->flags & MINIOS_MM_VMA_NOEXEC_MASK)) {
-                return false;
-            }
-            if ((prot & MINIOS_MM_VMA_WRITE_MASK) && (area->flags & MINIOS_MM_VMA_READONLY_SHARED_MASK)) {
+            const auto deny_exec = (prot & MINIOS_MM_VMA_EXEC_MASK) && (area->flags & MINIOS_MM_VMA_NOEXEC_MASK);
+            const auto deny_write =
+                (prot & MINIOS_MM_VMA_WRITE_MASK) && (area->flags & MINIOS_MM_VMA_READONLY_SHARED_MASK);
+            if (deny_exec || deny_write) {
+                if (policy_denied) {
+                    *policy_denied = true;
+                }
                 return false;
             }
             covered = area->end;

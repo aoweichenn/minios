@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <sys/ipc.h>
+#include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
@@ -851,6 +852,69 @@ struct IpcIdentifiers {
     IpcIdentifiers& operator=(const IpcIdentifiers&) = delete;
 };
 
+bool shm_attach_flags() {
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_MODE = IPC_CREAT | 0700;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES = MINIOS_LAB_SYSVIPC_STATUS_SHM_BYTES;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_REPLACE = 040000;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_EXEC = 0100000;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_RW = PROT_READ | PROT_WRITE;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_PAGES = 3;
+    constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_BYTES =
+        MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES * MINIOS_LAB_SYSVIPC_ATTACH_PAGES;
+    IpcIdentifiers ids;
+    ids.segment = shmget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES, MINIOS_LAB_SYSVIPC_ATTACH_MODE);
+    if (ids.segment < 0) {
+        return false;
+    }
+    const auto rejected = [&](void* address, decltype(STDIN_FILENO) flags) {
+        return shmat(ids.segment, address, flags) == MAP_FAILED && errno == EINVAL;
+    };
+    if (!rejected(nullptr, MINIOS_LAB_SYSVIPC_ATTACH_REPLACE) ||
+        !rejected(reinterpret_cast<void*>(1), SHM_RND | MINIOS_LAB_SYSVIPC_ATTACH_REPLACE)) {
+        return false;
+    }
+    auto* const region = static_cast<uint_least8_t*>(mmap(
+        nullptr, MINIOS_LAB_SYSVIPC_ATTACH_BYTES, MINIOS_LAB_SYSVIPC_ATTACH_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (region == MAP_FAILED) {
+        return false;
+    }
+    auto* const target = region + MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES;
+    auto* const right = target + MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES;
+    *region = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    *target = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    *right = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    if (!rejected(target, 0) || !rejected(target + 1, MINIOS_LAB_SYSVIPC_ATTACH_REPLACE)) {
+        return false;
+    }
+    if (*target != MINIOS_LAB_SYSVIPC_MARKER_BYTE ||
+        shmat(ids.segment, target + 1, MINIOS_LAB_SYSVIPC_ATTACH_REPLACE | SHM_RND) != target) {
+        return false;
+    }
+    const auto neighbors_intact = *region == MINIOS_LAB_SYSVIPC_MARKER_BYTE && *right == MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    if (*target || !neighbors_intact) {
+        return false;
+    }
+    *target = MINIOS_LAB_SYSVIPC_MARKER_BYTE;
+    auto* const alias = shmat(ids.segment, nullptr, SHM_RDONLY | MINIOS_LAB_SYSVIPC_ATTACH_EXEC);
+    if (alias == MAP_FAILED || *static_cast<const uint_least8_t*>(alias) != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return false;
+    }
+    if (!is_error(mprotect(alias, MINIOS_LAB_SYSVIPC_ATTACH_PAGE_BYTES, MINIOS_LAB_SYSVIPC_ATTACH_RW), EACCES)) {
+        return false;
+    }
+    if (shmdt(alias) || shmdt(target)) {
+        return false;
+    }
+    if (shmat(ids.segment, target, SHM_RDONLY) != target || *target != MINIOS_LAB_SYSVIPC_MARKER_BYTE) {
+        return false;
+    }
+    if (shmdt(target) || munmap(region, MINIOS_LAB_SYSVIPC_ATTACH_BYTES)) {
+        return false;
+    }
+    shmid_ds status{};
+    return !shmctl(ids.segment, IPC_STAT, &status) && !status.shm_nattch;
+}
+
 struct IpcStatus {
     msqid_ds queue{};
     semid_ds set{};
@@ -1322,6 +1386,10 @@ int32_t run_tests() {
     if (!ipc_usage_statistics()) {
         constexpr auto MINIOS_LAB_SYSVIPC_USAGE_ERROR = 652;
         return MINIOS_LAB_SYSVIPC_USAGE_ERROR;
+    }
+    if (!shm_attach_flags()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_ATTACH_ERROR = 654;
+        return MINIOS_LAB_SYSVIPC_ATTACH_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

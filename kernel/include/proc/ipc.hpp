@@ -90,6 +90,7 @@ struct IpcShmSegment {
     sched::JobId cpid{};
     sched::JobId lpid{};
     bool locked = false;
+    u32 pending_attaches = 0;  // Pins the slot while shmat drops the namespace lock.
     fs::File* file = nullptr;
 
     // Borrow the segment under its IPC namespace lock. The status flags

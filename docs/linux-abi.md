@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `shmat` 指定地址和执行权限（待验证）
+
+指定地址冲突返回 `EINVAL`。`SHM_REMAP` 要求非零地址，可以与 `SHM_RND` 合用，向下对齐到 4 KiB 后为零也返回 `EINVAL`。`SHM_RDONLY | SHM_EXEC` 请求可读可执行的共享映射。MiniOS 禁止同时写和执行，单独请求 `SHM_EXEC` 返回 `EACCES`；未请求执行的附加不能通过 `mprotect` 增加执行，`SHM_RDONLY` 不能增加写权限。
+
 ### System V IPC 的用户命名空间（待验证）
 
 `IPC_STAT` 和各类 `*_STAT`、`*_STAT_ANY` 通过调用者的用户命名空间返回 `uid`、`gid`、`cuid`、`cgid`，无法映射时返回 65534。`IPC_SET` 按调用者映射解析新属主，任一编号无效返回 `EINVAL`，创建者保持不变。

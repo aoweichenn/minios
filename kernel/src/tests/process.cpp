@@ -252,6 +252,20 @@ void check_process() {
     KASSERT(space->demand_faults == 3, "expected three independent data pages");
     KASSERT(pages[0] != pages[1], "expected three independent data pages");
     KASSERT(pages[1] != pages[2], "expected three independent data pages");
+    // Replacement needs one new VMA and both descriptors for the split.
+    constexpr u32 MINIOS_PROC_TEST_REPLACE_ALLOCATIONS = 3;
+    for (u32 nth = 1; nth <= MINIOS_PROC_TEST_REPLACE_ALLOCATIONS; ++nth) {
+        sched::current()->heap_fault.remaining = nth;
+        const auto mapped =
+            mm::mm_mmap_anon(space, probes[1], mm::MINIOS_MM_PAGE_SIZE_BYTES, mm::MINIOS_MM_VMA_READ_MASK, true);
+        sched::current()->heap_fault.remaining = 0;
+        KASSERT(!mapped, "fixed mapping ignored allocation failure");
+        paddr_t preserved = 0;
+        KASSERT(mm::sv39::translate(space->page_table, probes[1], preserved) && preserved == pages[1],
+                "failed replacement lost the old translation");
+        const auto* const area = mm::mm_find_vma(space, probes[1]);
+        KASSERT(area && area->start == base && area->end == end, "failed replacement split the old mapping");
+    }
     KASSERT(pages[0] != pages[2], "expected three independent data pages");
     KASSERT(mm::mm_munmap(space, probes[1], mm::MINIOS_MM_PAGE_SIZE_BYTES), "partial munmap");
     KASSERT(!mm::do_page_fault(space, probes[1], arch::MINIOS_ARCH_EXC_LOAD_PAGE_FAULT_CODE), "hole repopulated");

@@ -54,9 +54,12 @@ constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_SETALL_COMMAND = 17;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_IPC_64_FLAG = 0x100;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_RDONLY_FLAG = 010000;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_RND_FLAG = 020000;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_REMAP_FLAG = 040000;
+constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_EXEC_FLAG = 0100000;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK = 0777;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION = 4;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION = 2;
+constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_EXEC_PERMISSION = 1;
 constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_TIMER_HZ = 100;
 constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_NS_PER_SECOND = 1000000000ULL;
 constexpr u64 MINIOS_PROC_LINUX_SYSVIPC_NS_PER_TICK =
@@ -374,7 +377,7 @@ void reap_removed_shm(IpcNamespace& ns) {
             if (!segment.used || !segment.removed) {
                 continue;
             }
-            if (!segment.file) {
+            if (!segment.file || segment.pending_attaches) {
                 continue;
             }
             if (segment.attachment_count() != 0) {
@@ -1203,65 +1206,67 @@ i64 ipc_shmat(sched::Task& task, i32 shmid, vaddr_t address, i32 flags) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_SYSVIPC_EPERM_CODE;
     }
-    const auto allowed_flags = MINIOS_PROC_LINUX_SYSVIPC_SHM_RDONLY_FLAG | MINIOS_PROC_LINUX_SYSVIPC_SHM_RND_FLAG;
-    if (flags & ~allowed_flags) {
+    constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHMAT_FLAGS =
+        MINIOS_PROC_LINUX_SYSVIPC_SHM_RDONLY_FLAG | MINIOS_PROC_LINUX_SYSVIPC_SHM_RND_FLAG |
+        MINIOS_PROC_LINUX_SYSVIPC_SHM_REMAP_FLAG | MINIOS_PROC_LINUX_SYSVIPC_SHM_EXEC_FLAG;
+    if (flags & ~MINIOS_PROC_LINUX_SYSVIPC_SHMAT_FLAGS) {
         return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
     }
     const auto readonly = (flags & MINIOS_PROC_LINUX_SYSVIPC_SHM_RDONLY_FLAG) != 0;
     const auto round_address = (flags & MINIOS_PROC_LINUX_SYSVIPC_SHM_RND_FLAG) != 0;
+    const auto replace = (flags & MINIOS_PROC_LINUX_SYSVIPC_SHM_REMAP_FLAG) != 0;
+    const auto executable = (flags & MINIOS_PROC_LINUX_SYSVIPC_SHM_EXEC_FLAG) != 0;
+    const auto hint = address & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
+    if (hint != address && !round_address) {
+        return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+    }
+    if (!hint && (replace || address)) {
+        return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+    }
+    if (executable && !readonly) {
+        return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
+    }
     auto& process = *task.process;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     reap_removed_shm(*ns);
-    fs::File* file = nullptr;
-    usize length = 0;
+    IpcShmSegment* segment = nullptr;
     {
         sync::IrqLockGuard guard(ns->lock);
-        auto* const segment = find_shm_segment_locked(*ns, shmid);
+        segment = find_shm_segment_locked(*ns, shmid);
         if (!segment || !segment->file) {
             return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
         }
-        const auto need =
-            readonly ? MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION
-                     : (MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION | MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION);
+        const auto need = MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION |
+                          (readonly ? 0 : MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION) |
+                          (executable ? MINIOS_PROC_LINUX_SYSVIPC_EXEC_PERMISSION : 0);
         if (!ipc_allowed_segment(*ns, *segment, process, need)) {
             return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
         }
-        file = segment->file;
-        fs::file_get(file);
-        length = static_cast<usize>(segment->mapping_bytes);
+        ++segment->pending_attaches;
     }
-    vaddr_t hint = address;
-    if (address) {
-        if (round_address) {
-            hint = address & ~(mm::MINIOS_MM_PAGE_SIZE_BYTES - 1);
-        } else if (address % mm::MINIOS_MM_PAGE_SIZE_BYTES) {
-            fs::file_put(file);
-            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
-        }
-    }
-    const auto protection =
-        readonly ? mm::MINIOS_MM_VMA_READ_MASK : (mm::MINIOS_MM_VMA_READ_MASK | mm::MINIOS_MM_VMA_WRITE_MASK);
-    vaddr_t mapped = 0;
-    if (hint) {
-        if (mm::mm_range_overlaps(task.mm, hint, length)) {
-            fs::file_put(file);
-            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
-        }
-        mapped = mm::mm_mmap_file(task.mm, file, 0, length, protection, true, hint, true, false);
-    } else {
-        mapped = mm::mm_mmap_file(task.mm, file, 0, length, protection, true);
-    }
-    fs::file_put(file);
-    if (!mapped) {
-        return MINIOS_PROC_LINUX_SYSVIPC_ENOMEM_CODE;
-    }
+    const auto length = segment->mapping_bytes;
+    const auto protection = mm::MINIOS_MM_VMA_READ_MASK | (readonly ? 0 : mm::MINIOS_MM_VMA_WRITE_MASK) |
+                            (executable ? mm::MINIOS_MM_VMA_EXEC_MASK : 0);
+    const auto exclusive = hint && !replace;
+    const auto mapped = mm::mm_mmap_file(task.mm, segment->file, 0, length, protection, true, hint, replace, exclusive);
+    bool reap = replace;
     {
         sync::IrqLockGuard guard(ns->lock);
-        auto* const segment = find_shm_segment_locked(*ns, shmid);
-        if (segment && segment->file == file) {
+        --segment->pending_attaches;
+        reap = reap || segment->removed;
+        if (mapped) {
             segment->atime = ipc_seconds();
             segment->lpid.assign(task.group_leader());
         }
+    }
+    if (reap) {
+        reap_removed_shm(*ns);
+    }
+    if (!mapped) {
+        if (exclusive && mm::mm_range_overlaps(task.mm, hint, length)) {
+            return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
+        }
+        return MINIOS_PROC_LINUX_SYSVIPC_ENOMEM_CODE;
     }
     return static_cast<i64>(mapped);
 }
@@ -1443,7 +1448,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             }
             segment->removed = true;
             segment->key = 0;
-            if (segment->attachment_count() == 0) {
+            if (!segment->pending_attaches && segment->attachment_count() == 0) {
                 release_file = segment->file;
                 *segment = IpcShmSegment{};
             }

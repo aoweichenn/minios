@@ -219,12 +219,16 @@ VmArea* mm_find_or_grow_vma_locked(MmStruct* mm, vaddr_t page_va);
 
 // Anonymous mmap (lazy demand paging — only records VMA, allocates physical
 // pages on fault!)
-// 非零 hint 指定所需起点，冲突时返回 0。持锁线性查找，至多分配一个 VMA。
+// Nonzero hint selects the required address. Fixed placement replaces overlaps;
+// exclusive placement fails on overlap. Under the address space lock, reserve
+// the new VMA and at most two split nodes before removing any mapping. Failure
+// returns zero and preserves the original range.
 vaddr_t mm_mmap_anon(MmStruct* mm, vaddr_t hint, usize length, u32 prot_flags, bool fixed = false,
                      bool no_replace = false, bool growsdown = false);
 
 // File-backed mmap (zero-copy Page Cache sharing for VM_SHARED, COW for
-// MAP_PRIVATE)
+// MAP_PRIVATE). Same placement rules as anonymous mmap. The file is borrowed;
+// System V attachments retain their initial write and execute ceilings.
 vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length, u32 prot_flags, bool shared,
                      vaddr_t hint = 0, bool fixed = false, bool no_replace = false);
 

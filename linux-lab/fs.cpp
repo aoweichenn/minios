@@ -12025,14 +12025,78 @@ bool locks_text_has(const char* text, uint64_t expected_pid, uint64_t expected_i
     return false;
 }
 
+constexpr char MINIOS_LAB_FS_PROC_SELF_PATH[] = "/proc/self";
+constexpr char MINIOS_LAB_FS_PROC_THREAD_SELF_PATH[] = "/proc/thread-self";
+constexpr auto MINIOS_LAB_FS_PROC_SELF_LINK_BYTES = 48;
+
+bool proc_self_link(const char* path, const char* expected) {
+    struct stat metadata{};
+    if (lstat(path, &metadata) || !S_ISLNK(metadata.st_mode)) {
+        return false;
+    }
+    if (stat(path, &metadata) || !S_ISDIR(metadata.st_mode)) {
+        return false;
+    }
+    char link[MINIOS_LAB_FS_PROC_SELF_LINK_BYTES]{};
+    const auto length = readlink(path, link, sizeof(link));
+    if (length != static_cast<ssize_t>(strlen(expected)) || strcmp(link, expected)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_PROC_LINK_SENTINEL = '#';
+    link[1] = MINIOS_LAB_FS_PROC_LINK_SENTINEL;
+    if (readlink(path, link, 1) != 1) {
+        return false;
+    }
+    return link[0] == expected[0] && link[1] == MINIOS_LAB_FS_PROC_LINK_SENTINEL;
+}
+
+bool proc_self_views(pid_t tid) {
+    constexpr char MINIOS_LAB_FS_PROC_SELF_PREFIX[] = "/proc/";
+    constexpr char MINIOS_LAB_FS_PROC_SELF_SUFFIX[] = "";
+    constexpr char MINIOS_LAB_FS_PROC_SELF_STATUS[] = "/proc/self/status";
+    constexpr char MINIOS_LAB_FS_PROC_THREAD_SELF_STATUS[] = "/proc/thread-self/status";
+    constexpr char MINIOS_LAB_FS_PROC_SELF_PID_KEY[] = "Pid:";
+    constexpr char MINIOS_LAB_FS_PROC_SELF_TGID_KEY[] = "Tgid:";
+    constexpr auto MINIOS_LAB_FS_PROC_SELF_STATUS_BYTES = 512;
+    const auto pid = getpid();
+    char process[MINIOS_LAB_FS_PROC_SELF_LINK_BYTES]{};
+    char thread[MINIOS_LAB_FS_PROC_SELF_LINK_BYTES]{};
+    if (!format_decimal(process, sizeof(process), pid)) {
+        return false;
+    }
+    if (!format_pid_task_subpath(thread, sizeof(thread), pid, tid, MINIOS_LAB_FS_PROC_SELF_SUFFIX)) {
+        return false;
+    }
+    const auto* const relative = thread + (sizeof(MINIOS_LAB_FS_PROC_SELF_PREFIX) - 1);
+    if (!proc_self_link(MINIOS_LAB_FS_PROC_SELF_PATH, process) ||
+        !proc_self_link(MINIOS_LAB_FS_PROC_THREAD_SELF_PATH, relative)) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_PROC_SELF_STATUS_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_status_text(MINIOS_LAB_FS_PROC_SELF_STATUS, text, sizeof(text), length) ||
+        !status_number_equals(text, MINIOS_LAB_FS_PROC_SELF_PID_KEY, pid)) {
+        return false;
+    }
+    if (!read_status_text(MINIOS_LAB_FS_PROC_THREAD_SELF_STATUS, text, sizeof(text), length)) {
+        return false;
+    }
+    return status_number_equals(text, MINIOS_LAB_FS_PROC_SELF_PID_KEY, tid) &&
+           status_number_equals(text, MINIOS_LAB_FS_PROC_SELF_TGID_KEY, pid);
+}
+
 struct LabProcTaskContext {
     int32_t release_fd;
     int32_t ready_fd;
+    bool check_links = false;
 };
 
 void* lab_proc_task_worker(void* raw) {
     auto* const context = static_cast<LabProcTaskContext*>(raw);
-    const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
+    auto tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (context->check_links && !proc_self_views(tid)) {
+        tid = 0;
+    }
     if (!write_all_fd(context->ready_fd, &tid, sizeof(tid))) {
         return nullptr;
     }
@@ -12114,6 +12178,16 @@ bool wide_task_directory() {
 }
 
 int32_t procinfo_task_directory_checks() {
+    constexpr char MINIOS_LAB_FS_PROC_SELF_ROOT[] = "/proc";
+    constexpr char MINIOS_LAB_FS_PROC_SELF_NAME[] = "self";
+    constexpr char MINIOS_LAB_FS_PROC_THREAD_SELF_NAME[] = "thread-self";
+    if (!directory_has_entry(MINIOS_LAB_FS_PROC_SELF_ROOT, MINIOS_LAB_FS_PROC_SELF_NAME, DT_LNK) ||
+        !directory_has_entry(MINIOS_LAB_FS_PROC_SELF_ROOT, MINIOS_LAB_FS_PROC_THREAD_SELF_NAME, DT_LNK)) {
+        return 1;
+    }
+    if (!proc_self_views(getpid())) {
+        return 1;
+    }
     if (!directory_has_entry("/proc/self", "task")) {
         return 1;
     }
@@ -12122,7 +12196,7 @@ int32_t procinfo_task_directory_checks() {
     if (pipe(ready) != 0 || pipe(release) != 0) {
         return 2;
     }
-    LabProcTaskContext context{release[0], ready[1]};
+    LabProcTaskContext context{release[0], ready[1], true};
     pthread_t worker{};
     if (pthread_create(&worker, nullptr, lab_proc_task_worker, &context) != 0) {
         close(ready[0]);

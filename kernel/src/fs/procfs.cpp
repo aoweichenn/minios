@@ -114,6 +114,8 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYSVIPC_SHM_KIND = 83,
     MINIOS_FS_PROCFS_IO_KIND = 84,
     MINIOS_FS_PROCFS_TID_DIR_KIND = 85,
+    MINIOS_FS_PROCFS_SELF_LINK_KIND = 86,
+    MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND = 87,
 };
 
 constexpr char MINIOS_FS_PROCFS_PID_IO_NAME[] = "io";
@@ -134,14 +136,18 @@ constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
 constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr u64 MINIOS_FS_PROCFS_PAGE_KIB = mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr usize MINIOS_FS_PROCFS_PID_INLINE_COUNT = 64;
-constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 14;
+constexpr char MINIOS_FS_PROCFS_SELF_LINK_NAME[] = "self";
+constexpr char MINIOS_FS_PROCFS_THREAD_SELF_LINK_NAME[] = "thread-self";
+constexpr u64 MINIOS_FS_PROCFS_SELF_LINK_INO = 144;
+constexpr u64 MINIOS_FS_PROCFS_THREAD_SELF_LINK_INO = 145;
 constexpr u64 MINIOS_FS_PROCFS_SYSVIPC_DIR_INO = 140;
 constexpr char MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME[] = "sysvipc";
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
-constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
-constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
+constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 24;
+constexpr u64 MINIOS_FS_PROCFS_KEY_PID_MASK = UINT32_MAX;
 constexpr u64 MINIOS_FS_PROCFS_KEY_AUX_MASK = (1ULL << MINIOS_FS_PROCFS_KEY_PID_SHIFT) - 1;
+static_assert(FdTable::MINIOS_FS_FD_HARD_LIMIT - 1 <= MINIOS_FS_PROCFS_KEY_AUX_MASK);
 constexpr u64 MINIOS_FS_PROCFS_TIME_NS_PER_HUNDREDTH = 10'000'000ULL;
 struct Snapshot {
     char bytes[MINIOS_FS_PROCFS_BUFFER_BYTES]{};
@@ -2963,55 +2969,51 @@ const InodeOps MINIOS_FS_PROCFS_SYS_KERNEL_INODE_OPS = {
     .readdir = proc_sys_kernel_readdir,
 };
 
+struct RootEntry {
+    const char* name;
+    Inode* const* fixed;
+    u64 ino = 0;
+    ProcEntryKind kind = ProcEntryKind::MINIOS_FS_PROCFS_ROOT_KIND;
+};
+
+// Both lookup and readdir use the published inode for fixed files. Only
+// the link text is caller-dependent, so link inodes may be cached.
+constexpr RootEntry MINIOS_FS_PROCFS_ROOT_ENTRIES[] = {
+    {"meminfo", &g_proc_meminfo},
+    {"stat", &g_proc_stat},
+    {"mounts", &g_proc_mounts},
+    {"vmstat", &g_proc_vmstat},
+    {"cgroups", &g_proc_cgroups},
+    {"uptime", &g_proc_uptime},
+    {"version", &g_proc_version},
+    {"filesystems", &g_proc_filesystems},
+    {"locks", &g_proc_locks},
+    {"seccomp_audit", &g_proc_seccomp_audit},
+    {"sys", &g_proc_sys_dir},
+    {"net", &g_proc_net_dir},
+    {MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME, nullptr, MINIOS_FS_PROCFS_SYSVIPC_DIR_INO,
+     ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND},
+    {MINIOS_FS_PROCFS_SELF_LINK_NAME, nullptr, MINIOS_FS_PROCFS_SELF_LINK_INO,
+     ProcEntryKind::MINIOS_FS_PROCFS_SELF_LINK_KIND},
+    {MINIOS_FS_PROCFS_THREAD_SELF_LINK_NAME, nullptr, MINIOS_FS_PROCFS_THREAD_SELF_LINK_INO,
+     ProcEntryKind::MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND}};
+
 LookupResult proc_lookup(Inode* dir, const char* name, Inode* cached) {
-    if (!strcmp(name, MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME)) {
+    for (const auto& entry : MINIOS_FS_PROCFS_ROOT_ENTRIES) {
+        if (strcmp(name, entry.name)) {
+            continue;
+        }
+        if (entry.fixed) {
+            return {*entry.fixed};
+        }
         if (cached) {
             return {cached};
         }
-        auto* const inode =
-            make_proc_dir(dir->sb, MINIOS_FS_PROCFS_SYSVIPC_DIR_INO, ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND,
-                          &MINIOS_FS_PROCFS_SYSVIPC_DIR_OPS, 0);
+        const auto sysvipc = entry.kind == ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND;
+        auto* const inode = sysvipc
+                                ? make_proc_dir(dir->sb, entry.ino, entry.kind, &MINIOS_FS_PROCFS_SYSVIPC_DIR_OPS, 0)
+                                : make_proc_pid_link(dir->sb, entry.ino, entry.kind, 0);
         return {.inode = inode, .failed = !inode, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
-    }
-    if (strcmp(name, "meminfo") == 0) {
-        return {g_proc_meminfo};
-    }
-    if (strcmp(name, "stat") == 0) {
-        return {g_proc_stat};
-    }
-    if (strcmp(name, "mounts") == 0) {
-        return {g_proc_mounts};
-    }
-    if (strcmp(name, "vmstat") == 0) {
-        return {g_proc_vmstat};
-    }
-    if (strcmp(name, "cgroups") == 0) {
-        return {g_proc_cgroups};
-    }
-    if (strcmp(name, "locks") == 0) {
-        return {g_proc_locks};
-    }
-    if (strcmp(name, "seccomp_audit") == 0) {
-        return {g_proc_seccomp_audit};
-    }
-    if (strcmp(name, "uptime") == 0) {
-        return {g_proc_uptime};
-    }
-    if (strcmp(name, "version") == 0) {
-        return {g_proc_version};
-    }
-    if (strcmp(name, "filesystems") == 0) {
-        return {g_proc_filesystems};
-    }
-    if (strcmp(name, "sys") == 0) {
-        return {g_proc_sys_dir};
-    }
-    if (strcmp(name, "net") == 0) {
-        return {g_proc_net_dir};
-    }
-    if (strcmp(name, "self") == 0) {
-        auto* const inode = make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), 0);
-        return {inode};
     }
     u32 pid = 0;
     if (!parse_pid(name, pid)) {
@@ -3301,6 +3303,26 @@ const InodeOps MINIOS_FS_PROCFS_FD_LINK_INODE_OPS = {
     .readlink = proc_fd_readlink,
 };
 
+isize proc_self_link(bool thread, char* out, usize capacity) {
+    auto* const task = sched::current();
+    if (!task) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    constexpr usize MINIOS_FS_PROCFS_SELF_LINK_BYTES = 32;
+    constexpr char MINIOS_FS_PROCFS_SELF_TASK_SEPARATOR[] = "/task/";
+    constexpr auto MINIOS_FS_PROCFS_SELF_SEPARATOR_BYTES = sizeof(MINIOS_FS_PROCFS_SELF_TASK_SEPARATOR) - 1;
+    char path[MINIOS_FS_PROCFS_SELF_LINK_BYTES]{};
+    auto length = format_pid_name(path, task->group_leader().visible_pid());
+    if (thread) {
+        memcpy(path + length, MINIOS_FS_PROCFS_SELF_TASK_SEPARATOR, MINIOS_FS_PROCFS_SELF_SEPARATOR_BYTES);
+        length += MINIOS_FS_PROCFS_SELF_SEPARATOR_BYTES;
+        length += format_pid_name(path + length, task->visible_pid());
+    }
+    const auto copied = length < capacity ? length : capacity;
+    memcpy(out, path, copied);
+    return static_cast<isize>(copied);
+}
+
 isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     if (!inode || !out) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
@@ -3308,24 +3330,29 @@ isize proc_pid_link_readlink(Inode* inode, char* out, usize capacity) {
     if (!capacity) {
         return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
     }
-    auto* const task = resolve_visible_task(proc_key_pid(inode));
-    if (!task || !task->process) {
-        return static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
-    }
-    const char* target = "/";
     const auto kind = proc_key_kind(inode);
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CWD_KIND) {
-        target = task->process->fs->cwd;
-    } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
-        target = task->process->exe_path;
+    const auto thread = kind == ProcEntryKind::MINIOS_FS_PROCFS_THREAD_SELF_LINK_KIND;
+    if (thread || kind == ProcEntryKind::MINIOS_FS_PROCFS_SELF_LINK_KIND) {
+        return proc_self_link(thread, out, capacity);
     }
-    if (!target || !target[0]) {
-        target = "/";
-    }
-    const auto length = strlen(target);
-    const auto copied = length < capacity ? length : capacity;
-    memcpy(out, target, copied);
-    return static_cast<isize>(copied);
+    auto result = static_cast<isize>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    visit_visible_process(proc_key_pid(inode), [&](const sched::Task& task) {
+        constexpr char MINIOS_FS_PROCFS_PID_ROOT_PATH[] = "/";
+        const char* target = MINIOS_FS_PROCFS_PID_ROOT_PATH;
+        if (kind == ProcEntryKind::MINIOS_FS_PROCFS_CWD_KIND) {
+            target = task.process->fs->cwd;
+        } else if (kind == ProcEntryKind::MINIOS_FS_PROCFS_EXE_KIND) {
+            target = task.process->exe_path;
+        }
+        if (!target[0]) {
+            target = MINIOS_FS_PROCFS_PID_ROOT_PATH;
+        }
+        const auto length = strlen(target);
+        const auto copied = length < capacity ? length : capacity;
+        memcpy(out, target, copied);
+        result = static_cast<isize>(copied);
+    });
+    return result;
 }
 
 const InodeOps MINIOS_FS_PROCFS_PID_LINK_INODE_OPS = {
@@ -3725,22 +3752,22 @@ const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS = {
 };
 
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
-        "meminfo",     "stat",  "mounts",        "vmstat", "cgroups", "uptime", "version",
-        "filesystems", "locks", "seccomp_audit", "sys",    "net",     "self",   MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME};
-    constexpr u64 MINIOS_FS_PROCFS_STATIC_INO_BASE = 100;
-    constexpr usize MINIOS_FS_PROCFS_STATIC_DIR_COUNT = 4;
-    constexpr auto MINIOS_FS_PROCFS_FIRST_STATIC_DIR =
-        MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT - MINIOS_FS_PROCFS_STATIC_DIR_COUNT;
+    constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = sizeof(MINIOS_FS_PROCFS_ROOT_ENTRIES) / sizeof(RootEntry);
     usize written = 0;
     while (skip < MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT && written < max_entries) {
         auto& item = out[written];
         memset(&item, 0, sizeof(item));
-        memcpy(item.name, names[skip], strlen(names[skip]) + 1);
-        item.ino = skip + 1 == MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT ? MINIOS_FS_PROCFS_SYSVIPC_DIR_INO
-                                                                   : MINIOS_FS_PROCFS_STATIC_INO_BASE + skip;
-        item.type = skip >= MINIOS_FS_PROCFS_FIRST_STATIC_DIR ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE
-                                                              : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        const auto& entry = MINIOS_FS_PROCFS_ROOT_ENTRIES[skip];
+        memcpy(item.name, entry.name, strlen(entry.name) + 1);
+        if (entry.fixed) {
+            item.type = (*entry.fixed)->type;
+            item.ino = (*entry.fixed)->ino;
+        } else {
+            item.ino = entry.ino;
+            item.type = entry.kind == ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND
+                            ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE
+                            : InodeType::MINIOS_FS_INODE_SYMLINK_TYPE;
+        }
         ++written;
         ++skip;
     }

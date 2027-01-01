@@ -13,17 +13,78 @@ constexpr u64 MINIOS_PROC_NSFS_GET_USERNS = 0xb701;
 constexpr u64 MINIOS_PROC_NSFS_GET_PARENT = 0xb702;
 constexpr u64 MINIOS_PROC_NSFS_GET_NSTYPE = 0xb703;
 constexpr u64 MINIOS_PROC_NSFS_GET_OWNER_UID = 0xb704;
+constexpr u64 MINIOS_PROC_NSFS_GET_MNTNS_ID = 0x8008b705;
 constexpr u64 MINIOS_PROC_NSFS_PID_FROM_PIDNS = 0x8004b706;
 constexpr u64 MINIOS_PROC_NSFS_TGID_FROM_PIDNS = 0x8004b707;
 constexpr u64 MINIOS_PROC_NSFS_PID_IN_PIDNS = 0x8004b708;
 constexpr u64 MINIOS_PROC_NSFS_TGID_IN_PIDNS = 0x8004b709;
+constexpr u64 MINIOS_PROC_NSFS_MOUNT_INFO_COMMAND = 0x8000b70a;
+constexpr u64 MINIOS_PROC_NSFS_MOUNT_NEXT_COMMAND = 0x8000b70b;
+constexpr u64 MINIOS_PROC_NSFS_MOUNT_PREV_COMMAND = 0x8000b70c;
+constexpr u64 MINIOS_PROC_NSFS_IOCTL_SIZE_MASK = 0x3fff0000;
+constexpr u32 MINIOS_PROC_NSFS_IOCTL_SIZE_SHIFT = 16;
+constexpr u32 MINIOS_PROC_NSFS_MOUNT_INFO_BYTES = 16;
 constexpr i64 MINIOS_PROC_NSFS_EPERM_CODE = -1;
+constexpr i64 MINIOS_PROC_NSFS_ENOENT_CODE = -2;
 constexpr i64 MINIOS_PROC_NSFS_ESRCH_CODE = -3;
 constexpr i64 MINIOS_PROC_NSFS_EBADF_CODE = -9;
 constexpr i64 MINIOS_PROC_NSFS_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_NSFS_EFAULT_CODE = -14;
 constexpr i64 MINIOS_PROC_NSFS_EINVAL_CODE = -22;
 constexpr i64 MINIOS_PROC_NSFS_ENOTTY_CODE = -25;
+
+struct MountInfo {
+    u32 size;
+    u32 mounts;
+    u64 id;
+};
+static_assert(sizeof(MountInfo) == MINIOS_PROC_NSFS_MOUNT_INFO_BYTES);
+
+bool copy_mount_info(const MountNamespace& ns, vaddr_t address) {
+    const MountInfo info{sizeof(MountInfo), fs::namespace_mount_count(ns), ns.id};
+    return syscall::copy_to_user(address, &info, sizeof(info));
+}
+
+i64 mount_command(const sched::Task& caller, MountNamespace* ns, u64 request, vaddr_t address) {
+    const auto command = request & ~MINIOS_PROC_NSFS_IOCTL_SIZE_MASK;
+    const auto previous = command == MINIOS_PROC_NSFS_MOUNT_PREV_COMMAND;
+    const auto neighbor = previous || command == MINIOS_PROC_NSFS_MOUNT_NEXT_COMMAND;
+    if (!neighbor && command != MINIOS_PROC_NSFS_MOUNT_INFO_COMMAND) {
+        return MINIOS_PROC_NSFS_ENOTTY_CODE;
+    }
+    const auto bytes = (request & MINIOS_PROC_NSFS_IOCTL_SIZE_MASK) >> MINIOS_PROC_NSFS_IOCTL_SIZE_SHIFT;
+    if (!ns || bytes < sizeof(MountInfo)) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    if (!neighbor) {
+        if (!address) {
+            return MINIOS_PROC_NSFS_EINVAL_CODE;
+        }
+        return copy_mount_info(*ns, address) ? 0 : MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    const lib::ScopedOwner<MountNamespace, container::put_mnt_ns> selected(
+        container::adjacent_mnt_ns(*ns, caller.credentials, previous));
+    if (!selected) {
+        return MINIOS_PROC_NSFS_ENOENT_CODE;
+    }
+    lib::ScopedOwner<fs::File, fs::file_put> file(fs::create_mount_namespace_file(*selected));
+    if (!file) {
+        return MINIOS_PROC_NSFS_ENOMEM_CODE;
+    }
+    auto& table = *caller.fd_table;
+    const auto slot = table.reserve_fd();
+    if (slot < 0) {
+        return slot;
+    }
+    // The optional output may fault. Only publish the descriptor after
+    // the copy succeeds, with neither namespace nor table lock held.
+    if (address && !copy_mount_info(*selected, address)) {
+        table.finish_fd(slot, nullptr, false);
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    table.finish_fd(slot, file.release(), true);
+    return slot;
+}
 
 i64 install_related(fs::FdTable& table, fs::File* file) {
     lib::ScopedOwner<fs::File, fs::file_put> owned(file);
@@ -174,6 +235,13 @@ i64 namespace_ioctl(fs::File* file, u64 request, u64 argument) {
                                                              userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
             return syscall::copy_to_user(argument, &uid, sizeof(uid)) ? 0 : MINIOS_PROC_NSFS_EFAULT_CODE;
         }
+        case MINIOS_PROC_NSFS_GET_MNTNS_ID: {
+            if (!ns.mnt_ns) {
+                return MINIOS_PROC_NSFS_EINVAL_CODE;
+            }
+            const auto id = ns.mnt_ns->id;
+            return syscall::copy_to_user(argument, &id, sizeof(id)) ? 0 : MINIOS_PROC_NSFS_EFAULT_CODE;
+        }
         case MINIOS_PROC_NSFS_PID_FROM_PIDNS:
         case MINIOS_PROC_NSFS_TGID_FROM_PIDNS:
         case MINIOS_PROC_NSFS_PID_IN_PIDNS:
@@ -182,7 +250,7 @@ i64 namespace_ioctl(fs::File* file, u64 request, u64 argument) {
             return translate_pid(*caller, ns.pid_ns, request, static_cast<u32>(argument));
         }
         default: {
-            return MINIOS_PROC_NSFS_ENOTTY_CODE;
+            return mount_command(*caller, ns.mnt_ns, request, argument);
         }
     }
 }

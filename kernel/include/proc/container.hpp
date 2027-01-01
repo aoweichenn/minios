@@ -137,6 +137,7 @@ struct TimeNamespace {
 // Mount Namespace (analogous to Linux fs/namespace.c)
 struct MountNamespace {
     lib::Atomic<u32> refs{1};
+    lib::ListHead registry_link{};  // Creation order, protected by the mount namespace registry.
     char name[32]{};
     fs::Dentry* root = nullptr;
     fs::Superblock* upper = nullptr;
@@ -538,6 +539,10 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path);
 // 新命名空间与 source 共享只读/私有后备视图，最后一个命名空间释放时才回收私有上层。
 MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace* owner);
 void get_mnt_ns(MountNamespace* ns);
+// Borrow the starting namespace and credentials. Return one owned reference
+// to the next/previous visible namespace, or null at the end. No allocation;
+// scans at most the live namespace list under its registry lock.
+[[nodiscard]] MountNamespace* adjacent_mnt_ns(MountNamespace& start, const sched::Credentials& caller, bool previous);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
 Cgroup* root_cgroup();
 u32 cgroup_available_controllers(const Cgroup* group);

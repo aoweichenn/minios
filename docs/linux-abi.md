@@ -329,6 +329,8 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 ### 命名空间文件的 `ioctl`（待验证）
 
+`NS_GET_MNTNS_ID` 写出 64 位挂载命名空间编号。`NS_MNT_GET_INFO` 返回 16 字节的 `mnt_ns_info`（32 位大小、32 位非根挂载数、64 位编号）。`NS_MNT_GET_NEXT` 和 `NS_MNT_GET_PREV` 按编号方向选择有管理权限的空间，返回带 `FD_CLOEXEC` 的新文件并可选地写出同一结构，抵达边界返回 `ENOENT`。三种结构请求均按命令中编码的长度处理，少于 16 字节返回 `EINVAL`，更长时只写前 16 字节。
+
 `NS_GET_PID_FROM_PIDNS`、`NS_GET_TGID_FROM_PIDNS` 从文件对应空间换算到调用者空间，`NS_GET_PID_IN_PIDNS`、`NS_GET_TGID_IN_PIDNS` 方向相反。第三参数直接传入编号，返回值为目标空间中的 TID 或组长 PID。编号不存在或不可见返回 `ESRCH`，其他命名空间类型返回 `EINVAL`。
 
 `NS_GET_NSTYPE` 返回对应 `CLONE_NEW*` 位。`NS_GET_USERNS` 打开所属用户命名空间，用户命名空间自身的所有者是父用户命名空间。`NS_GET_PARENT` 只接受 PID 和用户命名空间，两种关系查询都返回带 `FD_CLOEXEC` 的新描述符，无可见父节点返回 `EPERM`。`NS_GET_OWNER_UID` 仅接受用户命名空间，按调用者映射写出 32 位 UID，无映射时写出 65534。类型错误返回 `EINVAL`，写出失败返回 `EFAULT`，未知请求返回 `ENOTTY`。

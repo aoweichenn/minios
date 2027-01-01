@@ -27,6 +27,8 @@ namespace detail {
 // installed close-on-exec fd or negative errno. May allocate and fault when
 // copying out. Parent and owner visibility walks the caller's namespace tree.
 // PID translation scans the task table once under its lock, without allocation.
+// Mount iteration walks the visible neighbors, returning a retained descriptor
+// only after optional info copyout. No registry lock is held across user access.
 [[nodiscard]] i64 namespace_ioctl(fs::File* file, u64 request, u64 argument);
 }  // namespace detail
 }  // namespace proc::linux_abi

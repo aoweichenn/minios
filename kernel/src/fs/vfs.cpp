@@ -5575,6 +5575,12 @@ void destroy_mount_table(MountTable* table) {
     }
 }
 
+u32 namespace_mount_count(const proc::MountNamespace& ns) {
+    auto& table = ns.mount_table ? *ns.mount_table : g_root_mount_table;
+    sync::IrqLockGuard guard(table.lock);
+    return table.count ? static_cast<u32>(table.count - 1) : 0;
+}
+
 usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed) {
     if (!buf || !cap) {
         return 0;

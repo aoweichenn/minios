@@ -24546,7 +24546,143 @@ int32_t mount_filesystem_child() {
     return 0;
 }
 
+constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_ID = 0x8008b705U;
+constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_INFO = 0x8010b70aU;
+constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_NEXT = 0x8010b70bU;
+constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_PREV = 0x8010b70cU;
+constexpr char MINIOS_LAB_FS_NSFS_MOUNT_PATH[] = "/proc/self/ns/mnt";
+
+struct LabMountInfo {
+    decltype(LabCapData::effective) size;
+    decltype(LabCapData::effective) mounts;
+    decltype(LabCloneArgs::flags) id;
+};
+constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_INFO_BYTES = 16;
+static_assert(sizeof(LabMountInfo) == MINIOS_LAB_FS_NSFS_MOUNT_INFO_BYTES);
+
+bool nsfs_mount_info(decltype(STDIN_FILENO) fd, LabMountInfo& info) {
+    decltype(info.id) id = 0;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_MOUNT_ID, &id) || !id) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_MOUNT_INFO, &info)) {
+        return false;
+    }
+    return info.size == sizeof(info) && info.id == id;
+}
+
+bool nsfs_mount_sizes(decltype(STDIN_FILENO) fd, const LabMountInfo& expected) {
+    constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_SHORT = 0x8008b70aU;
+    constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_EXTENDED = 0x8018b70aU;
+    constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_CANARY = UINT64_C(0xabcdef1234567890);
+    struct {
+        LabMountInfo info{};
+        decltype(LabMountInfo::id) tail = MINIOS_LAB_FS_NSFS_MOUNT_CANARY;
+    } extended;
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_MOUNT_INFO, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_MOUNT_SHORT, &extended) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, fd, MINIOS_LAB_FS_NSFS_MOUNT_EXTENDED, &extended)) {
+        return false;
+    }
+    return !memcmp(&expected, &extended.info, sizeof(expected)) && extended.tail == MINIOS_LAB_FS_NSFS_MOUNT_CANARY;
+}
+
+bool nsfs_mount_neighbors(decltype(STDIN_FILENO) first, const LabMountInfo& a, const LabMountInfo& b) {
+    LabMountInfo result{};
+    const auto slot = dup(first);
+    if (slot < 0 || close(slot)) {
+        return false;
+    }
+    if (syscall(SYS_ioctl, first, MINIOS_LAB_FS_NSFS_MOUNT_NEXT, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    const auto next =
+        static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, first, MINIOS_LAB_FS_NSFS_MOUNT_NEXT, &result));
+    if (next != slot || memcmp(&result, &b, sizeof(b))) {
+        return false;
+    }
+    if (fcntl(next, F_GETFD) != FD_CLOEXEC) {
+        return false;
+    }
+    const auto prev = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_ioctl, next, MINIOS_LAB_FS_NSFS_MOUNT_PREV, 0));
+    if (prev < 0 || !nsfs_mount_info(prev, result)) {
+        return false;
+    }
+    const auto matched = !memcmp(&result, &a, sizeof(a)) && fcntl(prev, F_GETFD) == FD_CLOEXEC;
+    close(prev);
+    close(next);
+    return matched;
+}
+
+bool nsfs_mount_delta(decltype(STDIN_FILENO) fd, const LabMountInfo& original) {
+    constexpr char MINIOS_LAB_FS_NSFS_MOUNT_ROOT[] = "/";
+    constexpr char MINIOS_LAB_FS_NSFS_MOUNT_POINT[] = "/tmp/abi/nsfs-count";
+    constexpr char MINIOS_LAB_FS_NSFS_MOUNT_SOURCE[] = "none";
+    constexpr char MINIOS_LAB_FS_NSFS_MOUNT_TYPE[] = "tmpfs";
+    if (syscall(SYS_mount, nullptr, MINIOS_LAB_FS_NSFS_MOUNT_ROOT, nullptr, MS_REC | MS_PRIVATE, nullptr)) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_NSFS_MOUNT_POINT, S_IRWXU)) {
+        return false;
+    }
+    if (syscall(SYS_mount, MINIOS_LAB_FS_NSFS_MOUNT_SOURCE, MINIOS_LAB_FS_NSFS_MOUNT_POINT,
+                MINIOS_LAB_FS_NSFS_MOUNT_TYPE, 0, nullptr)) {
+        (void)rmdir(MINIOS_LAB_FS_NSFS_MOUNT_POINT);
+        return false;
+    }
+    LabMountInfo info{};
+    const auto incremented = nsfs_mount_info(fd, info) && info.mounts == original.mounts + 1;
+    if (syscall(SYS_umount2, MINIOS_LAB_FS_NSFS_MOUNT_POINT, 0) || rmdir(MINIOS_LAB_FS_NSFS_MOUNT_POINT)) {
+        return false;
+    }
+    return incremented && (nsfs_mount_info(fd, info) && !memcmp(&info, &original, sizeof(info)));
+}
+
+bool nsfs_mount_checks() {
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG)) {
+        return false;
+    }
+    const auto first = open(MINIOS_LAB_FS_NSFS_MOUNT_PATH, O_RDONLY);
+    LabMountInfo a{};
+    if (first < 0 || !nsfs_mount_info(first, a)) {
+        return false;
+    }
+    if (!nsfs_mount_sizes(first, a) || syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWNS_FLAG)) {
+        return false;
+    }
+    const auto second = open(MINIOS_LAB_FS_NSFS_MOUNT_PATH, O_RDONLY);
+    LabMountInfo b{};
+    if (second < 0 || !nsfs_mount_info(second, b)) {
+        return false;
+    }
+    if (a.id >= b.id || a.mounts != b.mounts) {
+        return false;
+    }
+    if (!nsfs_mount_delta(second, b) || !nsfs_mount_neighbors(first, a, b)) {
+        return false;
+    }
+    if (!set_effective_capabilities(0)) {
+        return false;
+    }
+    const auto hidden = syscall(SYS_ioctl, first, MINIOS_LAB_FS_NSFS_MOUNT_NEXT, 0) == -1 && errno == ENOENT;
+    close(first);
+    close(second);
+    return hidden;
+}
+
 int32_t run_mount_namespace_setns() {
+    const auto snapshot = fork();
+    if (!snapshot) {
+        _exit(nsfs_mount_checks() ? 0 : 1);
+    }
+    if (snapshot < 0 || !waited_child_ok(snapshot)) {
+        constexpr auto MINIOS_LAB_FS_NSFS_MOUNT_FAILURE = 80;
+        return MINIOS_LAB_FS_NSFS_MOUNT_FAILURE;
+    }
     char root_ns[64]{};
     if (!readlink_text("/proc/self/ns/mnt", root_ns, sizeof(root_ns))) {
         return 1;

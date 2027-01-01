@@ -4068,6 +4068,15 @@ File* create_pid_namespace_file(proc::PidNamespace* ns) {
     return file;
 }
 
+File* create_mount_namespace_file(proc::MountNamespace& ns) {
+    auto* const file = allocate_namespace_file(NamespaceFileKind::MINIOS_FS_NAMESPACE_MNT_KIND);
+    if (file) {
+        proc::container::get_mnt_ns(&ns);
+        file->priv = &ns;
+    }
+    return file;
+}
+
 File* create_pidfd_namespace_file(const File& pidfd, NamespaceFileKind kind, i64& error) {
     const auto* const identity = proc::pidfd::identity(pidfd);
     if (!identity) {

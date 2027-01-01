@@ -378,7 +378,8 @@ PidNamespace g_root_pid_ns{};
 lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_net_namespace_id{MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
-lib::Atomic<u64> g_next_mnt_namespace_id{MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID};
+sync::IrqSpinLock g_mnt_ns_lock;
+u64 g_next_mnt_namespace_id = MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID;
 lib::Atomic<u64> g_next_time_namespace_id{MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID};
 lib::Atomic<u64> g_next_cgroup_namespace_id{MINIOS_PROC_CONTAINER_CGROUP_NAMESPACE_FIRST_ID};
 NetworkNamespace g_root_net_ns{};
@@ -506,6 +507,9 @@ void init() {
     g_root_net_ns.user_ns = nullptr;
     strncpy(g_root_mnt_ns.name, "root", sizeof(g_root_mnt_ns.name) - 1);
     strncpy(g_root_mnt_ns.root_path, "/", sizeof(g_root_mnt_ns.root_path) - 1);
+    if (!g_root_mnt_ns.id) {
+        g_root_mnt_ns.registry_link.init();
+    }
     g_root_mnt_ns.id = MINIOS_PROC_CONTAINER_ROOT_MNT_NAMESPACE_ID;
     g_root_mnt_ns.user_ns = nullptr;
     g_root_mnt_ns.backing = nullptr;
@@ -1191,6 +1195,49 @@ MountNamespace* root_mnt_namespace() {
     return &g_root_mnt_ns;
 }
 
+namespace {
+// The immortal root is also the list sentinel. Publish only fully initialized
+// objects. Serializing the final decrement with traversal prevents revival.
+void publish_mount_namespace(MountNamespace& ns, userns::UserNamespace* owner) {
+    userns::get(owner);
+    ns.user_ns = owner;
+    sync::IrqLockGuard registry(g_mnt_ns_lock);
+    ns.id = g_next_mnt_namespace_id++;
+    g_root_mnt_ns.registry_link.push_back(&ns.registry_link);
+}
+
+bool may_list_mount_namespace(const sched::Credentials& caller, const MountNamespace& ns) {
+    if (userns::capable(caller, ns.user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        return true;
+    }
+    for (auto* owner = ns.user_ns; owner; owner = owner->parent) {
+        if (owner->parent == caller.user_ns) {
+            return owner->owner_uid == caller.euid;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+MountNamespace* adjacent_mnt_ns(MountNamespace& start, const sched::Credentials& caller, bool previous) {
+    sync::IrqLockGuard registry(g_mnt_ns_lock);
+    auto* cursor = &start.registry_link;
+    for (;;) {
+        if (previous && cursor == &g_root_mnt_ns.registry_link) {
+            return nullptr;
+        }
+        cursor = previous ? cursor->prev : cursor->next;
+        if (!previous && cursor == &g_root_mnt_ns.registry_link) {
+            return nullptr;
+        }
+        auto* const candidate = lib::container_of(cursor, &MountNamespace::registry_link);
+        if (may_list_mount_namespace(caller, *candidate)) {
+            get_mnt_ns(candidate);
+            return candidate;
+        }
+    }
+}
+
 MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     auto* const ns = new MountNamespace();
     if (!ns) {
@@ -1250,11 +1297,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     backing->upper = ns->upper;
     backing->owned = true;
     ns->backing = backing;
-    ns->id = g_next_mnt_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    if (owner) {
-        userns::get(owner);
-        ns->user_ns = owner;
-    }
+    publish_mount_namespace(*ns, owner);
     return ns;
 }
 
@@ -1289,11 +1332,7 @@ MountNamespace* clone_mnt_ns(const MountNamespace* source, userns::UserNamespace
     ns->upper = backing->upper;
     strncpy(ns->root_path, active ? active->root_path : g_root_mnt_ns.root_path, sizeof(ns->root_path) - 1);
     strncpy(ns->name, active ? active->name : g_root_mnt_ns.name, sizeof(ns->name) - 1);
-    ns->id = g_next_mnt_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    if (owner) {
-        userns::get(owner);
-        ns->user_ns = owner;
-    }
+    publish_mount_namespace(*ns, owner);
     return ns;
 }
 
@@ -2834,9 +2873,13 @@ void put_mnt_ns(MountNamespace* ns) {
     if (!ns || ns == &g_root_mnt_ns) {
         return;
     }
-    const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
-    if (refs != 1) {
-        return;
+    {
+        sync::IrqLockGuard registry(g_mnt_ns_lock);
+        const auto refs = ns->refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+        if (refs != 1) {
+            return;
+        }
+        ns->registry_link.unlink();
     }
     auto* const backing = ns->backing;
     auto* const table = ns->mount_table;

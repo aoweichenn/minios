@@ -806,6 +806,7 @@ enum class NamespaceFileKind : u8 {
 // The initial user namespace is represented by null; PID requires a pointer.
 [[nodiscard]] File* create_user_namespace_file(proc::userns::UserNamespace* ns);
 [[nodiscard]] File* create_pid_namespace_file(proc::PidNamespace* ns);
+[[nodiscard]] File* create_mount_namespace_file(proc::MountNamespace& ns);
 // 识别由 /proc/<pid>/ns/user 打开的用户命名空间描述符；root 命名空间返回空指针。
 [[nodiscard]] bool proc_user_namespace_from_file(File& file, proc::userns::UserNamespace*& ns);
 // 识别由 /proc/<pid>/ns/pid 打开的 PID 命名空间描述符；根命名空间返回其哨兵对象。
@@ -830,6 +831,9 @@ void cgroup_pressure_tick();
 
 DcacheStats dcache_stats();
 usize list_mounts(char* buf, usize cap);
+// Borrow a pinned namespace and count mounts other than its root under the
+// mount table lock. O(1), no allocation.
+[[nodiscard]] u32 namespace_mount_count(const proc::MountNamespace& ns);
 // Caller pins the namespace (null selects the root). Format under the
 // mount table lock without allocation. O(mounts squared) for mountinfo,
 // O(mounts) otherwise. Return bytes written, bounded by the buffer.

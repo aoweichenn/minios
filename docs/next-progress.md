@@ -495,6 +495,10 @@ PID 命名空间文件支持四种 PID/TGID 换算。`userns` 让新 PID 1 和�
 
 `procinfo` 增加短读与回卷、向量写、线程退出及子进程收割的计数检查。MiniOS 分支另用 `clone3.set_tid` 复用进程号，确认旧描述符不会指向新进程。`test_writeback_group` 增加重复写脏、写回重试和脏页丢弃计费检查。参考内核未提供 `io` 时跳过该视图，ABI 对照仍为 43 项。待统一验证。
 
+### PID 限额事件通知
+
+`pids.events` 和 `pids.events.local` 已接入 `EPOLLPRI`。`userns` 在子组、父组分别触发创建失败，再切换 `pids_localevents` 从未委派的后代发起请求。Linux 与 MiniOS 共用计数对照，MiniOS 分支另检查四份独立监听的通知范围、`dup` 后分段读取确认和撤销唤醒。沿用 43 项，待统一验证。
+
 ### PID 控制器重新委派
 
 `userns` 在成员仍留在子组时撤销 `pids`，再次委派后检查新上限、当前人数、峰值和事件初值。原 `pids.max` 描述符读写均应返回 `ENODEV`，此前被禁止的 fork 应可成功。沿用 43 项，待统一验证。

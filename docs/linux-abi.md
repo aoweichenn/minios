@@ -149,6 +149,8 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 ### `pids` 重新委派（待验证）
 
+默认模式下，实际拒绝创建的组通知 `pids.events.local`，该组及其非根祖先通知 `pids.events`。挂载 `pids_localevents` 后两份文件都显示发起组的拒绝历史，但 Linux 6.12 只通知发起组的本地文件。未委派的后代归最近有控制器的祖先。MiniOS 通过 `EPOLLPRI | EPOLLERR` 报告变化，偏移零的非空读取确认对应快照。
+
 撤销 `pids` 后五个控制器文件消失，旧描述符读写返回 `ENODEV`。重新委派时，`pids.max` 恢复为 `max`，`pids.current` 和 `pids.peak` 从子树当前线程数开始，`pids.events` 和 `pids.events.local` 从零开始。只有 `pids.max` 可写。
 
 ### `cpu.stat` 运行时间（待验证）

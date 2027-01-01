@@ -310,6 +310,13 @@ struct CgroupCpuStats {
     }
 };
 
+// Cumulative counter changes are published with the counter under the
+// group lock. Poll reads only the version, without taking that lock.
+struct CgroupCounterEvent {
+    lib::Atomic<u64> version{0};
+    sched::WaitQueueHead waiters{};
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -442,6 +449,12 @@ struct Cgroup {
     u64 pids_events_local = 0;
     // Failed forks attributed to the requesting pids controller, regardless of which limit was hit.
     u64 pids_fork_failures = 0;
+    CgroupCounterEvent pids_subtree_changes{};
+    CgroupCounterEvent pids_local_changes{};
+    // The hierarchy registry owns one reference while either wake is pending.
+    lib::ListHead pids_pending_link{};
+    bool pids_subtree_pending = false;
+    bool pids_local_pending = false;
     lib::Atomic<bool> freeze_request{false};
     // Subtree activity and watch links are serialized by the scheduler's
     // activity lock. Poll only samples the generation and revocation bit.

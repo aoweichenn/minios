@@ -129,6 +129,14 @@ struct CgroupFileData {
         return this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_KIND ||
                this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_STAT_LOCAL_KIND;
     }
+    [[nodiscard]] bool pids_events() const {
+        return this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND ||
+               this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
+    }
+    [[nodiscard]] proc::CgroupCounterEvent& pids_changes() const {
+        const auto local = this->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
+        return local ? this->group->pids_local_changes : this->group->pids_subtree_changes;
+    }
     [[nodiscard]] bool revoked() const {
         if (this->cpu_stats()) {
             return this->group->events_revoked.load();
@@ -1210,10 +1218,13 @@ void render_pids_value(proc::Cgroup* group, CgroupOutput& out, bool peak) {
     out.append_char('\n');
 }
 
-void render_pids_events(proc::Cgroup* group, CgroupOutput& out, bool local) {
+void render_pids_events(const CgroupFileData& data, CgroupOutput& out, u64& version) {
+    const auto* const group = data.group;
+    const auto local = data.kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
     u64 events = 0;
     {
         sync::IrqLockGuard guard(group->lock);
+        version = data.pids_changes().version.load();
         if (proc::container::cgroup_mount_flags() & proc::MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG) {
             events = group->pids_fork_failures;
         } else {
@@ -1790,12 +1801,9 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_pids_value(group, out, true);
             break;
         }
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND: {
-            render_pids_events(group, out, false);
-            break;
-        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND: {
-            render_pids_events(group, out, true);
+            render_pids_events(data, out, state->snapshot_version);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_FREEZE_KIND: {
@@ -1873,6 +1881,7 @@ extern const FileOps MINIOS_FS_CGROUPFS_RW_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_EVENTS_FILE_OPS;
+extern const FileOps MINIOS_FS_CGROUPFS_PIDS_EVENTS_FILE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_FILE_INODE_OPS;
 
@@ -1929,9 +1938,7 @@ Inode* make_cgroup_file(Superblock* sb, const CgroupFileData& description) {
                               kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND;
     const auto pids_stats = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND ||
                             kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_PEAK_KIND;
-    const auto pids_events = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_KIND ||
-                             kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_EVENTS_LOCAL_KIND;
-    const auto stats = (memory_stats || data->cpu_stats()) || (pids_stats || pids_events);
+    const auto stats = (memory_stats || data->cpu_stats()) || (pids_stats || data->pids_events());
     if (stats || kind == CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND) {
         constexpr u32 MINIOS_FS_CGROUPFS_STATS_READ_MODE = 0444;
         inode->mode = MINIOS_FS_CGROUPFS_STATS_READ_MODE;
@@ -1945,6 +1952,8 @@ Inode* make_cgroup_file(Superblock* sb, const CgroupFileData& description) {
         inode->fops = &MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS;
     } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_EVENTS_KIND) {
         inode->fops = &MINIOS_FS_CGROUPFS_EVENTS_FILE_OPS;
+    } else if (data->pids_events()) {
+        inode->fops = &MINIOS_FS_CGROUPFS_PIDS_EVENTS_FILE_OPS;
     }
     inode->fs_priv = data;
     inode->init_lists();
@@ -2262,6 +2271,30 @@ u32 events_poll(File* file, sched::WaitQueueHead** queue) {
     return notification_mask(changed || group.events_revoked.load());
 }
 
+i64 pids_events_open(File* file) {
+    const auto& data = *static_cast<CgroupFileData*>(file->inode->fs_priv);
+    lib::ScopedOwner<CgroupFileState> state(new CgroupFileState());
+    if (!state) {
+        return static_cast<i64>(MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    state->notification_seen.store(data.pids_changes().version.load());
+    if (data.revoked()) {
+        return static_cast<i64>(MINIOS_FS_ERROR_NO_DEVICE_CODE);
+    }
+    file->priv = state.release();
+    return 0;
+}
+
+u32 pids_events_poll(File* file, sched::WaitQueueHead** queue) {
+    const auto& data = *static_cast<CgroupFileData*>(file->inode->fs_priv);
+    const auto& state = *static_cast<CgroupFileState*>(file->priv);
+    auto& changes = data.pids_changes();
+    if (queue) {
+        *queue = &changes.waiters;
+    }
+    return notification_mask(data.revoked() || state.notification_seen.load() != changes.version.load());
+}
+
 i64 partition_open(File* file) {
     auto& group = *static_cast<CgroupFileData*>(file->inode->fs_priv)->group;
     const auto epoch = group.partition_epoch.load();
@@ -2351,7 +2384,7 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
     const auto remaining = snapshot->size - file->offset;
     const auto count = capacity < remaining ? capacity : remaining;
     memcpy(buf, snapshot->bytes + file->offset, count);
-    const auto acknowledges = partition || state->event_group;
+    const auto acknowledges = data->pids_events() || (partition || state->event_group);
     const auto first_chunk = count && !file->offset;
     if (acknowledges && first_chunk) {
         state->notification_seen.store(state->snapshot_version);
@@ -3641,6 +3674,13 @@ const FileOps MINIOS_FS_CGROUPFS_EVENTS_FILE_OPS = {
     .poll = events_poll,
     .close = cgroupfs_close,
     .open = events_open,
+};
+
+const FileOps MINIOS_FS_CGROUPFS_PIDS_EVENTS_FILE_OPS = {
+    .read = cgroupfs_read,
+    .poll = pids_events_poll,
+    .close = cgroupfs_close,
+    .open = pids_events_open,
 };
 
 const FileOps MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS = {

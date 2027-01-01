@@ -418,6 +418,7 @@ MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 arch::CpuMask g_isolated_cpus{};
 constinit lib::ListHead g_partition_changes;
+constinit lib::ListHead g_pids_changes;
 CgroupNamespace g_root_cgroup_namespace{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
@@ -1569,6 +1570,46 @@ void pids_uncharge_hierarchy(Cgroup* group) {
     }
 }
 
+// Both registry and group lock held. Coalesce wakeups, never increments.
+void queue_pids_change_locked(Cgroup& group, bool local) {
+    if (group.pids_pending_link.empty()) {
+        get_cgroup(&group);
+        g_pids_changes.push_back(&group.pids_pending_link);
+    }
+    auto& pending = local ? group.pids_local_pending : group.pids_subtree_pending;
+    auto& changes = local ? group.pids_local_changes : group.pids_subtree_changes;
+    pending = true;
+    changes.version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
+void notify_pids_changes() {
+    for (;;) {
+        Cgroup* group = nullptr;
+        bool local = false;
+        bool subtree = false;
+        {
+            sync::IrqLockGuard registry(g_ct_lock);
+            auto* const link = g_pids_changes.pop_front();
+            if (!link) {
+                return;
+            }
+            group = lib::container_of(link, &Cgroup::pids_pending_link);
+            local = group->pids_local_pending;
+            subtree = group->pids_subtree_pending;
+            group->pids_local_pending = false;
+            group->pids_subtree_pending = false;
+        }
+        // Callbacks may take epoll, task and run queue locks.
+        if (local) {
+            group->pids_local_changes.waiters.wake_all();
+        }
+        if (subtree) {
+            group->pids_subtree_changes.waiters.wake_all();
+        }
+        destroy_cgroup(group);
+    }
+}
+
 bool pids_try_charge_hierarchy_locked(Cgroup* group) {
     if (!group || group == &g_root_cgroup) {
         return true;
@@ -1596,18 +1637,24 @@ bool pids_try_charge_hierarchy_locked(Cgroup* group) {
         }
     }
     if (over_limit) {
+        const auto local = (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG) != 0;
         {
             sync::IrqLockGuard guard(requester->lock);
             ++requester->pids_fork_failures;
-        }
-        if (cgroup_mount_flags() & MINIOS_PROC_CONTAINER_MOUNT_PIDS_LOCALEVENTS_FLAG) {
-            return false;
+            if (local) {
+                // Both files report the requesting group's history in
+                // local mode, but Linux signals only the local file.
+                queue_pids_change_locked(*requester, true);
+                return false;
+            }
         }
         for (auto* cursor = over_limit; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
             sync::IrqLockGuard guard(cursor->lock);
             ++cursor->pids_events;
+            queue_pids_change_locked(*cursor, false);
             if (cursor == over_limit) {
                 ++cursor->pids_events_local;
+                queue_pids_change_locked(*cursor, true);
             }
         }
         return false;
@@ -2505,6 +2552,10 @@ void change_pids_delegation_locked(Cgroup& child, bool enabled) {
     child.pids_events_local = 0;
     child.pids_fork_failures = 0;
     child.pids_epoch.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (!enabled) {
+        queue_pids_change_locked(child, false);
+        queue_pids_change_locked(child, true);
+    }
 }
 
 i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
@@ -2639,6 +2690,9 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
 
 i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     const auto result = update_subtree_control(group, enable, disable);
+    if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT)) {
+        notify_pids_changes();
+    }
     if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT)) {
         cgroup_refresh_all_task_weights();
     }
@@ -2965,6 +3019,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     }
     sched::revoke_cgroup_events(*child);
+    notify_pids_changes();
     if (refresh) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
     }
@@ -3234,6 +3289,7 @@ i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool 
     if (!parent) {
         return 0;
     }
+    i64 admission = 0;
     {
         sync::IrqLockGuard registry(g_ct_lock);
         sync::IrqLockGuard membership(parent->cgroup_membership_lock);
@@ -3243,11 +3299,14 @@ i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool 
                 return error;
             }
         }
-        const auto error = attach_group_locked(child, target ? target : parent->cgroup, enforce_pids_limit);
-        if (error) {
-            return error;
+        admission = attach_group_locked(child, target ? target : parent->cgroup, enforce_pids_limit);
+        if (!admission) {
+            child.requested_cpus = parent->requested_cpus;
         }
-        child.requested_cpus = parent->requested_cpus;
+    }
+    if (admission) {
+        notify_pids_changes();
+        return admission;
     }
     PidNamespace* pending = nullptr;
     if (!child.leader && parent->process) {

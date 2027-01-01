@@ -32690,7 +32690,8 @@ bool write_pid_to_cgroup_file(const char* path, uint32_t pid) {
 
 class CgroupEventWatch {
 public:
-    explicit CgroupEventWatch(const char* path) : fd_(open(path, O_RDONLY)), ep_(epoll_create1(EPOLL_CLOEXEC)) {}
+    explicit CgroupEventWatch(const char* path, bool enabled = true)
+            : fd_(enabled ? open(path, O_RDONLY) : -1), ep_(enabled ? epoll_create1(EPOLL_CLOEXEC) : -1) {}
     CgroupEventWatch(const CgroupEventWatch&) = delete;
     CgroupEventWatch& operator=(const CgroupEventWatch&) = delete;
     ~CgroupEventWatch() {
@@ -32734,6 +32735,9 @@ public:
         constexpr auto MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES = 64;
         constexpr char MINIOS_LAB_FS_CGROUP_EVENT_THAW[] = "0\n";
         char text[MINIOS_LAB_FS_CGROUP_EVENT_BUFFER_BYTES]{};
+        if (!this->pending() || lseek(this->fd_, 0, SEEK_SET)) {
+            return false;
+        }
         const auto shared = dup(this->fd_);
         if (shared < 0) {
             return false;
@@ -32743,21 +32747,21 @@ public:
         if (first != 1 || !this->quiet()) {
             return false;
         }
-        if (!write_text_to_path(thaw, MINIOS_LAB_FS_CGROUP_EVENT_THAW)) {
+        if (thaw && !write_text_to_path(thaw, MINIOS_LAB_FS_CGROUP_EVENT_THAW)) {
             return false;
         }
         const auto count = read(this->fd_, text + 1, sizeof(text) - 1);
         if (count != static_cast<decltype(read(this->fd_, text, 1))>(strlen(expected) - 1)) {
             return false;
         }
-        return !strcmp(text, expected) && this->pending();
+        return !strcmp(text, expected) && (thaw ? this->pending() : this->quiet());
     }
-    bool revoked() const {
+    bool revoked(decltype(STDIN_FILENO) code = ENOENT) const {
         char value = 0;
         if (!this->pending() || lseek(this->fd_, 0, SEEK_SET)) {
             return false;
         }
-        return read(this->fd_, &value, 1) == -1 && errno == ENOENT;
+        return read(this->fd_, &value, 1) == -1 && errno == code;
     }
 
 private:
@@ -33669,6 +33673,11 @@ bool cgroup_pids_redelegate() {
     constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_NO_EVENTS[] = "max 0\n";
     const auto* const control = MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL;
     const auto* const limit = MINIOS_LAB_FS_CGROUP_PIDS_GROUP_MAX;
+    const auto observe = running_minios();
+    const CgroupEventWatch watch(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_EVENTS, observe);
+    if (observe && (!watch.attach() || !watch.quiet())) {
+        return false;
+    }
     if (!write_text_to_path(limit, MINIOS_LAB_FS_PIDS_DELEGATE_DENY)) {
         return false;
     }
@@ -33686,6 +33695,9 @@ bool cgroup_pids_redelegate() {
         errno == ENODEV;
     (void)close(old);
     if (!enabled || !(stale_read && stale_write)) {
+        return false;
+    }
+    if (observe && !watch.revoked(ENODEV)) {
         return false;
     }
     if (!cgroup_file_matches(limit, MINIOS_LAB_FS_PIDS_DELEGATE_UNLIMITED) ||
@@ -33725,8 +33737,33 @@ bool cgroup_pids_undelegated_fork() {
 // First reject at the leaf, then at its parent. Local mode selects the
 // history of failed forks at the requesting group, even across remounts.
 bool cgroup_pids_event_checks() {
+    constexpr char MINIOS_LAB_FS_PIDS_EVENTS_FIRST[] = "max 1\n";
+    constexpr char MINIOS_LAB_FS_PIDS_EVENTS_SECOND[] = "max 2\n";
+    constexpr char MINIOS_LAB_FS_PIDS_EVENTS_THIRD[] = "max 3\n";
+    const auto observe = running_minios();
+    const CgroupEventWatch child(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_EVENTS, observe);
+    const CgroupEventWatch child_local(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_EVENTS_LOCAL, observe);
+    const CgroupEventWatch parent(MINIOS_LAB_FS_CGROUP_PARENT_PIDS_EVENTS, observe);
+    const CgroupEventWatch parent_local(MINIOS_LAB_FS_CGROUP_PARENT_PIDS_EVENTS_LOCAL, observe);
+    if (observe) {
+        const CgroupEventWatch* const watches[] = {&child, &child_local, &parent, &parent_local};
+        for (const auto* watch : watches) {
+            if (!watch->attach() || !watch->quiet()) {
+                return false;
+            }
+        }
+    }
     if (!cgroup_fork_rejected() || !cgroup_pids_events_match("max 1\n", "max 1\n", "max 0\n")) {
         return false;
+    }
+    if (observe) {
+        if (!child.short_read(nullptr, MINIOS_LAB_FS_PIDS_EVENTS_FIRST) ||
+            !child_local.acknowledge(MINIOS_LAB_FS_PIDS_EVENTS_FIRST)) {
+            return false;
+        }
+        if (!parent.acknowledge(MINIOS_LAB_FS_PIDS_EVENTS_FIRST) || !parent_local.quiet()) {
+            return false;
+        }
     }
     if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_MAX, "max\n")) {
         return false;
@@ -33736,6 +33773,15 @@ bool cgroup_pids_event_checks() {
     }
     if (!cgroup_fork_rejected() || !cgroup_pids_events_match("max 1\n", "max 2\n", "max 1\n")) {
         return false;
+    }
+    if (observe) {
+        if (!child.quiet() || !child_local.quiet()) {
+            return false;
+        }
+        if (!parent.acknowledge(MINIOS_LAB_FS_PIDS_EVENTS_SECOND) ||
+            !parent_local.acknowledge(MINIOS_LAB_FS_PIDS_EVENTS_FIRST)) {
+            return false;
+        }
     }
     if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_CURRENT, "1\n") ||
         !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_PEAK, "2\n")) {
@@ -33752,7 +33798,12 @@ bool cgroup_pids_event_checks() {
         cgroup_mount_options_match(false, true) && cgroup_pids_events_match("max 2\n", "max 0\n", "max 0\n");
     const auto rejected = cgroup_pids_undelegated_fork();
     const auto counted = cgroup_pids_events_match("max 3\n", "max 0\n", "max 0\n");
+    const auto requester = !observe || (child.quiet() && child_local.acknowledge(MINIOS_LAB_FS_PIDS_EVENTS_THIRD));
+    const auto ancestors = !observe || (parent.quiet() && parent_local.quiet());
     if (!cgroup_remount(MINIOS_LAB_FS_CGROUP_MOUNT_DEFAULTS)) {
+        return false;
+    }
+    if (!requester || !ancestors) {
         return false;
     }
     if (!selected || !rejected) {

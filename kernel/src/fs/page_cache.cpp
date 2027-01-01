@@ -336,7 +336,8 @@ CachedPage* get_page(Inode* inode, u64 page_index, FileError* failure, bool* blo
     const auto shared = inode->sb && !inode->sb->private_mount;
     proc::container::AllocationScope allocation(shared ? nullptr : owner);
     constexpr char MINIOS_FS_CACHE_SHMEM_TYPE[] = "tmpfs";
-    const auto shmem = inode->sb && !strcmp(inode->sb->fs_type, MINIOS_FS_CACHE_SHMEM_TYPE);
+    const auto tmpfs = inode->sb && !strcmp(inode->sb->fs_type, MINIOS_FS_CACHE_SHMEM_TYPE);
+    const auto shmem = inode->shm_segment || tmpfs;
     const auto kind =
         shmem ? mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_SHMEM_CACHE : mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_CACHE;
     const auto pa = mm::buddy::alloc_kernel_pages(0, true, kind);
@@ -651,6 +652,19 @@ void discard_inode(Inode* inode) {
     }
     sync::IrqLockGuard guard(g_pc_lock);
     discard_locked(inode);
+}
+
+u64 cached_offset_mask(const Inode& inode) {
+    constexpr usize MINIOS_FS_CACHE_OFFSET_MASK_BITS = sizeof(u64) * __CHAR_BIT__;
+    sync::IrqLockGuard guard(g_pc_lock);
+    u64 mask = 0;
+    for (auto* link = inode.cached_pages.next; link != &inode.cached_pages; link = link->next) {
+        const auto* const page = lib::container_of(link, &CachedPage::inode_link);
+        if (page->page_index < MINIOS_FS_CACHE_OFFSET_MASK_BITS) {
+            mask |= 1ULL << page->page_index;
+        }
+    }
+    return mask;
 }
 
 usize shrink_lru(usize target_pages, u64* retry_us, mm::ReclaimMode mode) {

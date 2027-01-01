@@ -662,6 +662,10 @@ bool fsync(File* file);
 [[nodiscard]] abi::PublishResult copy_to_path(File* source, const char* path, bool append = false);
 // 创建无目录项的可读写 tmpfs 文件。失败返回空，调用方 close 时释放暂存空间。
 [[nodiscard]] File* open_temporary();
+// Borrow a pinned System V tmpfs inode. Count each resident logical offset
+// once across the cache and backing index, up to one 64-bit mask. Holds the
+// tmpfs data lock then cache lock; O(segment pages), no allocation or I/O.
+[[nodiscard]] usize shm_resident_pages(const Inode& inode);
 void close(File* file);
 
 bool mkdir(const char* path);

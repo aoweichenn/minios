@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `SEM_INFO` 与 `SHM_INFO`（待验证）
+
+`SEM_INFO` 用 `semusz` 返回已用集合数，`semaem` 返回其成员总数，`semmap` 保持系统容量。`SHM_INFO` 的 `shm_tot` 是按页向上取整的段容量，`shm_rss` 是其中已有缓存或后备的页数。仅创建或附加不会填满整个段。空命名空间的状态查询返回 0。
+
 ### System V IPC 的 PID 视图（待验证）
 
 `msg_lspid`、`msg_lrpid`、`shm_cpid`、`shm_lpid` 和 `semctl(GETPID)` 根据读取者的 PID 命名空间返回进程号。不可见的进程显示为 0；进程退出后仍可读取最后保存的编号。`GETPID` 校验成员下标，越界返回 `EINVAL`。成功的 `semop` 只更新所涉及的成员，`SETALL` 更新全部成员。

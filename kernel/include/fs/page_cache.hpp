@@ -95,6 +95,10 @@ bool sync_inode(Inode* inode);
 // 调用方须已阻止并发修改并撤销旧映射。非零截断先同步保留范围。时间与缓存页数成正比。
 void discard_inode(Inode* inode);
 
+// Snapshot the first 64 page offsets of a pinned inode under the cache
+// lock. One bit per offset, O(cached pages), no allocation or I/O.
+[[nodiscard]] u64 cached_offset_mask(const Inode& inode);
+
 // Best-effort LRU eviction down to target_pages. A thread marked as an
 // I/O flusher may only detach clean, unpinned pages in either reclaim API.
 // If supplied, retry_us receives the earliest monotonic deadline among

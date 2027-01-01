@@ -1196,6 +1196,24 @@ bool remove_whiteout(Inode& directory, const char* name) {
 }
 }  // namespace tmpfs
 
+usize shm_resident_pages(const Inode& inode) {
+    if (!inode.shm_segment || inode.iops != &MINIOS_FS_TMPFS_INODE_OPS) {
+        return 0;
+    }
+    constexpr usize MINIOS_FS_TMPFS_SHM_MASK_BITS = sizeof(u64) * __CHAR_BIT__;
+    auto* const data = static_cast<TmpInodeData*>(inode.fs_priv);
+    sync::IrqLockGuard guard(data->lock);
+    const auto cached = page_cache::cached_offset_mask(inode);
+    const auto pages = inode.size / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    usize resident = 0;
+    for (usize offset = 0; offset < pages && offset < MINIOS_FS_TMPFS_SHM_MASK_BITS; ++offset) {
+        if ((cached & (1ULL << offset)) || tmp_page_covered_locked(data, offset)) {
+            ++resident;
+        }
+    }
+    return resident;
+}
+
 File* open_temporary() {
     lib::ScopedOwner<File> file(new File());
     if (!file) {

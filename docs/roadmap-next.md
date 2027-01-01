@@ -46,6 +46,8 @@
 
 [System V IPC 进程号](next-progress.md#ipc-进程号和信号量成员)已按查询者的 PID 命名空间显示，`GETPID` 逐成员记录，待统一验证。
 
+[信号量和共享内存用量](next-progress.md#信号量和共享内存用量)已区分配额、已创建对象和实际驻留页，待统一验证。
+
 `capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。

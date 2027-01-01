@@ -127,6 +127,30 @@ static void test_tmpfs_limits() {
     lib::kprintf("[limits] tmpfs sparse 1 GiB + sync: PASS\n");
 }
 
+static void test_shm_resident_pages() {
+    constexpr usize MINIOS_FS_TEST_SHM_LAST_INDEX = 63;
+    constexpr usize MINIOS_FS_TEST_SHM_RESIDENT_COUNT = 2;
+    lib::ScopedOwner<File, close> file(open_temporary());
+    KASSERT(file, "shared memory backing file");
+    auto& inode = *file->inode;
+    inode.shm_segment = true;
+    inode.size = (MINIOS_FS_TEST_SHM_LAST_INDEX + 1) * mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    KASSERT(!shm_resident_pages(inode), "sparse shared memory counted as resident");
+    auto* const tail = page_cache::get_page(&inode, MINIOS_FS_TEST_SHM_LAST_INDEX);
+    KASSERT(tail, "last shared offset");
+    page_cache::mark_dirty(tail);
+    page_cache::release_page(tail);
+    KASSERT(shm_resident_pages(inode) == 1, "missing last cached offset");
+    KASSERT(page_cache::sync_inode(&inode), "persist shared offset");
+    KASSERT(shm_resident_pages(inode) == 1, "cache and backing counted twice");
+    auto* const head = page_cache::get_page(&inode, 0);
+    KASSERT(head, "first shared offset");
+    page_cache::release_page(head);
+    KASSERT(shm_resident_pages(inode) == MINIOS_FS_TEST_SHM_RESIDENT_COUNT, "missing disjoint offset");
+    KASSERT(page_cache::invalidate_inode(&inode), "discard shared cache");
+    KASSERT(shm_resident_pages(inode) == 1, "lost backing-only page");
+}
+
 static void test_page_cache_sparse_index() {
     page_cache::shrink_lru(0);
     Inode node{};
@@ -2349,6 +2373,7 @@ void check_filesystems() {
     test_verity_page_validation();
     test_minifs_verity_persistence();
     test_tmpfs_limits();
+    test_shm_resident_pages();
     test_vfs_limits();
     test_read_failure_not_cached();
     test_unlink_directory_rules();

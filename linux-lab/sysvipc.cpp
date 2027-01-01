@@ -988,6 +988,55 @@ bool message_limits() {
     return !msgctl(queue, IPC_RMID, nullptr) && valid;
 }
 
+bool ipc_usage_statistics() {
+    constexpr auto MINIOS_LAB_SYSVIPC_USAGE_MODE = IPC_CREAT | 0600;
+    constexpr auto MINIOS_LAB_SYSVIPC_USAGE_MEMBERS = 3;
+    constexpr auto MINIOS_LAB_SYSVIPC_USAGE_PAGE_BYTES = 4096;
+    constexpr auto MINIOS_LAB_SYSVIPC_USAGE_PAGES = 2;
+    const auto read_shm = [](shm_info& info) { return shmctl(0, SHM_INFO, reinterpret_cast<shmid_ds*>(&info)) >= 0; };
+    seminfo old_sem{};
+    shm_info old_shm{};
+    if (semctl(0, 0, SEM_INFO, &old_sem) < 0 || !read_shm(old_shm)) {
+        return false;
+    }
+    IpcIdentifiers ids;
+    ids.set = semget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_USAGE_MEMBERS, MINIOS_LAB_SYSVIPC_USAGE_MODE);
+    ids.segment = shmget(IPC_PRIVATE, MINIOS_LAB_SYSVIPC_USAGE_PAGE_BYTES + 1, MINIOS_LAB_SYSVIPC_USAGE_MODE);
+    if (ids.set < 0 || ids.segment < 0) {
+        return false;
+    }
+    seminfo active{};
+    if (semctl(0, 0, SEM_INFO, &active) < 0 || active.semusz != old_sem.semusz + 1) {
+        return false;
+    }
+    if (active.semaem != old_sem.semaem + MINIOS_LAB_SYSVIPC_USAGE_MEMBERS || active.semmap != old_sem.semmap) {
+        return false;
+    }
+    shm_info usage{};
+    if (!read_shm(usage) || usage.shm_tot != old_shm.shm_tot + MINIOS_LAB_SYSVIPC_USAGE_PAGES) {
+        return false;
+    }
+    if (usage.shm_rss != old_shm.shm_rss || usage.__used_ids != old_shm.__used_ids + 1) {
+        return false;
+    }
+    auto* const address = shmat(ids.segment, nullptr, 0);
+    if (address == reinterpret_cast<void*>(-1)) {
+        return false;
+    }
+    auto* const bytes = static_cast<volatile uint_least8_t*>(address);
+    bytes[MINIOS_LAB_SYSVIPC_USAGE_PAGE_BYTES] = 1;
+    const auto single = read_shm(usage) && usage.shm_rss == old_shm.shm_rss + 1;
+    bytes[0] = 1;
+    const auto both = read_shm(usage) && usage.shm_rss == old_shm.shm_rss + MINIOS_LAB_SYSVIPC_USAGE_PAGES;
+    if (shmdt(address) || !single) {
+        return false;
+    }
+    if (!both || !read_shm(usage)) {
+        return false;
+    }
+    return usage.shm_rss == old_shm.shm_rss + MINIOS_LAB_SYSVIPC_USAGE_PAGES;
+}
+
 int32_t status_commands() {
     const auto msgid = msgget(MINIOS_LAB_SYSVIPC_STATUS_MSG_KEY, IPC_CREAT | IPC_EXCL | 0600);
     if (msgid < 0) {
@@ -1150,6 +1199,10 @@ int32_t run_tests() {
     if (!ipc_pid_projections()) {
         constexpr auto MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR = 651;
         return MINIOS_LAB_SYSVIPC_PID_PROJECTION_ERROR;
+    }
+    if (!ipc_usage_statistics()) {
+        constexpr auto MINIOS_LAB_SYSVIPC_USAGE_ERROR = 652;
+        return MINIOS_LAB_SYSVIPC_USAGE_ERROR;
     }
     const auto status_result = status_commands();
     if (status_result) {

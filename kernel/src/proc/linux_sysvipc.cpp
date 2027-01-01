@@ -258,7 +258,7 @@ IpcSemSet* sem_at_locked(IpcNamespace& ns, usize index) {
 }
 
 i64 highest_sem_index_locked(const IpcNamespace& ns) {
-    i64 highest = -1;
+    i64 highest = 0;
     for (usize i = 0; i < MINIOS_PROC_IPC_SEM_SET_LIMIT; ++i) {
         if (ns.sem_sets[i].used) {
             highest = static_cast<i64>(i);
@@ -269,21 +269,23 @@ i64 highest_sem_index_locked(const IpcNamespace& ns) {
 
 void fill_sem_info(const IpcNamespace& ns, LinuxSemInfo& info, bool active_counts) {
     i32 active = 0;
+    i32 members = 0;
     for (const auto& set : ns.sem_sets) {
         if (set.used) {
             ++active;
+            members += static_cast<i32>(set.nsems);
         }
     }
-    info.semmap = active_counts ? active : static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT);
+    info.semmap = static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT);
     info.semmni = static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT);
     info.semmns = static_cast<i32>(MINIOS_PROC_IPC_SEM_SET_LIMIT * MINIOS_PROC_IPC_SEM_COUNT_LIMIT);
     info.semmnu = static_cast<i32>(MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT);
     info.semmsl = static_cast<i32>(MINIOS_PROC_IPC_SEM_COUNT_LIMIT);
     info.semopm = static_cast<i32>(MINIOS_PROC_IPC_SEM_OP_LIMIT);
     info.semume = static_cast<i32>(MINIOS_PROC_LINUX_SYSVIPC_UNDO_LIMIT);
-    info.semusz = info.semume;
+    info.semusz = active_counts ? active : static_cast<i32>(sizeof(SemUndoRecord));
     info.semvmx = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
-    info.semaem = MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
+    info.semaem = active_counts ? members : MINIOS_PROC_IPC_SEM_VALUE_LIMIT;
 }
 
 IpcShmSegment* shm_at_locked(IpcNamespace& ns, usize index) {
@@ -295,7 +297,7 @@ IpcShmSegment* shm_at_locked(IpcNamespace& ns, usize index) {
 }
 
 i64 highest_shm_index_locked(const IpcNamespace& ns) {
-    i64 highest = -1;
+    i64 highest = 0;
     for (usize i = 0; i < MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT; ++i) {
         if (ns.shm_segments[i].used) {
             highest = static_cast<i64>(i);
@@ -305,13 +307,16 @@ i64 highest_shm_index_locked(const IpcNamespace& ns) {
 }
 
 void fill_shm_info(const IpcNamespace& ns, LinuxShmInfo& info) {
+    static_assert(MINIOS_PROC_IPC_SHM_MAX_PAGES <= sizeof(u64) * __CHAR_BIT__);
     for (const auto& segment : ns.shm_segments) {
         if (!segment.used) {
             continue;
         }
         ++info.used_ids;
         info.shm_tot += segment.mapping_bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        info.shm_rss += segment.mapping_bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES;
+        if (segment.file && segment.file->inode) {
+            info.shm_rss += fs::shm_resident_pages(*segment.file->inode);
+        }
     }
 }
 

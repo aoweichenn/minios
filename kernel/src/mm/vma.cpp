@@ -1325,7 +1325,8 @@ vaddr_t mm_mmap_file(MmStruct* mm, fs::File* file, u64 file_offset, usize length
     area.flags = (prot_flags & MINIOS_MM_VMA_PERMISSION_MASK) | MINIOS_MM_VMA_FILE_MASK |
                  (shared ? MINIOS_MM_VMA_SHARED_MASK : 0U);
     constexpr char MINIOS_MM_VMA_SHMEM_TYPE[] = "tmpfs";
-    if (ino->sb && !strcmp(ino->sb->fs_type, MINIOS_MM_VMA_SHMEM_TYPE)) {
+    const auto tmpfs = ino->sb && !strcmp(ino->sb->fs_type, MINIOS_MM_VMA_SHMEM_TYPE);
+    if (ino->shm_segment || tmpfs) {
         area.flags |= MINIOS_MM_VMA_SHMEM_MASK;
     }
     if (readonly_shared) {

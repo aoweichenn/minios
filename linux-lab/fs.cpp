@@ -23046,6 +23046,113 @@ struct LabMountIds {
     bool root = false;
 };
 
+constexpr auto MINIOS_LAB_FS_LISTMOUNT_NUMBER = 458;
+constexpr auto MINIOS_LAB_FS_LISTMOUNT_REVERSE = 1U;
+constexpr auto MINIOS_LAB_FS_LISTMOUNT_ROOT = UINT64_MAX;
+constexpr auto MINIOS_LAB_FS_MOUNT_REQUEST_V0_BYTES = 24U;
+constexpr auto MINIOS_LAB_FS_MOUNT_REQUEST_V1_BYTES = 32U;
+struct LabMountRequest {
+    decltype(LabStatx::mask) size = MINIOS_LAB_FS_MOUNT_REQUEST_V1_BYTES;
+    decltype(LabStatx::mask) spare = 0;
+    decltype(LabStatx::mount_id) mount = MINIOS_LAB_FS_LISTMOUNT_ROOT;
+    decltype(LabStatx::mount_id) parameter = 0;
+    decltype(LabStatx::mount_id) namespace_id = 0;
+};
+static_assert(sizeof(LabMountRequest) == MINIOS_LAB_FS_MOUNT_REQUEST_V1_BYTES);
+
+auto list_mounts(const LabMountRequest& request, decltype(LabMountRequest::mount)* out, decltype(sizeof(request)) count,
+                 decltype(request.size) flags = 0) {
+    return syscall(MINIOS_LAB_FS_LISTMOUNT_NUMBER, &request, out, count, flags);
+}
+
+bool list_mount_errors() {
+    constexpr auto MINIOS_LAB_FS_LISTMOUNT_UNKNOWN_FLAG = 2U;
+    constexpr auto MINIOS_LAB_FS_LISTMOUNT_TOO_MANY = 1000001U;
+    constexpr auto MINIOS_LAB_FS_MOUNT_REQUEST_OVERSIZE = 4097U;
+    struct Extended {
+        LabMountRequest request;
+        decltype(LabMountRequest::mount) extension = 0;
+    } extended{};
+    auto& request = extended.request;
+    decltype(request.mount) id = 0;
+    if (list_mounts(request, &id, 1, MINIOS_LAB_FS_LISTMOUNT_UNKNOWN_FLAG) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (list_mounts(request, &id, MINIOS_LAB_FS_LISTMOUNT_TOO_MANY) != -1 || errno != EOVERFLOW) {
+        return false;
+    }
+    if (list_mounts(request, nullptr, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    if (list_mounts(request, nullptr, 0)) {
+        return false;
+    }
+    request.size = MINIOS_LAB_FS_MOUNT_REQUEST_OVERSIZE;
+    if (list_mounts(request, &id, 1) != -1 || errno != E2BIG) {
+        return false;
+    }
+    request.size = MINIOS_LAB_FS_MOUNT_REQUEST_V0_BYTES - 1;
+    if (list_mounts(request, &id, 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    request.size = sizeof(extended);
+    extended.extension = 1;
+    if (list_mounts(request, &id, 1) != -1 || errno != E2BIG) {
+        return false;
+    }
+    extended.extension = 0;
+    if (list_mounts(request, &id, 1) != 1 || id <= UINT32_MAX) {
+        return false;
+    }
+    request.spare = 1;
+    if (list_mounts(request, &id, 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    request = {};
+    request.mount = 1;
+    if (list_mounts(request, &id, 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    request.mount = MINIOS_LAB_FS_LISTMOUNT_ROOT;
+    request.parameter = 1;
+    return list_mounts(request, &id, 1) == -1 && errno == EINVAL;
+}
+
+bool list_mount_order(decltype(LabMountRequest::namespace_id) ns_id) {
+    constexpr auto MINIOS_LAB_FS_LISTMOUNT_TEST_CAPACITY = 64U;
+    LabMountRequest request{};
+    request.size = MINIOS_LAB_FS_MOUNT_REQUEST_V0_BYTES;
+    decltype(request.mount) all[MINIOS_LAB_FS_LISTMOUNT_TEST_CAPACITY]{};
+    const auto count = list_mounts(request, all, MINIOS_LAB_FS_LISTMOUNT_TEST_CAPACITY);
+    if (count <= 1 || count >= MINIOS_LAB_FS_LISTMOUNT_TEST_CAPACITY) {
+        return false;
+    }
+    request.size = sizeof(request);
+    request.namespace_id = ns_id;
+    for (auto i = 0U; i < count; ++i) {
+        decltype(request.mount) next = 0;
+        if (list_mounts(request, &next, 1) != 1 || next != all[i]) {
+            return false;
+        }
+        if (next <= request.parameter) {
+            return false;
+        }
+        request.parameter = next;
+    }
+    decltype(request.mount) previous = 0;
+    if (list_mounts(request, &previous, 1)) {
+        return false;
+    }
+    request.parameter = 0;
+    for (auto i = count; i > 0; --i) {
+        if (list_mounts(request, &previous, 1, MINIOS_LAB_FS_LISTMOUNT_REVERSE) != 1 || previous != all[i - 1]) {
+            return false;
+        }
+        request.parameter = previous;
+    }
+    return !list_mounts(request, &previous, 1, MINIOS_LAB_FS_LISTMOUNT_REVERSE);
+}
+
 bool mount_ids(decltype(STDIN_FILENO) fd, const char* path, LabMountIds& ids) {
     const auto flags = path && path[0] ? 0U : MINIOS_LAB_FS_STATX_EMPTY_FLAG;
     constexpr auto MINIOS_LAB_FS_STATX_BOTH_IDS = MINIOS_LAB_FS_STATX_MOUNT_ID | MINIOS_LAB_FS_STATX_UNIQUE_ID;
@@ -23475,6 +23582,20 @@ int32_t mount_move_check() {
     if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_MOVE_SOURCE_CHILD_VALUE, before_move)) {
         constexpr auto MINIOS_LAB_FS_STATX_MOVE_LOOKUP_ERROR = 32;
         return MINIOS_LAB_FS_STATX_MOVE_LOOKUP_ERROR;
+    }
+    LabMountIds subtree{};
+    if (!mount_ids(AT_FDCWD, MINIOS_LAB_FS_MOVE_SOURCE, subtree)) {
+        return 1;
+    }
+    LabMountRequest descendants{.mount = subtree.unique};
+    decltype(descendants.mount) member = 0;
+    if (list_mounts(descendants, &member, 1) != 1 || member != before_move.unique) {
+        constexpr auto MINIOS_LAB_FS_LISTMOUNT_SUBTREE_ERROR = 34;
+        return MINIOS_LAB_FS_LISTMOUNT_SUBTREE_ERROR;
+    }
+    descendants.parameter = member;
+    if (list_mounts(descendants, &member, 1)) {
+        return 1;
     }
     if (syscall(SYS_mount, MINIOS_LAB_FS_MOVE_SOURCE, MINIOS_LAB_FS_MOVE_TARGET, nullptr, MS_MOVE, nullptr) != 0) {
         return 8;
@@ -24237,6 +24358,13 @@ int32_t mount_detach_check() {
         constexpr auto MINIOS_LAB_FS_STATX_DETACH_ERROR = 20;
         close(held);
         return MINIOS_LAB_FS_STATX_DETACH_ERROR;
+    }
+    const LabMountRequest detached_request{.mount = held_mount.unique};
+    decltype(held_mount.unique) entry = 0;
+    if (list_mounts(detached_request, &entry, 1) != -1 || errno != ENOENT) {
+        constexpr auto MINIOS_LAB_FS_LISTMOUNT_DETACH_ERROR = 21;
+        close(held);
+        return MINIOS_LAB_FS_LISTMOUNT_DETACH_ERROR;
     }
     if (syscall(SYS_fstatfs, held, &detached) || detached.id != before_detach.id) {
         constexpr auto MINIOS_LAB_FS_STATFS_DETACH_ERROR = 19;
@@ -25768,7 +25896,18 @@ bool nsfs_mount_checks() {
     if (!nsfs_mount_delta(second, b) || !nsfs_mount_neighbors(first, a, b)) {
         return false;
     }
+    if (!list_mount_errors() || !list_mount_order(b.id)) {
+        return false;
+    }
+    const LabMountRequest foreign{.namespace_id = a.id};
+    decltype(a.id) entry = 0;
+    if (running_minios() && list_mounts(foreign, &entry, 1) != 1) {
+        return false;
+    }
     if (!set_effective_capabilities(0)) {
+        return false;
+    }
+    if (list_mounts(foreign, &entry, 1) != -1 || errno != ENOENT) {
         return false;
     }
     const auto hidden = syscall(SYS_ioctl, first, MINIOS_LAB_FS_NSFS_MOUNT_NEXT, 0) == -1 && errno == ENOENT;

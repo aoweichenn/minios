@@ -219,6 +219,8 @@ RV64 系统调用号 267。普通文件或目录均可指定目标，文件偏�
 
 ### 文件系统统计（待验证）
 
+`listmount(458)` 接受 24 或 32 字节的 `mnt_id_req`，允许零扩展至 4096 字节，保留字段必须为零。`LSMT_ROOT` 包含根，指定唯一挂载编号时只列其后代。`param` 是不含自身的上次返回编号，0 从头开始；`LISTMOUNT_REVERSE` 反向。返回写入的 64 位编号个数。请求超过 1,000,000 项返回 `EOVERFLOW`，不存在的父挂载、不可见或已释放的命名空间返回 `ENOENT`。
+
 `statx` 在偏移 144 返回挂载编号。默认报告 `STATX_MNT_ID`；请求 `STATX_MNT_ID_UNIQUE` 时优先返回唯一编号，只设置对应掩码。`STATX_ATTR_MOUNT_ROOT` 标识挂载根。`AT_EMPTY_PATH` 支持空字符串和空指针，`AT_FDCWD` 指当前目录；接受 `AT_NO_AUTOMOUNT`，保留请求位或互斥的同步标志返回 `EINVAL`。`name_to_handle_at` 默认写出四字节挂载编号，`AT_HANDLE_MNT_ID_UNIQUE` 改为八字节，`AT_HANDLE_FID` 允许使用已有可解码句柄。句柄缓冲区不足时同时回填长度和挂载编号。
 
 RV64 `statfs(43)` 跟随最终符号链接，`fstatfs(44)` 查询描述符实际持有的文件系统。两者返回 120 字节，含 64 位文件系统标识、255 字节文件名上限和四个清零的保留字。`f_frsize` 等于 `f_bsize`，`f_bavail` 等于 `f_bfree`。`f_flags` 设置 `ST_VALID`，映射只读、nosuid、nodev、noexec、同步、noatime、nodiratime、relatime 和 nosymfollow。空路径返回 `ENOENT`，4096 字节内无终止符返回 `ENAMETOOLONG`，无效描述符返回 `EBADF`，用户地址无效返回 `EFAULT`。

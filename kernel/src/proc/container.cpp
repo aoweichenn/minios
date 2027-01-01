@@ -1283,6 +1283,29 @@ MountNamespace* adjacent_mnt_ns(MountNamespace& start, const sched::Credentials&
     }
 }
 
+MountNamespace* lookup_mnt_ns(const sched::Task& caller, u64 id) {
+    auto* const own = caller.mnt_ns ? caller.mnt_ns : &g_root_mnt_ns;
+    if (!id || id == own->id) {
+        get_mnt_ns(own);
+        return own;
+    }
+    sync::IrqLockGuard registry(g_mnt_ns_lock);
+    auto* const head = &g_root_mnt_ns.registry_link;
+    auto* cursor = head;
+    do {
+        auto* const candidate = lib::container_of(cursor, &MountNamespace::registry_link);
+        if (candidate->id == id) {
+            if (!may_list_mount_namespace(caller.credentials, *candidate)) {
+                return nullptr;
+            }
+            get_mnt_ns(candidate);
+            return candidate;
+        }
+        cursor = cursor->next;
+    } while (cursor != head);
+    return nullptr;
+}
+
 MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
     auto* const ns = new MountNamespace();
     if (!ns) {

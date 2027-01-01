@@ -880,9 +880,20 @@ usize list_mounts(char* buf, usize cap);
 // Borrow a pinned namespace and count mounts other than its root under the
 // mount table lock. O(1), no allocation.
 [[nodiscard]] u32 namespace_mount_count(const proc::MountNamespace& ns);
+constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
+struct MountIdList {
+    u64 ids[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    usize count = 0;
+};
+// Borrow a pinned namespace. A UINT64_MAX parent includes the root, other
+// IDs select strict descendants. The exclusive cursor need not still exist.
+// O(mounts squared), bounded storage, no allocation or user access. False
+// for an unknown parent. Each call observes a single mount table version.
+[[nodiscard]] bool list_mount_ids(const proc::MountNamespace& ns, u64 parent, u64 cursor, bool reverse,
+                                  MountIdList& out);
 // Caller pins the namespace (null selects the root). Format under the
-// mount table lock without allocation. O(mounts squared) for mountinfo,
-// O(mounts) otherwise. Return bytes written, bounded by the buffer.
+// mount table lock without allocation. O(mounts + text length).
+// Return bytes written, bounded by the buffer.
 usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed);
 
 // Built-in filesystem factories

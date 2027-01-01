@@ -2000,7 +2000,6 @@ constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_PRIVATE = 0;
 constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_SHARED = 1;
 constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_SLAVE = 2;
 constexpr u8 MINIOS_FS_MOUNT_PROPAGATION_UNBINDABLE = 3;
-constexpr usize MINIOS_FS_VFS_MOUNT_LIMIT = 16;
 constexpr usize MINIOS_FS_VFS_PATH_TEXT_INLINE_BYTES = 512;
 constexpr usize MINIOS_FS_MOUNT_PROPAGATION_LEVEL_LIMIT = 16;
 constexpr usize MINIOS_FS_MOUNT_PROPAGATION_GROUP_LIMIT = 32;
@@ -5724,6 +5723,55 @@ u32 namespace_mount_count(const proc::MountNamespace& ns) {
     auto& table = ns.mount_table ? *ns.mount_table : g_root_mount_table;
     sync::IrqLockGuard guard(table.lock);
     return table.count ? static_cast<u32>(table.count - 1) : 0;
+}
+
+bool list_mount_ids(const proc::MountNamespace& ns, u64 parent, u64 cursor, bool reverse, MountIdList& out) {
+    auto& table = ns.mount_table ? *ns.mount_table : g_root_mount_table;
+    sync::IrqLockGuard guard(table.lock);
+    out.count = 0;
+    const auto all = parent == UINT64_MAX;
+    bool selected[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+    if (!all) {
+        u32 queue[MINIOS_FS_VFS_MOUNT_LIMIT]{};
+        usize count = 0;
+        for (usize i = 0; i < table.count; ++i) {
+            if (MINIOS_FS_MOUNT_UNIQUE_BASE + table.entries[i].id == parent) {
+                queue[count++] = table.entries[i].id;
+                break;
+            }
+        }
+        if (!count) {
+            return false;
+        }
+        // A move can place an older mount below a newer one. Traverse
+        // parent links independently of table order and path spellings.
+        for (usize head = 0; head < count; ++head) {
+            for (usize i = 0; i < table.count; ++i) {
+                const auto& entry = table.entries[i];
+                if (selected[i]) {
+                    continue;
+                }
+                if (entry.parent_id == queue[head] && entry.id != queue[0]) {
+                    selected[i] = true;
+                    queue[count++] = entry.id;
+                }
+            }
+        }
+    }
+    // IDs increase on insertion; removal compacts without reordering,
+    // and moves leave the table slots intact.
+    for (usize i = 0; i < table.count; ++i) {
+        const auto index = reverse ? table.count - i - 1 : i;
+        if (!all && !selected[index]) {
+            continue;
+        }
+        const auto id = MINIOS_FS_MOUNT_UNIQUE_BASE + table.entries[index].id;
+        if (cursor && (reverse ? id >= cursor : id <= cursor)) {
+            continue;
+        }
+        out.ids[out.count++] = id;
+    }
+    return true;
 }
 
 usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed) {

@@ -544,6 +544,10 @@ void get_mnt_ns(MountNamespace* ns);
 // to the next/previous visible namespace, or null at the end. No allocation;
 // scans at most the live namespace list under its registry lock.
 [[nodiscard]] MountNamespace* adjacent_mnt_ns(MountNamespace& start, const sched::Credentials& caller, bool previous);
+// Zero selects the calling thread's namespace. Other namespaces require
+// administration rights in their owner. Return a retained reference or null
+// for both hidden and absent IDs. O(namespaces + user depth), no allocation.
+[[nodiscard]] MountNamespace* lookup_mnt_ns(const sched::Task& caller, u64 id);
 // 资源不足或组表已满时返回空指针。调用者在所有任务退出且不再引用该组后销毁。
 Cgroup* root_cgroup();
 u32 cgroup_available_controllers(const Cgroup* group);

@@ -1,5 +1,7 @@
+#include <abi/limits.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
+#include <mm/page.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/linux_namespace.hpp>
 #include <proc/ipc.hpp>
@@ -32,6 +34,59 @@ constexpr i64 MINIOS_PROC_NSFS_ENOMEM_CODE = -12;
 constexpr i64 MINIOS_PROC_NSFS_EFAULT_CODE = -14;
 constexpr i64 MINIOS_PROC_NSFS_EINVAL_CODE = -22;
 constexpr i64 MINIOS_PROC_NSFS_ENOTTY_CODE = -25;
+constexpr i64 MINIOS_PROC_NSFS_E2BIG_CODE = -7;
+constexpr i64 MINIOS_PROC_NSFS_EOVERFLOW_CODE = -75;
+
+constexpr usize MINIOS_PROC_MOUNT_REQUEST_V0_BYTES = 24;
+constexpr usize MINIOS_PROC_MOUNT_REQUEST_V1_BYTES = 32;
+struct MountRequest {
+    u32 size;
+    u32 spare;
+    u64 mount;
+    u64 parameter;
+    u64 namespace_id;
+};
+static_assert(sizeof(MountRequest) == MINIOS_PROC_MOUNT_REQUEST_V1_BYTES);
+static_assert(offsetof(MountRequest, namespace_id) == MINIOS_PROC_MOUNT_REQUEST_V0_BYTES);
+
+i64 load_mount_request(vaddr_t address, MountRequest& request) {
+    u32 size = 0;
+    if (!syscall::copy_from_user(&size, address, sizeof(size))) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    if (size > mm::MINIOS_MM_PAGE_SIZE_BYTES) {
+        return MINIOS_PROC_NSFS_E2BIG_CODE;
+    }
+    if (size < MINIOS_PROC_MOUNT_REQUEST_V0_BYTES) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    request = {};
+    const auto used = size < sizeof(request) ? size : sizeof(request);
+    if (!syscall::copy_from_user(&request, address, used)) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    // Accept newer zero-extended layouts without allocating a user-sized buffer.
+    constexpr usize MINIOS_PROC_MOUNT_REQUEST_CHUNK_BYTES = 64;
+    u8 bytes[MINIOS_PROC_MOUNT_REQUEST_CHUNK_BYTES]{};
+    for (auto offset = used; offset < size;) {
+        const auto chunk = size - offset < sizeof(bytes) ? size - offset : sizeof(bytes);
+        if (!syscall::copy_from_user(bytes, address + offset, chunk)) {
+            return MINIOS_PROC_NSFS_EFAULT_CODE;
+        }
+        for (usize i = 0; i < chunk; ++i) {
+            if (bytes[i]) {
+                return MINIOS_PROC_NSFS_E2BIG_CODE;
+            }
+        }
+        offset += chunk;
+    }
+    if (request.spare || request.mount <= fs::MINIOS_FS_MOUNT_UNIQUE_BASE) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    return 0;
+}
+
+using MountOwner = lib::ScopedOwner<MountNamespace, container::put_mnt_ns>;
 
 struct MountInfo {
     u32 size;
@@ -173,6 +228,41 @@ i64 translate_pid(const sched::Task& caller, const PidNamespace* ns, u64 request
     return query.translated ? static_cast<i64>(query.translated) : MINIOS_PROC_NSFS_ESRCH_CODE;
 }
 }  // namespace
+
+i64 listmount(vaddr_t request, vaddr_t destination, usize capacity, u32 flags) {
+    constexpr u32 MINIOS_PROC_LISTMOUNT_REVERSE_FLAG = 1;
+    constexpr usize MINIOS_PROC_LISTMOUNT_MAX_IDS = 1'000'000;
+    if (flags & ~MINIOS_PROC_LISTMOUNT_REVERSE_FLAG) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    if (capacity > MINIOS_PROC_LISTMOUNT_MAX_IDS) {
+        return MINIOS_PROC_NSFS_EOVERFLOW_CODE;
+    }
+    if (destination > abi::MINIOS_ABI_USER_SPACE_END - capacity * sizeof(u64)) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    MountRequest query{};
+    const auto error = load_mount_request(request, query);
+    if (error) {
+        return error;
+    }
+    if (query.parameter && query.parameter <= fs::MINIOS_FS_MOUNT_UNIQUE_BASE) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    MountOwner ns(container::lookup_mnt_ns(*sched::current(), query.namespace_id));
+    if (!ns) {
+        return MINIOS_PROC_NSFS_ENOENT_CODE;
+    }
+    fs::MountIdList list{};
+    if (!fs::list_mount_ids(*ns, query.mount, query.parameter, flags != 0, list)) {
+        return MINIOS_PROC_NSFS_ENOENT_CODE;
+    }
+    const auto count = capacity < list.count ? capacity : list.count;
+    if (count && !syscall::copy_to_user(destination, list.ids, count * sizeof(u64))) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    return static_cast<i64>(count);
+}
 
 u64 borrow_namespace(fs::File& file, container::CloneNamespaces& ns) {
     const auto* const selected = fs::namespace_from_file(file);

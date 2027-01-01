@@ -30,5 +30,9 @@ namespace detail {
 // Mount iteration walks the visible neighbors, returning a retained descriptor
 // only after optional info copyout. No registry lock is held across user access.
 [[nodiscard]] i64 namespace_ioctl(fs::File* file, u64 request, u64 argument);
+// Linux listmount. Copies a bounded request and snapshots a pinned mount
+// namespace before user copyout. Returns an ID count or negative errno.
+// No allocation except user faults; O(namespaces + mounts squared).
+[[nodiscard]] i64 listmount(vaddr_t request, vaddr_t destination, usize capacity, u32 flags);
 }  // namespace detail
 }  // namespace proc::linux_abi

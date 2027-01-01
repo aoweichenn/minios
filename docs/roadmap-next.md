@@ -134,6 +134,8 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [挂载编号与文件描述符](next-progress.md#挂载编号与文件描述符)已统一 `statx`、`mountinfo`、`fdinfo` 和文件句柄的挂载身份，待统一验证。
 
+[挂载子树枚举](next-progress.md#挂载子树枚举)已支持 `listmount` 正反向分页和按挂载命名空间编号查询，待统一验证。
+
 [`syncfs(2)` 与 volatile 挂载](next-progress.md#文件系统同步与写回错误)已补齐按文件系统同步和独立的错误确认路径，待统一验证。
 
 [overlayfs 符号链接和普通文件改名](next-progress.md#overlayfs-符号链接和普通文件改名)已补充跨目录移动、覆盖目标、旧名遮挡及失败回滚，待统一验证。

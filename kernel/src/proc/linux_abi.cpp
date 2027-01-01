@@ -46,6 +46,7 @@ using syscall::copy_to_user;
 constexpr u64 MINIOS_PROC_LINUX_SETXATTR_NUMBER = 5;
 constexpr u64 MINIOS_PROC_LINUX_UMOUNT2_NUMBER = 39;
 constexpr u64 MINIOS_PROC_LINUX_MOUNT_NUMBER = 40;
+constexpr u64 MINIOS_PROC_LINUX_STATMOUNT_NUMBER = 457;
 constexpr u64 MINIOS_PROC_LINUX_LISTMOUNT_NUMBER = 458;
 constexpr u64 MINIOS_PROC_LINUX_STATFS_NUMBER = 43;
 constexpr u64 MINIOS_PROC_LINUX_FSTATFS_NUMBER = 44;
@@ -5505,6 +5506,9 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_MOUNT_NUMBER: {
             return mount_call(*task, a, b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_STATMOUNT_NUMBER: {
+            return detail::statmount(a, b, c, static_cast<u32>(d));
         }
         case MINIOS_PROC_LINUX_LISTMOUNT_NUMBER: {
             return detail::listmount(a, b, c, static_cast<u32>(d));

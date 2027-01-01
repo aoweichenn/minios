@@ -23188,6 +23188,149 @@ bool mount_fdinfo_matches(decltype(STDIN_FILENO) fd, const LabMountIds& ids) {
            status_number_equals(text, MINIOS_LAB_FS_STATX_FDINFO_KEY, ids.legacy);
 }
 
+constexpr auto MINIOS_LAB_FS_STATMOUNT_NUMBER = 457;
+constexpr auto MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES = 512U;
+constexpr auto MINIOS_LAB_FS_STATMOUNT_STRING_BYTES = 512U;
+constexpr auto MINIOS_LAB_FS_STATMOUNT_SPARE_WORDS = 49U;
+constexpr auto MINIOS_LAB_FS_STATMOUNT_BASIC_MASK = UINT64_C(0x03);
+constexpr auto MINIOS_LAB_FS_STATMOUNT_TYPE_MASK = UINT64_C(0x20);
+constexpr auto MINIOS_LAB_FS_STATMOUNT_ALL_MASK = UINT64_C(0xff);
+constexpr auto MINIOS_LAB_FS_STATMOUNT_UNKNOWN_MASK = UINT64_C(0x100000000);
+constexpr auto MINIOS_LAB_FS_STATMOUNT_TMPFS_MAGIC = UINT64_C(0x01021994);
+using LabMountWord = decltype(LabMountRequest::mount);
+using LabMountField = decltype(LabMountRequest::size);
+struct LabStatmount {
+    LabMountField size;
+    LabMountField options;
+    LabMountWord mask;
+    LabMountField major;
+    LabMountField minor;
+    LabMountWord magic;
+    LabMountField super_flags;
+    LabMountField type;
+    LabMountWord id;
+    LabMountWord parent;
+    LabMountField legacy;
+    LabMountField legacy_parent;
+    LabMountWord attributes;
+    LabMountWord propagation;
+    LabMountWord peers;
+    LabMountWord master;
+    LabMountWord from;
+    LabMountField root;
+    LabMountField point;
+    LabMountWord ns;
+    LabMountWord spare[MINIOS_LAB_FS_STATMOUNT_SPARE_WORDS];
+    char strings[MINIOS_LAB_FS_STATMOUNT_STRING_BYTES];
+};
+static_assert(sizeof(LabStatmount) == MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES + MINIOS_LAB_FS_STATMOUNT_STRING_BYTES);
+
+bool statmount_string(const LabStatmount& info, LabMountField offset, const char* expected) {
+    if (info.size <= MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES || info.size > sizeof(info)) {
+        return false;
+    }
+    const auto bytes = info.size - MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES;
+    if (offset >= bytes || !memchr(info.strings + offset, 0, bytes - offset)) {
+        return false;
+    }
+    return !expected || !strcmp(info.strings + offset, expected);
+}
+
+bool statmount_sizes(LabMountWord id) {
+    LabMountRequest request{.mount = id, .parameter = MINIOS_LAB_FS_STATMOUNT_TYPE_MASK};
+    LabStatmount info{};
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES, 0) != -1 ||
+        errno != EOVERFLOW) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 0)) {
+        return false;
+    }
+    const auto exact = info.size;
+    if (exact <= MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES || exact > sizeof(info)) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, exact - 1, 0) != -1 || errno != EOVERFLOW) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, exact, 0) || info.size != exact) {
+        return false;
+    }
+    request.parameter = MINIOS_LAB_FS_STATMOUNT_BASIC_MASK | MINIOS_LAB_FS_STATMOUNT_UNKNOWN_MASK;
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, nullptr, sizeof(info), 0) != -1 || errno != EFAULT) {
+        return false;
+    }
+    constexpr auto MINIOS_LAB_FS_STATMOUNT_CANARY = 0xcafebabeU;
+    info.options = MINIOS_LAB_FS_STATMOUNT_CANARY;
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info.size), 0)) {
+        return false;
+    }
+    if (info.size != sizeof(info.size) || info.options != MINIOS_LAB_FS_STATMOUNT_CANARY) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 0)) {
+        return false;
+    }
+    return info.mask == MINIOS_LAB_FS_STATMOUNT_BASIC_MASK && info.size == MINIOS_LAB_FS_STATMOUNT_HEADER_BYTES;
+}
+
+bool statmount_bound(const LabMountIds& target, const LabMountIds& parent) {
+    constexpr char MINIOS_LAB_FS_STATMOUNT_BIND_ROOT[] = "/bind-src";
+    constexpr char MINIOS_LAB_FS_STATMOUNT_TMPFS_NAME[] = "tmpfs";
+    const LabMountRequest request{.mount = target.unique, .parameter = MINIOS_LAB_FS_STATMOUNT_ALL_MASK};
+    LabStatmount info{};
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 0) || !info.ns) {
+        return false;
+    }
+    if (info.mask != request.parameter || info.magic != MINIOS_LAB_FS_STATMOUNT_TMPFS_MAGIC) {
+        return false;
+    }
+    if (info.id != target.unique || info.legacy != target.legacy) {
+        return false;
+    }
+    if (info.parent != parent.unique || info.legacy_parent != parent.legacy) {
+        return false;
+    }
+    if (!statmount_string(info, info.root, MINIOS_LAB_FS_STATMOUNT_BIND_ROOT) ||
+        !statmount_string(info, info.point, MINIOS_LAB_FS_BIND_TARGET)) {
+        return false;
+    }
+    if (!statmount_string(info, info.type, MINIOS_LAB_FS_STATMOUNT_TMPFS_NAME) ||
+        !statmount_string(info, info.options, nullptr)) {
+        return false;
+    }
+    return statmount_sizes(target.unique);
+}
+
+bool statmount_attributes(const char* path, LabMountWord ns, LabMountWord required, LabMountWord forbidden) {
+    LabMountIds ids{};
+    if (!mount_ids(AT_FDCWD, path, ids)) {
+        return false;
+    }
+    const LabMountRequest request{.mount = ids.unique,
+                                  .parameter = MINIOS_LAB_FS_STATMOUNT_ALL_MASK,
+                                  .namespace_id = ns};
+    LabStatmount info{};
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &request, &info, sizeof(info), 0)) {
+        return false;
+    }
+    if (ns && (info.ns != ns || info.propagation != MS_PRIVATE)) {
+        return false;
+    }
+    if ((info.attributes & required) != required || (info.attributes & forbidden)) {
+        return false;
+    }
+    for (const auto word : info.spare) {
+        if (word) {
+            return false;
+        }
+    }
+    return statmount_string(info, info.point, path);
+}
+
 bool mountinfo_ids(const LabMountIds& expected) {
     constexpr char MINIOS_LAB_FS_STATX_INFO_PATH[] = "/proc/self/mountinfo";
     constexpr char MINIOS_LAB_FS_STATX_BIND_ENTRY[] = " /tmp/abi/fs-bind-target ";
@@ -23213,7 +23356,8 @@ bool mountinfo_ids(const LabMountIds& expected) {
         !mount_ids(AT_FDCWD, MINIOS_LAB_FS_STATX_BIND_PARENT, parent)) {
         return false;
     }
-    return ids[0] == expected.legacy && ids[1] == parent.legacy;
+    const auto matches = ids[0] == expected.legacy && ids[1] == parent.legacy;
+    return matches && statmount_bound(expected, parent);
 }
 
 bool relative_mount_ids(const char* path, const LabMountIds& expected) {
@@ -24008,7 +24152,7 @@ bool mount_read_file_and_stat(const char* path, struct stat& info) {
     return count > 0 && stat(path, &info) == 0;
 }
 
-constexpr auto MINIOS_LAB_FS_STATFS_TMPFS_MAGIC = 0x01021994U;
+constexpr auto MINIOS_LAB_FS_STATFS_TMPFS_MAGIC = MINIOS_LAB_FS_STATMOUNT_TMPFS_MAGIC;
 constexpr auto MINIOS_LAB_FS_STATFS_RAMFS_MAGIC = 0x858458f6U;
 constexpr auto MINIOS_LAB_FS_STATFS_PROC_MAGIC = 0x9fa0U;
 constexpr auto MINIOS_LAB_FS_STATFS_NS_MAGIC = 0x6e736673U;
@@ -24238,6 +24382,10 @@ int32_t mount_flags_check() {
         constexpr auto MINIOS_LAB_FS_STATFS_FLAGS_ERROR = 73;
         return MINIOS_LAB_FS_STATFS_FLAGS_ERROR;
     }
+    if (!statmount_attributes(MINIOS_LAB_FS_MOUNT_POINT, 0, MS_NOEXEC, MS_RDONLY)) {
+        constexpr auto MINIOS_LAB_FS_STATMOUNT_FLAGS_ERROR = 74;
+        return MINIOS_LAB_FS_STATMOUNT_FLAGS_ERROR;
+    }
     const auto noexec_child = fork();
     if (noexec_child < 0) {
         return 27;
@@ -24365,6 +24513,11 @@ int32_t mount_detach_check() {
         constexpr auto MINIOS_LAB_FS_LISTMOUNT_DETACH_ERROR = 21;
         close(held);
         return MINIOS_LAB_FS_LISTMOUNT_DETACH_ERROR;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &detached_request, &entry, sizeof(entry), 0) != -1 || errno != ENOENT) {
+        constexpr auto MINIOS_LAB_FS_STATMOUNT_DETACH_ERROR = 22;
+        close(held);
+        return MINIOS_LAB_FS_STATMOUNT_DETACH_ERROR;
     }
     if (syscall(SYS_fstatfs, held, &detached) || detached.id != before_detach.id) {
         constexpr auto MINIOS_LAB_FS_STATFS_DETACH_ERROR = 19;
@@ -25839,10 +25992,14 @@ bool nsfs_mount_delta(decltype(STDIN_FILENO) fd, const LabMountInfo& original) {
     }
     LabMountInfo info{};
     const auto incremented = nsfs_mount_info(fd, info) && info.mounts == original.mounts + 1;
+    const auto described = statmount_attributes(MINIOS_LAB_FS_NSFS_MOUNT_POINT, original.id, 0, MS_RDONLY);
     if (syscall(SYS_umount2, MINIOS_LAB_FS_NSFS_MOUNT_POINT, 0) || rmdir(MINIOS_LAB_FS_NSFS_MOUNT_POINT)) {
         return false;
     }
-    return incremented && (nsfs_mount_info(fd, info) && !memcmp(&info, &original, sizeof(info)));
+    if (!described || !incremented) {
+        return false;
+    }
+    return nsfs_mount_info(fd, info) && !memcmp(&info, &original, sizeof(info));
 }
 
 bool nsfs_pinned_mount(decltype(STDIN_FILENO) first, const LabMountInfo& expected) {
@@ -25908,6 +26065,9 @@ bool nsfs_mount_checks() {
         return false;
     }
     if (list_mounts(foreign, &entry, 1) != -1 || errno != ENOENT) {
+        return false;
+    }
+    if (syscall(MINIOS_LAB_FS_STATMOUNT_NUMBER, &foreign, &entry, sizeof(entry), 0) != -1 || errno != ENOENT) {
         return false;
     }
     const auto hidden = syscall(SYS_ioctl, first, MINIOS_LAB_FS_NSFS_MOUNT_NEXT, 0) == -1 && errno == ENOENT;

@@ -1,6 +1,7 @@
 #include <abi/limits.hpp>
 #include <fs/vfs.hpp>
 #include <lib/owner.hpp>
+#include <lib/string.hpp>
 #include <mm/page.hpp>
 #include <proc/container.hpp>
 #include <proc/detail/linux_namespace.hpp>
@@ -87,6 +88,132 @@ i64 load_mount_request(vaddr_t address, MountRequest& request) {
 }
 
 using MountOwner = lib::ScopedOwner<MountNamespace, container::put_mnt_ns>;
+
+constexpr u64 MINIOS_PROC_STATMOUNT_SUPER_MASK = 0x01;
+constexpr u64 MINIOS_PROC_STATMOUNT_MOUNT_MASK = 0x02;
+constexpr u64 MINIOS_PROC_STATMOUNT_PROPAGATE_MASK = 0x04;
+constexpr u64 MINIOS_PROC_STATMOUNT_ROOT_MASK = 0x08;
+constexpr u64 MINIOS_PROC_STATMOUNT_POINT_MASK = 0x10;
+constexpr u64 MINIOS_PROC_STATMOUNT_TYPE_MASK = 0x20;
+constexpr u64 MINIOS_PROC_STATMOUNT_NAMESPACE_MASK = 0x40;
+constexpr u64 MINIOS_PROC_STATMOUNT_OPTIONS_MASK = 0x80;
+constexpr u64 MINIOS_PROC_STATMOUNT_STRINGS_MASK = MINIOS_PROC_STATMOUNT_TYPE_MASK | MINIOS_PROC_STATMOUNT_ROOT_MASK |
+                                                   MINIOS_PROC_STATMOUNT_POINT_MASK |
+                                                   MINIOS_PROC_STATMOUNT_OPTIONS_MASK;
+constexpr u64 MINIOS_PROC_STATMOUNT_SUPPORTED_MASK =
+    MINIOS_PROC_STATMOUNT_SUPER_MASK | MINIOS_PROC_STATMOUNT_MOUNT_MASK | MINIOS_PROC_STATMOUNT_PROPAGATE_MASK |
+    MINIOS_PROC_STATMOUNT_NAMESPACE_MASK | MINIOS_PROC_STATMOUNT_STRINGS_MASK;
+constexpr usize MINIOS_PROC_STATMOUNT_HEADER_BYTES = 512;
+constexpr usize MINIOS_PROC_STATMOUNT_RESERVED_WORDS = 49;
+constexpr usize MINIOS_PROC_STATMOUNT_NAMESPACE_OFFSET = 112;
+
+struct Statmount {
+    u32 size;
+    u32 options;
+    u64 mask;
+    u32 device_major;
+    u32 device_minor;
+    u64 magic;
+    u32 super_flags;
+    u32 type;
+    u64 id;
+    u64 parent;
+    u32 legacy;
+    u32 legacy_parent;
+    u64 attributes;
+    u64 propagation;
+    u64 peers;
+    u64 master;
+    u64 from;
+    u32 root;
+    u32 point;
+    u64 ns;
+    u64 reserved[MINIOS_PROC_STATMOUNT_RESERVED_WORDS];
+};
+static_assert(sizeof(Statmount) == MINIOS_PROC_STATMOUNT_HEADER_BYTES);
+static_assert(offsetof(Statmount, ns) == MINIOS_PROC_STATMOUNT_NAMESPACE_OFFSET);
+
+u64 mount_attributes(u64 flags) {
+    constexpr u64 MINIOS_PROC_STATMOUNT_DIRECT_ATTRS = fs::MINIOS_FS_MOUNT_READONLY_FLAG |
+                                                       fs::MINIOS_FS_MOUNT_NOSUID_FLAG |
+                                                       fs::MINIOS_FS_MOUNT_NODEV_FLAG | fs::MINIOS_FS_MOUNT_NOEXEC_FLAG;
+    constexpr u64 MINIOS_PROC_STATMOUNT_NOATIME_ATTR = 0x10;
+    constexpr u64 MINIOS_PROC_STATMOUNT_STRICTATIME_ATTR = 0x20;
+    constexpr u64 MINIOS_PROC_STATMOUNT_NODIRATIME_ATTR = 0x80;
+    constexpr u64 MINIOS_PROC_STATMOUNT_NOSYMFOLLOW_ATTR = 0x200000;
+    auto result = flags & MINIOS_PROC_STATMOUNT_DIRECT_ATTRS;
+    if (flags & fs::MINIOS_FS_MOUNT_NOATIME_FLAG) {
+        result |= MINIOS_PROC_STATMOUNT_NOATIME_ATTR;
+    } else if (flags & fs::MINIOS_FS_MOUNT_STRICTATIME_FLAG) {
+        result |= MINIOS_PROC_STATMOUNT_STRICTATIME_ATTR;
+    }
+    if (flags & fs::MINIOS_FS_MOUNT_NODIRATIME_FLAG) {
+        result |= MINIOS_PROC_STATMOUNT_NODIRATIME_ATTR;
+    }
+    if (flags & fs::MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG) {
+        result |= MINIOS_PROC_STATMOUNT_NOSYMFOLLOW_ATTR;
+    }
+    return result;
+}
+
+void fill_statmount(Statmount& info, const fs::MountDetails& mount, u64 namespace_id) {
+    if (info.mask & MINIOS_PROC_STATMOUNT_SUPER_MASK) {
+        constexpr u64 MINIOS_PROC_STATMOUNT_SUPER_FLAGS =
+            fs::MINIOS_FS_MOUNT_READONLY_FLAG | fs::MINIOS_FS_MOUNT_SYNCHRONOUS_FLAG;
+        info.device_minor = mount.device_minor;
+        info.magic = mount.magic;
+        info.super_flags = static_cast<u32>(mount.flags & MINIOS_PROC_STATMOUNT_SUPER_FLAGS);
+    }
+    if (info.mask & MINIOS_PROC_STATMOUNT_MOUNT_MASK) {
+        info.id = fs::MINIOS_FS_MOUNT_UNIQUE_BASE + mount.id;
+        info.parent = fs::MINIOS_FS_MOUNT_UNIQUE_BASE + mount.parent_id;
+        info.legacy = mount.id;
+        info.legacy_parent = mount.parent_id;
+        info.attributes = mount_attributes(mount.flags);
+        info.propagation = mount.propagation;
+        info.peers = mount.peer_group;
+        info.master = mount.master_group;
+    }
+    if (info.mask & MINIOS_PROC_STATMOUNT_PROPAGATE_MASK) {
+        info.from = mount.propagate_from;
+    }
+    if (info.mask & MINIOS_PROC_STATMOUNT_NAMESPACE_MASK) {
+        info.ns = namespace_id;
+    }
+}
+
+i64 copy_mount_text(Statmount& info, const fs::MountText& text, vaddr_t destination, usize bytes) {
+    struct Field {
+        u64 mask;
+        const char* data;
+        u32* offset;
+        usize length = 0;
+    };
+    Field fields[] = {{MINIOS_PROC_STATMOUNT_TYPE_MASK, text.type, &info.type},
+                      {MINIOS_PROC_STATMOUNT_ROOT_MASK, text.root, &info.root},
+                      {MINIOS_PROC_STATMOUNT_POINT_MASK, text.point, &info.point},
+                      {MINIOS_PROC_STATMOUNT_OPTIONS_MASK, text.options, &info.options}};
+    // Validate the complete variable-length result before any user store.
+    usize total = sizeof(info);
+    for (auto& field : fields) {
+        if (info.mask & field.mask) {
+            field.length = strlen(field.data) + 1;
+            *field.offset = static_cast<u32>(total - sizeof(info));
+            total += field.length;
+        }
+    }
+    if (total > bytes) {
+        return MINIOS_PROC_NSFS_EOVERFLOW_CODE;
+    }
+    for (const auto& field : fields) {
+        const auto address = destination + sizeof(info) + *field.offset;
+        if (field.length && !syscall::copy_to_user(address, field.data, field.length)) {
+            return MINIOS_PROC_NSFS_EFAULT_CODE;
+        }
+    }
+    info.size = static_cast<u32>(total);
+    return 0;
+}
 
 struct MountInfo {
     u32 size;
@@ -228,6 +355,51 @@ i64 translate_pid(const sched::Task& caller, const PidNamespace* ns, u64 request
     return query.translated ? static_cast<i64>(query.translated) : MINIOS_PROC_NSFS_ESRCH_CODE;
 }
 }  // namespace
+
+i64 statmount(vaddr_t request, vaddr_t destination, usize bytes, u32 flags) {
+    if (flags) {
+        return MINIOS_PROC_NSFS_EINVAL_CODE;
+    }
+    MountRequest query{};
+    const auto error = load_mount_request(request, query);
+    if (error) {
+        return error;
+    }
+    MountOwner ns(container::lookup_mnt_ns(*sched::current(), query.namespace_id));
+    if (!ns) {
+        return MINIOS_PROC_NSFS_ENOENT_CODE;
+    }
+    if (bytes > abi::MINIOS_ABI_USER_SPACE_END || destination > abi::MINIOS_ABI_USER_SPACE_END - bytes) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    Statmount info{};
+    info.mask = query.parameter & MINIOS_PROC_STATMOUNT_SUPPORTED_MASK;
+    const auto strings = (info.mask & MINIOS_PROC_STATMOUNT_STRINGS_MASK) != 0;
+    if (strings && bytes == sizeof(info)) {
+        return MINIOS_PROC_NSFS_EOVERFLOW_CODE;
+    }
+    lib::ScopedOwner<fs::MountText> text(strings ? new fs::MountText() : nullptr);
+    if (strings && !text) {
+        return MINIOS_PROC_NSFS_ENOMEM_CODE;
+    }
+    fs::MountDetails mount{};
+    if (!fs::mount_details(*ns, query.mount, mount, text.get())) {
+        return MINIOS_PROC_NSFS_ENOENT_CODE;
+    }
+    fill_statmount(info, mount, ns->id);
+    const auto fixed = bytes < sizeof(info) ? bytes : sizeof(info);
+    info.size = static_cast<u32>(fixed);
+    if (text) {
+        const auto copied = copy_mount_text(info, *text, destination, bytes);
+        if (copied) {
+            return copied;
+        }
+    }
+    if (fixed && !syscall::copy_to_user(destination, &info, fixed)) {
+        return MINIOS_PROC_NSFS_EFAULT_CODE;
+    }
+    return 0;
+}
 
 i64 listmount(vaddr_t request, vaddr_t destination, usize capacity, u32 flags) {
     constexpr u32 MINIOS_PROC_LISTMOUNT_REVERSE_FLAG = 1;

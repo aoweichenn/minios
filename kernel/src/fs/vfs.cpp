@@ -5774,6 +5774,89 @@ bool list_mount_ids(const proc::MountNamespace& ns, u64 parent, u64 cursor, bool
     return true;
 }
 
+namespace {
+void mount_options(const Superblock& sb, char* buffer, usize capacity) {
+    constexpr char MINIOS_FS_MOUNT_OPTIONS_STRING[] = "%s";
+    constexpr char MINIOS_FS_MOUNT_OPTIONS_NEXT[] = ",%s";
+    buffer[0] = 0;
+    if (sb.mount_options) {
+        lib::ksnprintf(buffer, capacity, MINIOS_FS_MOUNT_OPTIONS_STRING, sb.mount_options);
+        return;
+    }
+    if (strcmp(sb.fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE)) {
+        return;
+    }
+    const auto flags = proc::container::cgroup_mount_flags();
+    usize used = 0;
+    for (const auto& option : MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE) {
+        if ((flags & option.flag) && used < capacity) {
+            const auto added =
+                used ? lib::ksnprintf(buffer + used, capacity - used, MINIOS_FS_MOUNT_OPTIONS_NEXT, option.key)
+                     : lib::ksnprintf(buffer, capacity, MINIOS_FS_MOUNT_OPTIONS_STRING, option.key);
+            used += added;
+        }
+    }
+}
+
+void copy_mount_text(const MountPoint& entry, MountText& text) {
+    constexpr char MINIOS_FS_MOUNT_PROCFS_BACKEND[] = "procfs";
+    constexpr char MINIOS_FS_MOUNT_PROCFS_TYPE[] = "proc";
+    constexpr char MINIOS_FS_MOUNT_OVERLAY_BACKEND[] = "overlayfs";
+    const auto* type = entry.sb->fs_type;
+    if (!strcmp(type, MINIOS_FS_MOUNT_PROCFS_BACKEND)) {
+        type = MINIOS_FS_MOUNT_PROCFS_TYPE;
+    } else if (!strcmp(type, MINIOS_FS_MOUNT_OVERLAY_BACKEND)) {
+        type = MINIOS_FS_MOUNT_OVERLAY_TYPE;
+    }
+    memcpy(text.type, type, strlen(type) + 1);
+    memcpy(text.root, entry.fs_root, strlen(entry.fs_root) + 1);
+    memcpy(text.point, entry.path, strlen(entry.path) + 1);
+    mount_options(*entry.sb, text.options, sizeof(text.options));
+}
+}  // namespace
+
+bool mount_details(const proc::MountNamespace& ns, u64 unique_id, MountDetails& out, MountText* text) {
+    auto& table = ns.mount_table ? *ns.mount_table : g_root_mount_table;
+    sync::IrqLockGuard guard(table.lock);
+    for (usize i = 0; i < table.count; ++i) {
+        const auto& entry = table.entries[i];
+        if (MINIOS_FS_MOUNT_UNIQUE_BASE + entry.id != unique_id) {
+            continue;
+        }
+        out = {.id = entry.id,
+               .parent_id = entry.parent_id,
+               .magic = entry.sb->magic,
+               .device_minor = entry.sb->device_minor,
+               .flags = entry.sb->mount_flags.load()};
+        if (entry.shared) {
+            out.propagation |= MINIOS_FS_MOUNT_SHARED_FLAG;
+            out.peer_group = entry.peer_group;
+        }
+        if (entry.master_group) {
+            out.propagation |= MINIOS_FS_MOUNT_SLAVE_FLAG;
+            out.master_group = entry.master_group;
+            for (usize j = 0; j < table.count; ++j) {
+                const auto& source = table.entries[j];
+                if (source.shared && source.peer_group == entry.master_group) {
+                    out.propagate_from = entry.master_group;
+                    break;
+                }
+            }
+        }
+        if (entry.unbindable) {
+            out.propagation |= MINIOS_FS_MOUNT_UNBINDABLE_FLAG;
+        }
+        if (!out.propagation) {
+            out.propagation = MINIOS_FS_MOUNT_PRIVATE_FLAG;
+        }
+        if (text) {
+            copy_mount_text(entry, *text);
+        }
+        return true;
+    }
+    return false;
+}
+
 usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap, bool detailed) {
     if (!buf || !cap) {
         return 0;
@@ -5798,20 +5881,13 @@ usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap
             lib::ksnprintf(buf + pos, cap - pos, MINIOS_FS_MOUNT_INFO_FORMAT, entry.id, entry.parent_id,
                            entry.sb->device_minor, entry.fs_root, entry.path, options, entry.sb->fs_type, options);
         pos += written < cap - pos ? written : cap - pos - 1;
-        if (entry.sb->mount_options) {
+        char filesystem_options[MINIOS_FS_MOUNT_OPTIONS_BYTES]{};
+        mount_options(*entry.sb, filesystem_options, sizeof(filesystem_options));
+        if (filesystem_options[0]) {
             constexpr char MINIOS_FS_MOUNT_INFO_OPTIONS_FORMAT[] = ",%s";
             const auto added =
-                lib::ksnprintf(buf + pos, cap - pos, MINIOS_FS_MOUNT_INFO_OPTIONS_FORMAT, entry.sb->mount_options);
+                lib::ksnprintf(buf + pos, cap - pos, MINIOS_FS_MOUNT_INFO_OPTIONS_FORMAT, filesystem_options);
             pos += added < cap - pos ? added : cap - pos - 1;
-        }
-        if (strcmp(entry.sb->fs_type, MINIOS_FS_MOUNT_CGROUP2_TYPE) == 0) {
-            const auto flags = proc::container::cgroup_mount_flags();
-            for (const auto& option : MINIOS_FS_MOUNT_CGROUP2_OPTION_TABLE) {
-                if (flags & option.flag) {
-                    const auto added = lib::ksnprintf(buf + pos, cap - pos, ",%s", option.key);
-                    pos += added < cap - pos ? added : cap - pos - 1;
-                }
-            }
         }
         if (pos + 1 < cap) {
             buf[pos++] = '\n';

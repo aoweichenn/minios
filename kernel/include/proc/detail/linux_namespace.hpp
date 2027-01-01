@@ -34,5 +34,9 @@ namespace detail {
 // namespace before user copyout. Returns an ID count or negative errno.
 // No allocation except user faults; O(namespaces + mounts squared).
 [[nodiscard]] i64 listmount(vaddr_t request, vaddr_t destination, usize capacity, u32 flags);
+// Linux statmount. Returns zero or negative errno. Borrows user buffers
+// for the call. O(namespaces + mounts + returned bytes); requests for
+// strings allocate one fixed-size kernel buffer before taking mount locks.
+[[nodiscard]] i64 statmount(vaddr_t request, vaddr_t destination, usize bytes, u32 flags);
 }  // namespace detail
 }  // namespace proc::linux_abi

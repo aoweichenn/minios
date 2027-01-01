@@ -3,6 +3,7 @@
 #include <fs/detail/whiteout.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
+#include <lib/kprintf.hpp>
 #include <lib/list.hpp>
 #include <lib/owner.hpp>
 #include <lib/string.hpp>
@@ -67,6 +68,7 @@ struct TmpInodeData {
 };
 
 struct TmpfsSuperData {
+    char options[MINIOS_FS_MOUNT_OPTIONS_BYTES]{};
     lib::Atomic<u32> inodes_used{0};
     lib::Atomic<u64> pages_used{0};
     u32 max_inodes = 0;
@@ -79,6 +81,54 @@ struct TmpfsSuperData {
 constexpr u32 MINIOS_FS_TMPFS_SUPER_MAGIC = 0x01021994;
 constexpr u32 MINIOS_FS_RAMFS_SUPER_MAGIC = 0x858458f6;
 constexpr u32 MINIOS_FS_HUGETLBFS_SUPER_MAGIC = 0x958458f6;
+
+// Store the effective values once. The parser accepts several spellings
+// for page limits; this representation always uses whole blocks.
+bool describe_options(Superblock& sb, TmpfsSuperData& data, const TmpfsMountConfig& config) {
+    constexpr char MINIOS_FS_TMPFS_MODE_FORMAT[] = "mode=%o";
+    constexpr char MINIOS_FS_TMPFS_UID_FORMAT[] = ",uid=%u";
+    constexpr char MINIOS_FS_TMPFS_GID_FORMAT[] = ",gid=%u";
+    constexpr char MINIOS_FS_TMPFS_PAGES_FORMAT[] = ",nr_blocks=%lu";
+    constexpr char MINIOS_FS_TMPFS_INODES_FORMAT[] = ",nr_inodes=%u";
+    constexpr char MINIOS_FS_TMPFS_POLICIES_FORMAT[] = "%s%s%s%s";
+    constexpr char MINIOS_FS_TMPFS_NO_OPTION[] = "";
+    constexpr char MINIOS_FS_TMPFS_NO_SWAP_OPTION[] = ",noswap";
+    constexpr char MINIOS_FS_TMPFS_HUGETLB_OPTION[] = ",pagesize=2M";
+    constexpr const char* MINIOS_FS_TMPFS_HUGE_OPTIONS[] = {"", ",huge=always", ",huge=within_size", ",huge=advise"};
+    constexpr const char* MINIOS_FS_TMPFS_MPOL_OPTIONS[] = {"", ",mpol=local", ",mpol=prefer:0", ",mpol=bind:0",
+                                                            ",mpol=interleave:0"};
+    auto& options = data.options;
+    auto used = lib::ksnprintf(options, sizeof(options), MINIOS_FS_TMPFS_MODE_FORMAT, config.mode);
+    if (config.has_uid) {
+        used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_UID_FORMAT, config.uid);
+    }
+    if (config.has_gid) {
+        used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_GID_FORMAT, config.gid);
+    }
+    if (config.max_pages) {
+        used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_PAGES_FORMAT, config.max_pages);
+    }
+    if (config.max_inodes) {
+        used +=
+            lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_INODES_FORMAT, config.max_inodes);
+    }
+    const auto huge = static_cast<usize>(config.huge_policy);
+    const auto mpol = static_cast<usize>(config.mpol_policy);
+    if (huge >= sizeof(MINIOS_FS_TMPFS_HUGE_OPTIONS) / sizeof(MINIOS_FS_TMPFS_HUGE_OPTIONS[0]) ||
+        mpol >= sizeof(MINIOS_FS_TMPFS_MPOL_OPTIONS) / sizeof(MINIOS_FS_TMPFS_MPOL_OPTIONS[0])) {
+        return false;
+    }
+    const auto hugetlb = sb.magic == MINIOS_FS_HUGETLBFS_SUPER_MAGIC;
+    used += lib::ksnprintf(options + used, sizeof(options) - used, MINIOS_FS_TMPFS_POLICIES_FORMAT,
+                           config.noswap ? MINIOS_FS_TMPFS_NO_SWAP_OPTION : MINIOS_FS_TMPFS_NO_OPTION,
+                           hugetlb ? MINIOS_FS_TMPFS_HUGETLB_OPTION : MINIOS_FS_TMPFS_NO_OPTION,
+                           MINIOS_FS_TMPFS_HUGE_OPTIONS[huge], MINIOS_FS_TMPFS_MPOL_OPTIONS[mpol]);
+    if (used >= sizeof(options) - 1) {
+        return false;
+    }
+    sb.mount_options = options;
+    return true;
+}
 
 bool tmpfs_usage(const Superblock& sb, FilesystemUsage& usage) {
     const auto& data = *static_cast<const TmpfsSuperData*>(sb.fs_priv);
@@ -1322,6 +1372,10 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
         !strcmp(fs_type, MINIOS_FS_TMPFS_RAMFS_TYPE) ? MINIOS_FS_RAMFS_SUPER_MAGIC : MINIOS_FS_TMPFS_SUPER_MAGIC;
     if (!strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
         sb->magic = MINIOS_FS_HUGETLBFS_SUPER_MAGIC;
+    }
+    if (config && !describe_options(*sb, *super_data, *config)) {
+        delete super_data;
+        return nullptr;
     }
     sb->read_usage = tmpfs_usage;
     sb->mount_release = true;

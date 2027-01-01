@@ -219,6 +219,8 @@ RV64 系统调用号 267。普通文件或目录均可指定目标，文件偏�
 
 ### 文件系统统计（待验证）
 
+`statmount(457)` 与 `listmount` 共用请求格式，`param` 指定所需字段，flags 必须为零。返回 512 字节固定头和按需追加的 NUL 结尾字符串，字符串偏移相对于固定头末尾。支持 `SB_BASIC`、`MNT_BASIC`、`PROPAGATE_FROM`、`MNT_ROOT`、`MNT_POINT`、`FS_TYPE`、`MNT_NS_ID`、`MNT_OPTS`，未知掩码位忽略。仅请求固定字段时允许截短，`size` 返回实际写入字节数；请求的字符串容纳不下则返回 `EOVERFLOW`。
+
 `listmount(458)` 接受 24 或 32 字节的 `mnt_id_req`，允许零扩展至 4096 字节，保留字段必须为零。`LSMT_ROOT` 包含根，指定唯一挂载编号时只列其后代。`param` 是不含自身的上次返回编号，0 从头开始；`LISTMOUNT_REVERSE` 反向。返回写入的 64 位编号个数。请求超过 1,000,000 项返回 `EOVERFLOW`，不存在的父挂载、不可见或已释放的命名空间返回 `ENOENT`。
 
 `statx` 在偏移 144 返回挂载编号。默认报告 `STATX_MNT_ID`；请求 `STATX_MNT_ID_UNIQUE` 时优先返回唯一编号，只设置对应掩码。`STATX_ATTR_MOUNT_ROOT` 标识挂载根。`AT_EMPTY_PATH` 支持空字符串和空指针，`AT_FDCWD` 指当前目录；接受 `AT_NO_AUTOMOUNT`，保留请求位或互斥的同步标志返回 `EINVAL`。`name_to_handle_at` 默认写出四字节挂载编号，`AT_HANDLE_MNT_ID_UNIQUE` 改为八字节，`AT_HANDLE_FID` 允许使用已有可解码句柄。句柄缓冲区不足时同时回填长度和挂载编号。

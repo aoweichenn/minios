@@ -329,7 +329,7 @@ struct Superblock {
     u32 magic = 0;
     lib::Atomic<u64> filesystem_id{0};    // Assigned once, shared across bind mounts and namespace copies.
     u32 device_minor = 1;                 // Linux stat reports major zero for virtual devices.
-    const char* mount_options = nullptr;  // Immutable static text for mountinfo, without a leading comma.
+    const char* mount_options = nullptr;  // Immutable for the superblock lifetime, without a leading comma.
     // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
     proc::userns::UserNamespace* user_ns = nullptr;
     bool private_mount = false;      // 私有名字和文件页计入所属容器，共享镜像缓存归宿主。
@@ -885,6 +885,28 @@ struct MountIdList {
     u64 ids[MINIOS_FS_VFS_MOUNT_LIMIT]{};
     usize count = 0;
 };
+constexpr usize MINIOS_FS_MOUNT_OPTIONS_BYTES = 256;
+struct MountText {
+    char type[sizeof(Superblock::fs_type)]{};
+    char root[abi::MINIOS_ABI_FILE_PATH_BYTES]{};
+    char point[abi::MINIOS_ABI_FILE_PATH_BYTES]{};
+    char options[MINIOS_FS_MOUNT_OPTIONS_BYTES]{};
+};
+struct MountDetails {
+    u32 id = 0;
+    u32 parent_id = 0;
+    u32 magic = 0;
+    u32 device_minor = 0;
+    u64 flags = 0;
+    u64 propagation = 0;
+    u32 peer_group = 0;
+    u32 master_group = 0;
+    u32 propagate_from = 0;
+};
+// Copy one mount's metadata and optional strings while holding its table
+// lock. Caller pins ns and supplies off-stack text storage. False for an
+// unknown unique ID. O(mounts + text length), no allocation or user access.
+[[nodiscard]] bool mount_details(const proc::MountNamespace& ns, u64 unique_id, MountDetails& out, MountText* text);
 // Borrow a pinned namespace. A UINT64_MAX parent includes the root, other
 // IDs select strict descendants. The exclusive cursor need not still exist.
 // O(mounts squared), bounded storage, no allocation or user access. False

@@ -5,6 +5,7 @@
 #include <lib/list.hpp>
 #include <lib/types.hpp>
 #include <proc/io_control.hpp>
+#include <sched/task.hpp>
 #include <sync/spinlock.hpp>
 
 namespace fs {
@@ -191,6 +192,7 @@ enum class CpusetPartition : u8 {
 struct CpusetPartitionStatus {
     CpusetPartition mode = CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE;
     const char* error = nullptr;  // Static text; a failed request remains visible.
+    bool operator==(const CpusetPartitionStatus&) const = default;
     [[nodiscard]] bool active() const {
         return this->mode != CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_MEMBER_MODE && !this->error;
     }
@@ -224,6 +226,13 @@ struct Cgroup {
     arch::CpuMask cpuset_cpus{};
     arch::CpuMask cpuset_mems{};
     CpusetAllocation cpuset{};
+    // Rebuild publishes the visible mode and error as a single generation.
+    // Revocation invalidates existing descriptions even after re-delegation.
+    CpusetPartitionStatus published_partition{};
+    lib::Atomic<u64> partition_version{0};
+    lib::Atomic<u64> partition_epoch{0};
+    lib::ListHead partition_pending{};
+    sched::WaitQueueHead partition_waiters{};
     mutable sync::IrqSpinLock lock{};
     // Immutable after publication. Holds an independent reference even
     // after rmdir, until the last charge or open file releases this group.
@@ -456,7 +465,9 @@ void cgroup_refresh_all_task_weights();
 // partition state under the registry lock. No allocation or borrowed group data.
 [[nodiscard]] arch::CpuMask cpuset_exclusive(const Cgroup& group, bool effective);
 [[nodiscard]] arch::CpuMask cpuset_isolated();
-[[nodiscard]] CpusetPartitionStatus cpuset_partition(const Cgroup& group);
+// If requested, version is sampled with the rendered status so a later
+// change cannot be acknowledged by an earlier read.
+[[nodiscard]] CpusetPartitionStatus cpuset_partition(const Cgroup& group, u64& version);
 // Changes membership constraints for the whole subtree, then updates tasks
 // without holding the registry lock. Returns a negative Linux errno on failure.
 [[nodiscard]] i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request);
@@ -464,7 +475,7 @@ void cgroup_refresh_all_task_weights();
 // A negative errno leaves the configuration unchanged. An infeasible mode
 // is retained with its diagnostic. Work is bounded by the tree and task limits.
 [[nodiscard]] i64 cpuset_set_exclusive(Cgroup& group, const arch::CpuMask& request);
-[[nodiscard]] i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed);
+[[nodiscard]] i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed, u64 epoch);
 // Refresh the task's scheduling mask on publication or migration. No allocation.
 void refresh_task_cpus(sched::Task& task);
 // Per-thread requests persist across fork and cpuset changes. Reject empty

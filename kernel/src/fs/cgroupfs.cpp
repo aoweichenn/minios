@@ -125,6 +125,9 @@ struct CgroupSnapshot {
 struct CgroupFileState {
     CgroupSnapshot snapshot;
     bool has_snapshot = false;
+    u64 partition_epoch = 0;
+    u64 snapshot_version = 0;
+    lib::Atomic<u64> partition_seen{0};
     bool peak_registered = false;
     proc::Cgroup* peak_group = nullptr;
     CgroupFileKind peak_kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND;
@@ -810,8 +813,8 @@ constexpr PartitionName MINIOS_FS_CGROUPFS_PARTITION_NAMES[] = {
     {"isolated", proc::CpusetPartition::MINIOS_PROC_CONTAINER_CPUSET_ISOLATED_MODE},
 };
 
-void render_partition(const proc::Cgroup& group, CgroupOutput& out) {
-    const auto status = proc::container::cpuset_partition(group);
+void render_partition(const proc::Cgroup& group, CgroupOutput& out, u64& version) {
+    const auto status = proc::container::cpuset_partition(group, version);
     for (const auto& entry : MINIOS_FS_CGROUPFS_PARTITION_NAMES) {
         if (status.mode == entry.mode) {
             out.append_text(entry.text);
@@ -1347,7 +1350,7 @@ void render_freeze(proc::Cgroup* group, CgroupOutput& out) {
     out.append_text(frozen ? "1\n" : "0\n");
 }
 
-void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
+void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutput& out, CgroupFileState* state) {
     const CgroupFileData data{group, kind};
     switch (kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_HUGETLB_CURRENT_KIND:
@@ -1397,7 +1400,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND: {
-            render_partition(*group, out);
+            render_partition(*group, out, state->snapshot_version);
             break;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND: {
@@ -1577,6 +1580,7 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
 extern const FileOps MINIOS_FS_CGROUPFS_RO_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_RW_FILE_OPS;
 extern const FileOps MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS;
+extern const FileOps MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_DIR_INODE_OPS;
 extern const InodeOps MINIOS_FS_CGROUPFS_FILE_INODE_OPS;
 
@@ -1634,6 +1638,8 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     inode->fops = cgroup_file_is_writable(kind) ? &MINIOS_FS_CGROUPFS_RW_FILE_OPS : &MINIOS_FS_CGROUPFS_RO_FILE_OPS;
     if (is_pressure_resource(kind)) {
         inode->fops = &MINIOS_FS_CGROUPFS_PRESSURE_FILE_OPS;
+    } else if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND) {
+        inode->fops = &MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS;
     }
     inode->fs_priv = data;
     inode->init_lists();
@@ -1914,6 +1920,36 @@ bool cgroupfs_can_manage(File* file) {
     return proc::userns::capable(*task->process, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
 }
 
+i64 partition_open(File* file) {
+    auto& group = *static_cast<CgroupFileData*>(file->inode->fs_priv)->group;
+    const auto epoch = group.partition_epoch.load();
+    if (!group.parent || !cgroup_kind_available(&group, CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND)) {
+        return static_cast<i64>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    auto* const state = new CgroupFileState();
+    if (!state) {
+        return static_cast<i64>(MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    state->partition_epoch = epoch;
+    state->partition_seen.store(group.partition_version.load());
+    file->priv = state;
+    return 0;
+}
+
+u32 partition_poll(File* file, sched::WaitQueueHead** queue) {
+    auto& group = *static_cast<CgroupFileData*>(file->inode->fs_priv)->group;
+    const auto& state = *static_cast<CgroupFileState*>(file->priv);
+    if (queue) {
+        *queue = &group.partition_waiters;
+    }
+    const auto revoked = state.partition_epoch != group.partition_epoch.load();
+    const auto changed = state.partition_seen.load() != group.partition_version.load();
+    constexpr u32 MINIOS_FS_CGROUPFS_PARTITION_DEFAULT_MASK = MINIOS_FS_POLL_IN_MASK | MINIOS_FS_POLL_OUT_MASK;
+    constexpr u32 MINIOS_FS_CGROUPFS_PARTITION_CHANGE_MASK = MINIOS_FS_POLL_PRI_MASK | MINIOS_FS_POLL_ERR_MASK;
+    return MINIOS_FS_CGROUPFS_PARTITION_DEFAULT_MASK |
+           (revoked || changed ? MINIOS_FS_CGROUPFS_PARTITION_CHANGE_MASK : 0);
+}
+
 isize cgroupfs_read(File* file, void* buf, usize capacity) {
     if (!file) {
         return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
@@ -1957,12 +1993,19 @@ isize cgroupfs_read(File* file, void* buf, usize capacity) {
         state->has_snapshot = true;
     }
     auto* const snapshot = &state->snapshot;
+    const auto partition = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND;
+    if (partition && state->partition_epoch != data->group->partition_epoch.load()) {
+        return static_cast<isize>(MINIOS_FS_ERROR_MISSING_CODE);
+    }
     if (file->offset >= snapshot->size) {
         return 0;
     }
     const auto remaining = snapshot->size - file->offset;
     const auto count = capacity < remaining ? capacity : remaining;
     memcpy(buf, snapshot->bytes + file->offset, count);
+    if (partition && count && !file->offset) {
+        state->partition_seen.store(state->snapshot_version);
+    }
     file->offset += count;
     return static_cast<isize>(count);
 }
@@ -2246,7 +2289,7 @@ bool cgroup_word_matches(const char* text, usize length, const char* word) {
     return position == length;
 }
 
-i64 update_partition(proc::Cgroup& group, const char* text, usize length) {
+i64 update_partition(proc::Cgroup& group, const char* text, usize length, u64 epoch) {
     for (const auto& entry : MINIOS_FS_CGROUPFS_PARTITION_NAMES) {
         if (!cgroup_word_matches(text, length, entry.text)) {
             continue;
@@ -2257,7 +2300,7 @@ i64 update_partition(proc::Cgroup& group, const char* text, usize length) {
         }
         const auto privileged =
             proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
-        return proc::container::cpuset_set_partition(group, entry.mode, privileged);
+        return proc::container::cpuset_set_partition(group, entry.mode, privileged, epoch);
     }
     return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);
 }
@@ -2853,7 +2896,8 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         const auto limit = pages == UINT64_MAX ? pages : pages / mm::sv39::MINIOS_MM_SV39_TABLE_ENTRIES;
         proc::container::set_hugetlb_limit(*data->group, reservation, limit);
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND) {
-        const auto result = update_partition(*data->group, text, length);
+        const auto epoch = static_cast<CgroupFileState*>(file->priv)->partition_epoch;
+        const auto result = update_partition(*data->group, text, length, epoch);
         if (result < 0) {
             return static_cast<isize>(result);
         }
@@ -3087,6 +3131,15 @@ const FileOps MINIOS_FS_CGROUPFS_RW_FILE_OPS = {
     .poll = nullptr,
     .sync = nullptr,
     .close = cgroupfs_close,
+    .write_returns_errno = true,
+};
+
+const FileOps MINIOS_FS_CGROUPFS_PARTITION_FILE_OPS = {
+    .read = cgroupfs_read,
+    .write = cgroupfs_write,
+    .poll = partition_poll,
+    .close = cgroupfs_close,
+    .open = partition_open,
     .write_returns_errno = true,
 };
 

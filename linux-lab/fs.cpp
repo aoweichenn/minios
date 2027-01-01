@@ -27610,6 +27610,75 @@ bool cpuset_worker() {
     return cpuset_running_on(0);
 }
 
+bool cpuset_read_partition(int32_t fd, const char* prefix) {
+    constexpr size_t MINIOS_LAB_FS_CPUSET_STATUS_CAPACITY = 128;
+    char text[MINIOS_LAB_FS_CPUSET_STATUS_CAPACITY]{};
+    if (lseek(fd, 0, SEEK_SET) != 0 || read(fd, text, sizeof(text) - 1) <= 0) {
+        return false;
+    }
+    return strncmp(text, prefix, strlen(prefix)) == 0;
+}
+
+bool cpuset_partition_events() {
+    const auto* const path = MINIOS_LAB_FS_CPUSET_PARENT_PARTITION;
+    const auto fd = open(path, O_RDONLY);
+    const auto shared = dup(fd);
+    const auto other = open(path, O_RDONLY);
+    const auto ep = epoll_create1(0);
+    const auto exercise = [&]() {
+        if (fd < 0 || shared < 0) {
+            return false;
+        }
+        if (other < 0 || ep < 0) {
+            return false;
+        }
+        epoll_event watch{};
+        watch.events = EPOLLPRI;
+        watch.data.fd = fd;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch)) {
+            return false;
+        }
+        epoll_event event{};
+        const auto changed = [&](int32_t expected) {
+            if (epoll_wait(ep, &event, 1, 0) != 1) {
+                return false;
+            }
+            return event.data.fd == expected && event.events == (EPOLLPRI | EPOLLERR);
+        };
+        if (epoll_wait(ep, &event, 1, 0) != 0 || !write_text_to_path(path, "root\n")) {
+            return false;
+        }
+        if (!changed(fd) || !changed(fd)) {
+            return false;
+        }
+        if (!cpuset_read_partition(shared, "root invalid (") || epoll_wait(ep, &event, 1, 0) != 0) {
+            return false;
+        }
+        // The independent open still has an unread change when registered.
+        watch.events = EPOLLPRI | EPOLLET;
+        watch.data.fd = other;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, other, &watch) || !changed(other)) {
+            return false;
+        }
+        if (!cpuset_read_partition(other, "root invalid (") || !write_text_to_path(path, "root\n")) {
+            return false;
+        }
+        if (epoll_wait(ep, &event, 1, 0) != 0 || epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr)) {
+            return false;
+        }
+        if (!write_text_to_path(path, "member\n") || !changed(other)) {
+            return false;
+        }
+        return epoll_wait(ep, &event, 1, 0) == 0 && cpuset_read_partition(other, "member\n");
+    };
+    const auto passed = exercise();
+    close(ep);
+    close(other);
+    close(shared);
+    close(fd);
+    return passed;
+}
+
 bool cpuset_exclusive_checks() {
     if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_EXCLUSIVE) ||
         !cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_PARTITION)) {
@@ -27625,6 +27694,9 @@ bool cpuset_exclusive_checks() {
     }
     if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_PARTITION, "root extra\n", EINVAL) ||
         !write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_EXCLUSIVE, "1-0\n", EINVAL)) {
+        return false;
+    }
+    if (running_minios() && !cpuset_partition_events()) {
         return false;
     }
     if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_PARTITION, "root\n") ||
@@ -27660,6 +27732,29 @@ bool cpuset_root_has_cpu_one() {
     uint64_t words[MINIOS_LAB_FS_CPUSET_AFFINITY_WORDS]{};
     const auto count = syscall(SYS_sched_getaffinity, 0, sizeof(words), words);
     return count > 0 && (words[0] & (1ULL << 1));
+}
+
+bool cpuset_remote_events() {
+    const auto fd = open(MINIOS_LAB_FS_CPUSET_PARTITION, O_RDONLY);
+    const auto ep = epoll_create1(0);
+    epoll_event watch{};
+    watch.events = EPOLLPRI | EPOLLET;
+    epoll_event event{};
+    const auto transition = [&](const char* grant, const char* expected) {
+        if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_EXCLUSIVE, grant)) {
+            return false;
+        }
+        if (epoll_wait(ep, &event, 1, 0) != 1 || event.events != (EPOLLPRI | EPOLLERR)) {
+            return false;
+        }
+        return cpuset_read_partition(fd, expected);
+    };
+    const auto registered = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &watch) == 0;
+    const auto revoked = registered && transition("\n", "isolated invalid (");
+    const auto restored = revoked && transition("1\n", "isolated\n");
+    close(ep);
+    close(fd);
+    return restored;
 }
 
 bool cpuset_partition_checks() {
@@ -27698,6 +27793,9 @@ bool cpuset_partition_checks() {
         return false;
     }
     if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_ISOLATED, "1\n") || cpuset_root_has_cpu_one()) {
+        return false;
+    }
+    if (running_minios() && !cpuset_remote_events()) {
         return false;
     }
     return cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EXCLUSIVE_EFFECTIVE, "1\n");

@@ -378,6 +378,7 @@ TimeNamespace g_root_time_ns{};
 MountNamespace g_root_mnt_ns{};
 Cgroup g_root_cgroup{};
 arch::CpuMask g_isolated_cpus{};
+constinit lib::ListHead g_partition_changes;
 CgroupNamespace g_root_cgroup_namespace{};
 Cgroup* g_cgroups[MINIOS_PROC_CONTAINER_CGROUP_LIMIT]{};
 usize g_num_cgroups = 0;
@@ -2220,8 +2221,49 @@ arch::CpuMask cpuset_online(bool memory) {
     return mask;
 }
 
+void queue_partition_change_locked(Cgroup& group) {
+    group.partition_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (group.partition_pending.empty()) {
+        get_cgroup(&group);
+        g_partition_changes.push_back(&group.partition_pending);
+    }
+}
+
+void revoke_partition_locked(Cgroup& group) {
+    group.partition_epoch.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    group.published_partition = {};
+    queue_partition_change_locked(group);
+}
+
 void rebuild_partitions_locked() {
     g_isolated_cpus = cpuset::rebuild(g_root_cgroup, cpuset_online(false));
+    // A donor or sibling can change another partition's validity. Compare
+    // only the final visible state, after the whole tree has been rebuilt.
+    for (usize i = 1; i < g_num_cgroups; ++i) {
+        auto& group = *g_cgroups[i];
+        if (group.published_partition != group.cpuset.status) {
+            group.published_partition = group.cpuset.status;
+            queue_partition_change_locked(group);
+        }
+    }
+}
+
+void notify_partition_changes() {
+    // Wakeups take scheduler and epoll locks. Drop the registry first and
+    // retain the queued reference through the entire callback.
+    for (;;) {
+        Cgroup* group = nullptr;
+        {
+            sync::IrqLockGuard registry(g_ct_lock);
+            auto* const link = g_partition_changes.pop_front();
+            if (!link) {
+                return;
+            }
+            group = lib::container_of(link, &Cgroup::partition_pending);
+        }
+        group->partition_waiters.wake_all();
+        destroy_cgroup(group);
+    }
 }
 
 arch::CpuMask effective_cpus_locked(const Cgroup* group, bool* isolated = nullptr) {
@@ -2339,6 +2381,7 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             child->cpuset_cpus = {};
             child->cpuset_mems = {};
             child->cpuset = {};
+            revoke_partition_locked(*child);
         }
         rebuild_partitions_locked();
     }
@@ -2372,6 +2415,7 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     const auto result = update_subtree_control(group, enable, disable);
     if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT)) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
+        notify_partition_changes();
     }
     return result;
 }
@@ -2394,8 +2438,9 @@ arch::CpuMask cpuset_isolated() {
     return g_isolated_cpus;
 }
 
-CpusetPartitionStatus cpuset_partition(const Cgroup& group) {
+CpusetPartitionStatus cpuset_partition(const Cgroup& group, u64& version) {
     sync::IrqLockGuard registry(g_ct_lock);
+    version = group.partition_version.load();
     return group.cpuset.status;
 }
 
@@ -2494,6 +2539,7 @@ i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request) {
     }
     if (!memory) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
+        notify_partition_changes();
     }
     return 0;
 }
@@ -2517,13 +2563,14 @@ i64 cpuset_set_exclusive(Cgroup& group, const arch::CpuMask& request) {
         rebuild_partitions_locked();
     }
     sched::for_each_task(refresh_cpuset_member, nullptr);
+    notify_partition_changes();
     return 0;
 }
 
-i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed) {
+i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowed, u64 epoch) {
     {
         sync::IrqLockGuard registry(g_ct_lock);
-        if (!cpuset_delegated_locked(group)) {
+        if (epoch != group.partition_epoch.load() || !cpuset_delegated_locked(group)) {
             return MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE;
         }
         group.cpuset.status.mode = mode;
@@ -2531,6 +2578,7 @@ i64 cpuset_set_partition(Cgroup& group, CpusetPartition mode, bool remote_allowe
         rebuild_partitions_locked();
     }
     sched::for_each_task(refresh_cpuset_member, nullptr);
+    notify_partition_changes();
     return 0;
 }
 
@@ -2660,6 +2708,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
         had_hierarchy_ref = child->hierarchy_ref;
         refresh = !child->cpuset_cpus.empty() || !child->cpuset.exclusive.empty();
         child->hierarchy_ref = false;
+        revoke_partition_locked(*child);
         child->child_link.unlink();
         child->parent = nullptr;
         unregister_cgroup_locked(child);
@@ -2671,6 +2720,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
     if (refresh) {
         sched::for_each_task(refresh_cpuset_member, nullptr);
     }
+    notify_partition_changes();
     if (had_hierarchy_ref) {
         destroy_cgroup(child);
     }

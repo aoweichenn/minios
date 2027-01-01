@@ -87,7 +87,9 @@ RV64 系统调用 278 接受 `GRND_NONBLOCK`、`GRND_RANDOM`、`GRND_INSECURE`�
 
 ### cpuset 分区（待验证）
 
-非根组在父组委派 cpuset 后可读写 `cpuset.cpus.exclusive` 和 `cpuset.cpus.partition`，可读取 `cpuset.cpus.exclusive.effective`。分区状态接受 `member`、`root` 和 `isolated`。单独声明独占请求保留分配资格；有效分区才从上级可运行集合中取走 CPU。没有显式独占请求时，分区采用 `cpuset.cpus`。无法成立的分区保留请求，并返回带原因的 `root invalid (…)` 或 `isolated invalid (…)`。根组 `cpuset.cpus.isolated` 列出隔离 CPU。跨普通成员建立远端分区要求沿途委派独占 CPU，并要求初始用户命名空间的 `CAP_SYS_ADMIN`。分区变更通知、热插拔和逐 CPU 中断隔离尚未实现。
+非根组在父组委派 cpuset 后可读写 `cpuset.cpus.exclusive` 和 `cpuset.cpus.partition`，可读取 `cpuset.cpus.exclusive.effective`。分区状态接受 `member`、`root` 和 `isolated`。单独声明独占请求保留分配资格；有效分区才从上级可运行集合中取走 CPU。没有显式独占请求时，分区采用 `cpuset.cpus`。无法成立的分区保留请求，并返回带原因的 `root invalid (…)` 或 `isolated invalid (…)`。根组 `cpuset.cpus.isolated` 列出隔离 CPU。跨普通成员建立远端分区要求沿途委派独占 CPU，并要求初始用户命名空间的 `CAP_SYS_ADMIN`。热插拔和逐 CPU 中断隔离尚未实现。
+
+用 `EPOLLPRI` 订阅 `cpuset.cpus.partition`。状态发生变化后返回 `EPOLLPRI | EPOLLERR`，电平触发持续到从偏移 0 读取新快照。`dup` 与 `fork` 共享确认位置，重新打开的文件单独跟踪。相同状态重复写入不产生通知。
 
 ### cgroup 压力通知
 

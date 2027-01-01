@@ -313,11 +313,14 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
     info.umask = process->fs->umask;
     info.group_count = process->group_count;
     memcpy(info.groups, process->groups, sizeof(info.groups));
-    info.cap_inheritable = process->cap_inheritable;
-    info.cap_permitted = process->cap_permitted;
-    info.cap_effective = process->cap_effective;
-    info.cap_bounding = process->cap_bounding;
-    info.cap_ambient = process->cap_ambient;
+    {
+        sync::IrqLockGuard capabilities(process->capability_lock);
+        info.cap_inheritable = process->cap_inheritable;
+        info.cap_permitted = process->cap_permitted;
+        info.cap_effective = process->cap_effective;
+        info.cap_bounding = process->cap_bounding;
+        info.cap_ambient = process->cap_ambient;
+    }
     if (process->owner) {
         info.threads = process->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) + 1;
     }

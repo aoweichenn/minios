@@ -928,6 +928,8 @@ static_assert(sizeof(LabCapHeader) == 8);
 static_assert(sizeof(LabCapData) == 12);
 
 constexpr uint32_t MINIOS_LAB_FS_CAP_VERSION = 0x20080522U;
+constexpr uint32_t MINIOS_LAB_FS_CAP_VERSION_V1 = 0x19980330U;
+constexpr uint32_t MINIOS_LAB_FS_CAP_VERSION_V2 = 0x20071026U;
 constexpr uint32_t MINIOS_LAB_FS_CAP_CHOWN = 1U << 0;
 constexpr uint32_t MINIOS_LAB_FS_CAP_DAC_OVERRIDE = 1U << 1;
 constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
@@ -938,7 +940,7 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_IPC_OWNER = 1U << 15;
 constexpr auto MINIOS_LAB_FS_CAP_DATA_WORDS = 2;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SYS_PTRACE = 1U << 19;
 
-bool get_capabilities(LabCapData data[2]) {
+bool get_capabilities(LabCapData data[MINIOS_LAB_FS_CAP_DATA_WORDS]) {
     LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
     data[0] = {};
     data[1] = {};
@@ -946,13 +948,98 @@ bool get_capabilities(LabCapData data[2]) {
 }
 
 bool set_effective_capabilities(uint32_t effective_low) {
-    LabCapData current[2]{};
+    LabCapData current[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
     if (!get_capabilities(current)) {
         return false;
     }
     current[0].effective = effective_low;
     LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, 0};
     return syscall(SYS_capset, &header, current) == 0;
+}
+
+bool capability_version_checks(const LabCapData* baseline) {
+    constexpr LabCapData MINIOS_LAB_FS_CAP_HIGH_SENTINEL{0x1a2b3c4d, 0x55667788, 0xaabbccdd};
+    LabCapHeader header{0, -1};
+    LabCapData result[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (syscall(SYS_capget, &header, nullptr) != 0) {
+        return false;
+    }
+    if (header.version != MINIOS_LAB_FS_CAP_VERSION || header.pid != -1) {
+        return false;
+    }
+    if (syscall(SYS_capget, &header, result) != -1 || errno != EINVAL) {
+        return false;
+    }
+    header = {};
+    if (syscall(SYS_capget, &header, result) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (header.version != MINIOS_LAB_FS_CAP_VERSION) {
+        return false;
+    }
+    header.version = 0;
+    if (syscall(SYS_capset, &header, baseline) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (header.version != MINIOS_LAB_FS_CAP_VERSION) {
+        return false;
+    }
+    header.version = MINIOS_LAB_FS_CAP_VERSION_V1;
+    result[1] = MINIOS_LAB_FS_CAP_HIGH_SENTINEL;
+    if (syscall(SYS_capget, &header, result) != 0) {
+        return false;
+    }
+    if (memcmp(result, baseline, sizeof(result[0]))) {
+        return false;
+    }
+    if (memcmp(&result[1], &MINIOS_LAB_FS_CAP_HIGH_SENTINEL, sizeof(result[1]))) {
+        return false;
+    }
+    header.version = MINIOS_LAB_FS_CAP_VERSION_V2;
+    if (syscall(SYS_capget, &header, result) != 0) {
+        return false;
+    }
+    return !memcmp(result, baseline, sizeof(result));
+}
+
+bool capability_parent_snapshot(pid_t parent, const LabCapData* baseline) {
+    LabCapData result[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (!get_capabilities(result)) {
+        return false;
+    }
+    result[0].effective &= ~MINIOS_LAB_FS_CAP_CHOWN;
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, static_cast<pid_t>(syscall(SYS_gettid))};
+    if (syscall(SYS_capset, &header, result) != 0) {
+        return false;
+    }
+    if (syscall(SYS_capget, &header, result) != 0 || (result[0].effective & MINIOS_LAB_FS_CAP_CHOWN)) {
+        return false;
+    }
+    header.pid = parent;
+    if (syscall(SYS_capget, &header, result) != 0 || memcmp(result, baseline, sizeof(result))) {
+        return false;
+    }
+    if (syscall(SYS_capset, &header, result) != -1 || errno != EPERM) {
+        return false;
+    }
+    return true;
+}
+
+bool capability_target_checks(const LabCapData* baseline) {
+    const auto parent = getpid();
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        _exit(capability_parent_snapshot(parent, baseline) ? 0 : 1);
+    }
+    if (!waited_child_ok(child)) {
+        return false;
+    }
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, child};
+    LabCapData result[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    return syscall(SYS_capget, &header, result) == -1 && errno == ESRCH;
 }
 
 struct LabStatxTimestamp {
@@ -1110,7 +1197,9 @@ int32_t timestamps() {
 int32_t capabilities() {
     constexpr char MINIOS_LAB_FS_CAP_PATH[] = "/tmp/abi/fs-capabilities";
     constexpr uint32_t MINIOS_LAB_FS_CAP_OWNER = 1000;
-    LabCapData caps[2]{};
+    constexpr auto MINIOS_LAB_FS_CAP_VERSION_FAILURE = 25;
+    constexpr auto MINIOS_LAB_FS_CAP_TARGET_FAILURE = 26;
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
     if (!get_capabilities(caps)) {
         return 1;
     }
@@ -1118,6 +1207,12 @@ int32_t capabilities() {
                           MINIOS_LAB_FS_CAP_SETGID | MINIOS_LAB_FS_CAP_SETUID;
     if ((caps[0].effective & required) != required || (caps[0].permitted & required) != required) {
         return 2;
+    }
+    if (!capability_version_checks(caps)) {
+        return MINIOS_LAB_FS_CAP_VERSION_FAILURE;
+    }
+    if (!capability_target_checks(caps)) {
+        return MINIOS_LAB_FS_CAP_TARGET_FAILURE;
     }
     unlink(MINIOS_LAB_FS_CAP_PATH);
     auto fd = open(MINIOS_LAB_FS_CAP_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -19920,6 +20015,16 @@ int32_t pid_namespace_child() {
     if (getppid() != 0) {
         return 2;
     }
+    constexpr auto MINIOS_LAB_FS_CAP_NESTED_FAILURE = 10;
+    constexpr auto MINIOS_LAB_FS_CAP_NESTED_CHILD = 2;
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    LabCapHeader invisible{MINIOS_LAB_FS_CAP_VERSION, MINIOS_LAB_FS_CAP_NESTED_CHILD};
+    if (syscall(SYS_capget, &invisible, caps) != -1 || errno != ESRCH) {
+        return MINIOS_LAB_FS_CAP_NESTED_FAILURE;
+    }
+    if (!get_capabilities(caps)) {
+        return MINIOS_LAB_FS_CAP_NESTED_FAILURE;
+    }
     char self_ns[64]{};
     if (!readlink_text("/proc/self/ns/pid", self_ns, sizeof(self_ns))) {
         return 3;
@@ -19937,6 +20042,9 @@ int32_t pid_namespace_child() {
         }
         if (getppid() != 1) {
             _exit(7);
+        }
+        if (!capability_parent_snapshot(getppid(), caps)) {
+            _exit(MINIOS_LAB_FS_CAP_NESTED_FAILURE);
         }
         _exit(42);
     }

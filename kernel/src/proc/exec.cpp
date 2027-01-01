@@ -345,6 +345,7 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
 
 bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& identity,
                              const fs::detail::FileCapabilities& capabilities, bool no_new_privs) {
+    sync::IrqLockGuard guard(process.capability_lock);
     const auto old_uid = process.uid;
     const auto old_euid = process.euid;
     const auto old_gid = process.gid;

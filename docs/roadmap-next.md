@@ -38,6 +38,8 @@
 
 进程权限已接入 [MDWE](next-progress.md#禁止映射新增执行权限)，并按 Linux 能力编号区分 [System V IPC 与网络管理权限](next-progress.md#system-v-ipc-权限与网络管理权限)，待统一验证。
 
+`capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
+
 [显式大页固定选址](next-progress.md#显式大页固定选址)已支持地址提示、替换和冲突拒绝，待统一验证。
 
 [匿名共享大页](next-progress.md#匿名共享大页)已支持跨进程首次缺页和共享计费，[持久大页池](next-progress.md#持久大页池)支持运行时调整，待统一验证。

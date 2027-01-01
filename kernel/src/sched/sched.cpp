@@ -1285,12 +1285,15 @@ static bool publish_child(Task* child, proc::userns::UserNamespace* new_user_ns 
                 }
                 process.group_count = parent->group_count;
                 memcpy(process.groups, parent->groups, sizeof(process.groups));
-                process.cap_inheritable = parent->cap_inheritable;
-                process.cap_permitted = parent->cap_permitted;
-                process.cap_effective = parent->cap_effective;
-                process.cap_bounding = parent->cap_bounding;
-                process.cap_ambient = parent->cap_ambient;
-                process.securebits = parent->securebits;
+                {
+                    sync::IrqLockGuard capabilities(parent->capability_lock);
+                    process.cap_inheritable = parent->cap_inheritable;
+                    process.cap_permitted = parent->cap_permitted;
+                    process.cap_effective = parent->cap_effective;
+                    process.cap_bounding = parent->cap_bounding;
+                    process.cap_ambient = parent->cap_ambient;
+                    process.securebits = parent->securebits;
+                }
                 process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable = parent->dumpable;
                 process.coredump_filter = parent->coredump_filter;

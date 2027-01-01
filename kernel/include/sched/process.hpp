@@ -240,6 +240,10 @@ struct Process {
     u32 fsgid = 0;
     u32 groups[MINIOS_PROC_CRED_GROUP_LIMIT]{};
     u32 group_count = 0;
+    // Serializes capability updates with multi-mask snapshots, including
+    // const observers. Task registry precedes this lock; never copy user
+    // memory or enter the scheduler while holding it.
+    mutable sync::IrqSpinLock capability_lock{};
     u64 cap_inheritable = 0;
     u64 cap_permitted = MINIOS_SCHED_CAPABILITY_FULL_MASK;
     u64 cap_effective = MINIOS_SCHED_CAPABILITY_FULL_MASK;

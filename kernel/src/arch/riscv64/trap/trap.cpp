@@ -310,5 +310,12 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
     }
     if (dispatch_task) {
         dispatch_task->active_frame = previous_frame;
+        // A cpuset change can exclude the running CPU during a syscall or
+        // while this task is handling a reschedule IPI.
+        if ((tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0) {
+            if (!dispatch_task->cpu_allowed(current_cpu().cpu_index)) {
+                sched::yield();
+            }
+        }
     }
 }

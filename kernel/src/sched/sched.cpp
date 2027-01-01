@@ -125,7 +125,7 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
     if (!peer.lock.try_lock()) {
         return nullptr;
     }
-    auto* stolen = peer.ready.steal_tail();
+    auto* stolen = peer.ready.steal_tail(self_cpu);
     peer.lock.unlock();
 #ifdef MINIOS_PROC_LINUX_LAB_ENABLED
     if (stolen) {
@@ -432,6 +432,20 @@ void finish_exit(Task* prev, Task* leader) {
     }
 }
 
+u32 select_cpu(const Task& task, i32 preferred_cpu);
+
+// Caller owns the detached runnable entry and has interrupts disabled.
+// Never acquire a second run queue lock while redirecting a restricted task.
+void queue_on_cpu(Task* task, u32 target) {
+    {
+        sync::SpinLockGuard guard(g_rqs[target].lock);
+        g_rqs[target].ready.enqueue(task);
+    }
+    if (target != arch::current_cpu().cpu_index) {
+        arch::smp::send_ipi(target);
+    }
+}
+
 // Called right after `context_switch` finishes (on `next`'s stack) so `prev`
 // can be safely re-enqueued without any two cores ever running on `prev`'s
 // stack simultaneously!
@@ -466,8 +480,8 @@ void finish_task_switch() {
             return;
         }
         if (need_enqueue) {
-            sync::SpinLockGuard guard(rq.lock);
-            rq.ready.enqueue(prev);
+            const auto target = prev->cpu_allowed(cpu) ? cpu : select_cpu(*prev, static_cast<i32>(cpu));
+            queue_on_cpu(prev, target);
         }
     }
 }
@@ -488,9 +502,21 @@ void schedule_irqoff(bool prev_stays_runnable) {
         }
     }
 
-    rq.lock.lock();
-    Task* next = rq.ready.pick_next();
-    rq.lock.unlock();
+    Task* next = nullptr;
+    // An already queued task may have been moved to another cpuset. Drain
+    // stale placements before selecting a local task; bound work per switch.
+    auto remaining = rq.ready.load_hint() + 1;
+    while (remaining) {
+        --remaining;
+        rq.lock.lock();
+        next = rq.ready.pick_next();
+        rq.lock.unlock();
+        if (!next || next->cpu_allowed(cpu)) {
+            break;
+        }
+        queue_on_cpu(next, select_cpu(*next, static_cast<i32>(cpu)));
+        next = nullptr;
+    }
 
     if (!next) {
         next = try_steal_task(cpu, prev_stays_runnable && !prev->is_idle);
@@ -499,7 +525,7 @@ void schedule_irqoff(bool prev_stays_runnable) {
         // Stay on prev if it's still runnable (or was just woken up!) and not
         // idle
         bool keep_prev = false;
-        if (!prev->is_idle) {
+        if (!prev->is_idle && prev->cpu_allowed(cpu)) {
             sync::IrqLockGuard g(prev->state_lock);
             if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) {
                 prev->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
@@ -809,20 +835,20 @@ u64 load_hint(u32 cpu) {
 }
 
 // 同负载优先复用热缓存。新建任务从当前核的下一个核开始，发现空闲核立即停止。
-u32 select_cpu(i32 preferred_cpu) {
+u32 select_cpu(const Task& task, i32 preferred_cpu) {
     const auto count = arch::smp::online_cpus();
     auto target = static_cast<u32>(preferred_cpu);
     if (target >= count || !arch::smp::is_online(target)) {
         target = static_cast<u32>(arch::current_cpu().cpu_index);
     }
-    auto best = load_hint(target);
+    auto best = task.cpu_allowed(target) ? load_hint(target) : UINT64_MAX;
     auto cpu = target;
     for (u32 checked = 1; checked < count && best; ++checked) {
         ++cpu;
         if (cpu == count) {
             cpu = 0;
         }
-        if (!arch::smp::is_online(cpu)) {
+        if (!arch::smp::is_online(cpu) || !task.cpu_allowed(cpu)) {
             continue;
         }
         const auto load = load_hint(cpu);
@@ -836,7 +862,9 @@ u32 select_cpu(i32 preferred_cpu) {
 }  // namespace
 
 void enqueue_task(Task* task, i32 preferred_cpu) {
-    const auto target = select_cpu(preferred_cpu);
+    // Refresh after task registry publication, closing the fork-vs-update gap.
+    proc::container::refresh_task_cpus(*task);
+    const auto target = select_cpu(*task, preferred_cpu);
     {
         sync::IrqLockGuard g(task->state_lock);
         if (task->state != TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) {
@@ -853,14 +881,7 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
     }
     {
         arch::IrqGuard irq;
-        sync::SpinLockGuard guard(g_rqs[target].lock);
-        g_rqs[target].ready.enqueue(task);
-    }
-
-    // Wake target CPU immediately via IPI if it's another core (might be parked
-    // in `wfi`)
-    if (target != arch::current_cpu().cpu_index) {
-        arch::smp::send_ipi(target);
+        queue_on_cpu(task, target);
     }
 }
 
@@ -1950,18 +1971,11 @@ bool wake_up_task_impl(Task* task, bool on_current_cpu) {
         }
     }
     if (should_enqueue) {
-        if (!on_current_cpu) {
-            target = select_cpu(static_cast<i32>(task->last_cpu));
+        if (!on_current_cpu || !task->cpu_allowed(target)) {
+            target = select_cpu(*task, static_cast<i32>(task->last_cpu));
         }
-        {
-            arch::IrqGuard irq;
-            g_rqs[target].lock.lock();
-            g_rqs[target].ready.enqueue(task);
-            g_rqs[target].lock.unlock();
-        }
-        if (target != arch::current_cpu().cpu_index) {
-            arch::smp::send_ipi(target);
-        }
+        arch::IrqGuard irq;
+        queue_on_cpu(task, target);
     }
     return true;
 }

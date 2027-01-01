@@ -1,4 +1,5 @@
 #include <arch/percpu.hpp>
+#include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <fs/vfs.hpp>
@@ -2314,7 +2315,49 @@ i64 cgroup_set_threaded(Cgroup* group) {
     return 0;
 }
 
-i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
+namespace {
+arch::CpuMask cpuset_online(bool memory) {
+    arch::CpuMask mask{};
+    if (memory) {
+        mask.add(0);
+    } else {
+        const auto count = arch::smp::online_cpus();
+        for (u32 cpu = 0; cpu < count; ++cpu) {
+            if (arch::smp::is_online(cpu)) {
+                mask.add(cpu);
+            }
+        }
+    }
+    return mask;
+}
+
+arch::CpuMask effective_cpus_locked(const Cgroup* group) {
+    const Cgroup* path[MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT]{};
+    usize depth = 0;
+    while (group && group != &g_root_cgroup) {
+        if (depth == MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+            break;
+        }
+        path[depth++] = group;
+        group = group->parent;
+    }
+    auto granted = cpuset_online(false);
+    while (depth) {
+        const auto requested = granted.intersect(path[--depth]->cpuset_cpus);
+        if (!requested.empty()) {
+            granted = requested;
+        }
+    }
+    return granted;
+}
+
+void refresh_cpuset_member(sched::Task* task, void*) {
+    if (task && !task->is_idle) {
+        refresh_task_cpus(*task);
+    }
+}
+
+i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EINVAL_CODE = -22;
@@ -2387,8 +2430,116 @@ i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             child->io_usage = {};
         }
     }
+    if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT) {
+        for (auto* link = group->children.next; link != &group->children; link = link->next) {
+            auto* const child = lib::container_of(link, &Cgroup::child_link);
+            child->cpuset_cpus = {};
+            child->cpuset_mems = {};
+        }
+    }
     // Both positive and negative lookups on every mount depend on delegation.
     g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    return 0;
+}
+}  // namespace
+
+i64 cgroup_update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
+    const auto result = update_subtree_control(group, enable, disable);
+    if (!result && (disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT)) {
+        sched::for_each_task(refresh_cpuset_member, nullptr);
+    }
+    return result;
+}
+
+arch::CpuMask cpuset_mask(const Cgroup& group, bool memory, bool effective) {
+    sync::IrqLockGuard registry(g_ct_lock);
+    if (!effective) {
+        return memory ? group.cpuset_mems : group.cpuset_cpus;
+    }
+    return memory ? cpuset_online(true) : effective_cpus_locked(&group);
+}
+
+arch::CpuMask task_cpus(const sched::Task& task) {
+    sync::IrqLockGuard membership(task.cgroup_membership_lock);
+    arch::CpuMask mask{};
+    const auto count = arch::smp::online_cpus();
+    for (u32 cpu = 0; cpu < count; ++cpu) {
+        if (task.cpu_allowed(cpu) && arch::smp::is_online(cpu)) {
+            mask.add(cpu);
+        }
+    }
+    return mask;
+}
+
+namespace {
+bool update_task_cpus(sched::Task& task, const arch::CpuMask* request) {
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        sync::IrqLockGuard membership(task.cgroup_membership_lock);
+        const auto granted = effective_cpus_locked(task.cgroup);
+        const auto narrowed = granted.intersect(request ? *request : task.requested_cpus);
+        if (request) {
+            if (narrowed.empty()) {
+                return false;
+            }
+            task.requested_cpus = *request;
+        }
+        // Moving to a disjoint cpuset must not strand a runnable task.
+        const auto& allowed = narrowed.empty() ? granted : narrowed;
+        arch::CpuMask excluded{};
+        for (usize i = 0; i < arch::MINIOS_ARCH_SMP_MASK_WORDS; ++i) {
+            excluded.words[i] = ~allowed.words[i];
+        }
+        task.excluded_cpus.replace(excluded);
+    }
+    u32 last_cpu = 0;
+    {
+        sync::IrqLockGuard guard(task.state_lock);
+        last_cpu = task.last_cpu;
+        if (!task.on_cpu.load() || task.cpu_allowed(last_cpu)) {
+            return true;
+        }
+    }
+    if (last_cpu != arch::current_cpu().cpu_index) {
+        arch::smp::send_ipi(last_cpu);
+    }
+    return true;
+}
+}  // namespace
+
+void refresh_task_cpus(sched::Task& task) {
+    (void)update_task_cpus(task, nullptr);
+}
+
+bool set_task_cpus(sched::Task& task, const arch::CpuMask& request) {
+    return update_task_cpus(task, &request);
+}
+
+i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request) {
+    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE = -2;
+    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_EMPTY_CODE = -28;
+    constexpr i64 MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE = -34;
+    if (request.intersect(cpuset_online(memory)) != request) {
+        return MINIOS_PROC_CONTAINER_CPUSET_RANGE_CODE;
+    }
+    {
+        sync::IrqLockGuard registry(g_ct_lock);
+        if (!group.parent ||
+            !(cgroup_available_controllers(&group) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_MISSING_CODE;
+        }
+        auto& current = memory ? group.cpuset_mems : group.cpuset_cpus;
+        if (current == request) {
+            return 0;
+        }
+        if (request.empty() && cgroup_subtree_populated_locked(&group)) {
+            return MINIOS_PROC_CONTAINER_CPUSET_EMPTY_CODE;
+        }
+        current = request;
+    }
+    if (!memory) {
+        sched::for_each_task(refresh_cpuset_member, nullptr);
+    }
     return 0;
 }
 
@@ -2760,6 +2911,10 @@ bool inherit(sched::Task& child, const sched::Task* parent, Cgroup* target, bool
     } else {
         child.ns_ppid = 0;
     }
+    {
+        sync::IrqLockGuard membership(parent->cgroup_membership_lock);
+        child.requested_cpus = parent->requested_cpus;
+    }
     attach_shared(child, parent->mnt_ns, group, false);
     if (parent->uts_ns) {
         get_uts_ns(parent->uts_ns);
@@ -3058,6 +3213,7 @@ void move_one_task_to_cgroup(sched::Task& task, Cgroup* target, Cgroup* allocati
         task.allocation_group = allocation;
     }
     refresh_task_weight_locked(task);
+    refresh_task_cpus(task);
     pids_transfer(old, target);
     // Keep the old parent chain linked until the final accounting walk.
     if (old != &g_root_cgroup) {

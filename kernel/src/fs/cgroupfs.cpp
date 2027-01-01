@@ -64,6 +64,11 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_IO_MAX_KIND = 44,
     MINIOS_FS_CGROUPFS_MAX_DEPTH_KIND = 45,
     MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND = 46,
+    MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND = 47,
+    MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND = 48,
+    MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND = 49,
+    MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND = 50,
+    MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND = 51,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -158,6 +163,26 @@ struct CgroupOutput {
 };
 
 bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
+    if (strcmp(name, "cpuset.cpus") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.mems") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.cpus.effective") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.mems.effective") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpuset.cpus.isolated") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND;
+        return true;
+    }
     if (strcmp(name, "cgroup.procs") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PROCS_KIND;
         return true;
@@ -351,6 +376,13 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
 
 bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND: {
+            bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT;
+            return true;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
@@ -403,6 +435,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
 
 bool cgroup_kind_root_hidden(CgroupFileKind kind) {
     switch (kind) {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
@@ -448,6 +482,9 @@ bool pressure_enabled(const proc::Cgroup& group) {
 }
 
 bool cgroup_kind_available(const proc::Cgroup* group, CgroupFileKind kind) {
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND) {
+        return group == proc::container::root_cgroup();
+    }
     // PSI files belong to the core hierarchy, including root and threaded groups.
     const auto cpu_or_memory = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND ||
                                kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND;
@@ -475,7 +512,15 @@ bool is_hierarchy_limit(CgroupFileKind kind) {
            kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MAX_DESCENDANTS_KIND;
 }
 
+bool is_cpuset_request(CgroupFileKind kind) {
+    return kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND ||
+           kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
+}
+
 bool cgroup_file_is_writable(CgroupFileKind kind) {
+    if (is_cpuset_request(kind)) {
+        return true;
+    }
     if (is_hierarchy_limit(kind)) {
         return true;
     }
@@ -605,6 +650,7 @@ struct Controller {
     u32 bit;
 };
 constexpr Controller MINIOS_FS_CGROUPFS_CONTROLLER_TABLE[] = {
+    {"cpuset", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT},
     {"cpu", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT},
     {"io", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT},
     {"memory", proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT},
@@ -623,6 +669,22 @@ void render_controllers(u32 controls, CgroupOutput& out) {
         out.append_text(controller.name);
         any = true;
     }
+    out.append_char('\n');
+}
+
+void render_cpuset(const arch::CpuMask& mask, CgroupOutput& out) {
+    bool any = false;
+    mask.visit_ranges([&](usize first, usize last) {
+        if (any) {
+            out.append_char(',');
+        }
+        any = true;
+        out.append_u64(first);
+        if (last != first) {
+            out.append_char('-');
+            out.append_u64(last);
+        }
+    });
     out.append_char('\n');
 }
 
@@ -1116,6 +1178,19 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_controllers(group->subtree_controls, out);
             break;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_CPUS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND: {
+            const auto memory = kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND ||
+                                kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_MEMS_KIND;
+            render_cpuset(proc::container::cpuset_mask(*group, memory, !is_cpuset_request(kind)), out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_ISOLATED_KIND: {
+            out.append_char('\n');
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND: {
             render_io_stat(*group, out);
             break;
@@ -1529,6 +1604,11 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "cgroup.threads",
                                  "cgroup.controllers",
                                  "cgroup.subtree_control",
+                                 "cpuset.cpus",
+                                 "cpuset.cpus.effective",
+                                 "cpuset.cpus.isolated",
+                                 "cpuset.mems",
+                                 "cpuset.mems.effective",
                                  "memory.max",
                                  "memory.current",
                                  "memory.events",
@@ -1731,6 +1811,37 @@ bool parse_cgroup_u64(const char* text, usize length, usize& position, u64& out)
     }
     out = value;
     return true;
+}
+
+FileError parse_cpuset_mask(const char* text, usize length, arch::CpuMask& mask) {
+    usize pos = 0;
+    while (skip_cgroup_space(text, length, pos)) {
+        if (text[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        u64 first = 0;
+        if (!parse_cgroup_u64(text, length, pos, first)) {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+        auto last = first;
+        if (pos < length && text[pos] == '-') {
+            ++pos;
+            if (!parse_cgroup_u64(text, length, pos, last) || last < first) {
+                return MINIOS_FS_ERROR_INVALID_CODE;
+            }
+        }
+        if (last >= arch::MINIOS_ARCH_SMP_CPU_LIMIT) {
+            return MINIOS_FS_ERROR_RANGE_CODE;
+        }
+        for (auto cpu = first; cpu <= last; ++cpu) {
+            mask.add(cpu);
+        }
+        if (skip_cgroup_space(text, length, pos) && text[pos] != ',') {
+            return MINIOS_FS_ERROR_INVALID_CODE;
+        }
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
 }
 
 FileError update_io_max(proc::Cgroup& group, const char* text, usize length) {
@@ -2459,6 +2570,17 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         const auto changed = proc::container::cgroup_update_subtree_control(data->group, enable, disable);
         if (changed < 0) {
             return static_cast<isize>(changed);
+        }
+    } else if (is_cpuset_request(data->kind)) {
+        arch::CpuMask mask{};
+        const auto parsed = parse_cpuset_mask(text, length, mask);
+        if (parsed != MINIOS_FS_ERROR_NONE_CODE) {
+            return static_cast<isize>(parsed);
+        }
+        const auto memory = data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND;
+        const auto result = proc::container::cpuset_configure(*data->group, memory, mask);
+        if (result < 0) {
+            return static_cast<isize>(result);
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND) {
         const auto result = update_io_max(*data->group, text, length);

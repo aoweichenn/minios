@@ -4,6 +4,45 @@ from host_cpp import run_cpp
 
 
 class HartGroupTests(unittest.TestCase):
+    def test_cpuset_intersection_and_ranges_across_words(self):
+        run_cpp(r"""
+#include <arch/cpu_set.hpp>
+#include <assert.h>
+int main() {
+    constexpr usize MINIOS_TEST_CPUSET_FIRST_CPU = 63;
+    constexpr usize MINIOS_TEST_CPUSET_SECOND_CPU = 64;
+    constexpr usize MINIOS_TEST_CPUSET_LAST_CPU = 129;
+    constexpr usize MINIOS_TEST_CPUSET_RANGE_COUNT = 2;
+    arch::CpuMask parent{};
+    arch::CpuMask child{};
+    parent.add(MINIOS_TEST_CPUSET_FIRST_CPU);
+    parent.add(MINIOS_TEST_CPUSET_SECOND_CPU);
+    parent.add(MINIOS_TEST_CPUSET_LAST_CPU);
+    child.add(0);
+    assert(parent.intersect(child).empty());
+    child.add(MINIOS_TEST_CPUSET_SECOND_CPU);
+    const auto effective = parent.intersect(child);
+    assert(effective.contains(MINIOS_TEST_CPUSET_SECOND_CPU));
+    assert(!effective.contains(0));
+    usize seen = 0;
+    parent.visit_ranges([&](usize first, usize last) {
+        if (!seen) {
+            assert(first == MINIOS_TEST_CPUSET_FIRST_CPU && last == MINIOS_TEST_CPUSET_SECOND_CPU);
+        } else {
+            assert(first == MINIOS_TEST_CPUSET_LAST_CPU && last == first);
+        }
+        ++seen;
+    });
+    assert(seen == MINIOS_TEST_CPUSET_RANGE_COUNT);
+    arch::CpuSet<> live;
+    live.replace(parent);
+    assert(live.contains(MINIOS_TEST_CPUSET_LAST_CPU));
+    live.replace(effective);
+    assert(!live.contains(MINIOS_TEST_CPUSET_LAST_CPU));
+    assert(live.contains(MINIOS_TEST_CPUSET_SECOND_CPU));
+}
+""", "-DMINIOS_ARCH_SMP_HART_LIMIT=130")
+
     def test_holes_self_and_boundary(self):
         run_cpp(r"""
 #include <arch/detail/hart_groups.hpp>

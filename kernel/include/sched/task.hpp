@@ -1,5 +1,6 @@
 #pragma once
 
+#include <arch/cpu_set.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
@@ -102,6 +103,11 @@ struct Task {
     u64 base_weight = MINIOS_SCHED_TASK_NICE0_WEIGHT;
     lib::Atomic<u64> weight{MINIOS_SCHED_TASK_NICE0_WEIGHT};
     lib::Atomic<bool> cgroup_idle{false};
+    // Empty exclusions allow boot and idle tasks to run before cgroups exist.
+    arch::CpuSet<> excluded_cpus{};
+    [[nodiscard]] bool cpu_allowed(usize cpu) const {
+        return cpu < arch::MINIOS_ARCH_SMP_CPU_LIMIT && !this->excluded_cpus.contains(cpu);
+    }
     // Protected by PiMutex's donation lock. A task can wait on just one mutex.
     sync::PiMutex* held_pi = nullptr;
     sync::PiMutex* waiting_pi = nullptr;
@@ -166,8 +172,9 @@ struct Task {
     proc::TimeNamespace* time_ns = nullptr;
     proc::TimeNamespace* time_for_children_ns = nullptr;
     proc::CgroupNamespace* cgroup_ns = nullptr;
-    // Serializes pressure and block accounting against migration and release of the group reference.
-    sync::IrqSpinLock cgroup_membership_lock{};
+    // Also guards read-only affinity snapshots during fork and procfs reads.
+    mutable sync::IrqSpinLock cgroup_membership_lock{};
+    arch::CpuMask requested_cpus{};  // Empty until the first sched_setaffinity.
     proc::Cgroup* cgroup = nullptr;
     proc::Cgroup* allocation_group = nullptr;
 #ifdef MINIOS_INIT_BOOT_TESTS_ENABLED

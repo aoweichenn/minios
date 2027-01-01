@@ -32,11 +32,14 @@ Task* FairQueue::detach(Task* task) {
     return task;
 }
 
-Task* FairQueue::steal_tail() {
-    if (this->runnable_.empty()) {
-        return nullptr;
+Task* FairQueue::steal_tail(u32 cpu) {
+    for (auto* link = this->runnable_.prev; link != &this->runnable_; link = link->prev) {
+        auto* const task = lib::container_of(link, &Task::rq_link);
+        if (task->cpu_allowed(cpu)) {
+            return this->detach(task);
+        }
     }
-    return this->detach(lib::container_of(this->runnable_.prev, &Task::rq_link));
+    return nullptr;
 }
 
 u64 FairQueue::minimum_runtime(bool skip_idle) const {

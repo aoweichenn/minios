@@ -18174,6 +18174,17 @@ constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_PRESSURE[] = "/tmp/abi/cgroup-mount/
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_PRESSURE[] = "/tmp/abi/cgroup-mount/cgroup.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_STAT[] = "/tmp/abi/cgroup-mount/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_IO_MAX[] = "/tmp/abi/cgroup-mount/io.max";
+constexpr char MINIOS_LAB_FS_CPUSET_ROOT_CPUS[] = "/tmp/abi/cgroup-mount/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE[] = "/tmp/abi/cgroup-mount/cpuset.cpus.effective";
+constexpr char MINIOS_LAB_FS_CPUSET_PARENT[] = "/tmp/abi/cgroup-mount/affinity";
+constexpr char MINIOS_LAB_FS_CPUSET_PARENT_CPUS[] = "/tmp/abi/cgroup-mount/affinity/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_PARENT_CONTROLS[] = "/tmp/abi/cgroup-mount/affinity/cgroup.subtree_control";
+constexpr char MINIOS_LAB_FS_CPUSET_LEAF[] = "/tmp/abi/cgroup-mount/affinity/leaf";
+constexpr char MINIOS_LAB_FS_CPUSET_PROCS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CPUSET_CPUS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus";
+constexpr char MINIOS_LAB_FS_CPUSET_MEMS[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.mems";
+constexpr char MINIOS_LAB_FS_CPUSET_EFFECTIVE[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.cpus.effective";
+constexpr char MINIOS_LAB_FS_CPUSET_NODES[] = "/tmp/abi/cgroup-mount/affinity/leaf/cpuset.mems.effective";
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_STAT[] = "/tmp/abi/cgroup-mount/parent/io.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_PARENT_IO_MAX[] = "/tmp/abi/cgroup-mount/parent/io.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_IO_STAT[] = "/tmp/abi/cgroup-mount/parent/child/io.stat";
@@ -27187,6 +27198,175 @@ bool cgroup_sync_minifs() {
     return waited_child_ok(child);
 }
 
+bool cpuset_running_on(uint32_t cpu) {
+    constexpr size_t MINIOS_LAB_FS_CPUSET_MASK_WORDS = 16;
+    constexpr size_t MINIOS_LAB_FS_CPUSET_YIELD_ROUNDS = 24;
+    constexpr size_t MINIOS_LAB_FS_CPUSET_STATUS_BYTES = 4096;
+    constexpr size_t MINIOS_LAB_FS_CPUSET_LIST_BYTES = 32;
+    uint64_t mask[MINIOS_LAB_FS_CPUSET_MASK_WORDS]{};
+    const auto bytes = syscall(SYS_sched_getaffinity, 0, sizeof(mask), mask);
+    if (bytes < static_cast<int64_t>(sizeof(mask[0])) || mask[0] != (1ULL << cpu)) {
+        return false;
+    }
+    for (size_t word = 1; word < MINIOS_LAB_FS_CPUSET_MASK_WORDS; ++word) {
+        if (mask[word]) {
+            return false;
+        }
+    }
+    char status[MINIOS_LAB_FS_CPUSET_STATUS_BYTES]{};
+    char list[MINIOS_LAB_FS_CPUSET_LIST_BYTES]{};
+    size_t length = 0;
+    if (!read_status_text("/proc/self/status", status, sizeof(status), length)) {
+        return false;
+    }
+    if (!status_line(status, "Cpus_allowed_list:", list, sizeof(list)) || strcmp(list, cpu ? "1" : "0")) {
+        return false;
+    }
+    if (!status_line(status, "Mems_allowed_list:", list, sizeof(list)) || strcmp(list, "0")) {
+        return false;
+    }
+    for (size_t i = 0; i < MINIOS_LAB_FS_CPUSET_YIELD_ROUNDS; ++i) {
+        sched_yield();
+        uint32_t observed = UINT32_MAX;
+        uint32_t node = UINT32_MAX;
+        if (syscall(SYS_getcpu, &observed, &node, nullptr) != 0) {
+            return false;
+        }
+        if (observed != cpu || node != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cpuset_worker() {
+    uint64_t request = 1;
+    if (syscall(SYS_sched_setaffinity, getpid(), sizeof(request), &request) != 0) {
+        return false;
+    }
+    if (!cpuset_running_on(0)) {
+        return false;
+    }
+    request = 0;
+    if (syscall(SYS_sched_getaffinity, 0, 1, &request) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_sched_setaffinity, 0, sizeof(request), &request) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_sched_getaffinity, INT32_MAX, sizeof(request), &request) != -1 || errno != ESRCH) {
+        return false;
+    }
+    request = UINT64_MAX;
+    if (syscall(SYS_sched_setaffinity, 0, sizeof(request), &request) != 0) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PROCS, "0\n") || !cpuset_running_on(0)) {
+        return false;
+    }
+    request = 1ULL << 1;
+    if (syscall(SYS_sched_setaffinity, 0, sizeof(request), &request) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_CPUS, "\n", ENOSPC)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_MEMS, "\n", ENOSPC)) {
+        return false;
+    }
+    const auto multicore = !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE, "0\n");
+    if (multicore) {
+        // A disjoint child request inherits the parent's granted mask.
+        if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "1\n") ||
+            !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EFFECTIVE, "1\n")) {
+            return false;
+        }
+        if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_CPUS, "0\n") || !cpuset_running_on(1)) {
+            return false;
+        }
+    }
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        _exit(cpuset_running_on(multicore ? 1 : 0) ? 0 : 1);
+    }
+    if (!waited_child_ok(child)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "0\n")) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "\n", ENOSPC)) {
+        return false;
+    }
+    return cpuset_running_on(0);
+}
+
+bool cgroup_cpuset_checks() {
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_CPUS) ||
+        cgroup_path_missing(MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE)) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CPUSET_PARENT, 0755) != 0) {
+        return false;
+    }
+    if (mkdir(MINIOS_LAB_FS_CPUSET_LEAF, 0755) != 0) {
+        return false;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CPUSET_CPUS) ||
+        !write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CONTROLS, "+cpuset\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_CPUS, "\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_MEMS, "\n")) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_NODES, "0\n") ||
+        !write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_MEMS, "1\n", ERANGE)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_MEMS, "0\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_MEMS, "0\n")) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_CPUS, "1-0\n", EINVAL) ||
+        !write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_CPUS, "0-\n", EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_CPUSET_CPUS, "99999\n", ERANGE)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CPUSET_ROOT_EFFECTIVE, "0\n")) {
+        if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_CPUS, "1,0,1\n") ||
+            !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_CPUS, "0-1\n")) {
+            return false;
+        }
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_CPUS, "0,0\n") ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CPUSET_EFFECTIVE, "0\n")) {
+        return false;
+    }
+    const auto worker = fork();
+    if (worker < 0) {
+        return false;
+    }
+    if (!worker) {
+        _exit(cpuset_worker() ? 0 : 1);
+    }
+    if (!waited_child_ok(worker)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_CPUSET_PARENT_CPUS, "\n")) {
+        return false;
+    }
+    if (rmdir(MINIOS_LAB_FS_CPUSET_LEAF) != 0) {
+        return false;
+    }
+    return rmdir(MINIOS_LAB_FS_CPUSET_PARENT) == 0;
+}
+
 bool cgroup_io_empty(const char* path) {
     const auto fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -28423,8 +28603,11 @@ int32_t cgroup_mount_child() {
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_CPU_STAT, "usage_usec ")) {
         return 80;
     }
-    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids +io\n")) {
+    if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "+cpu +memory +pids +io +cpuset\n")) {
         return 60;
+    }
+    if (!cgroup_cpuset_checks()) {
+        return 59;
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_ROOT_SUBTREE_CONTROL, "cpu")) {
         return 61;

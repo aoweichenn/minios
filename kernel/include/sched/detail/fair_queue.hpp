@@ -12,13 +12,14 @@ constexpr u64 MINIOS_SCHED_VIRTUAL_TICK_UNITS = 1024;
 
 // 不拥有任务，不分配。除 load_hint 外，调用者独占当前 CPU 的运行队列锁。
 // 调用者须保证一条 rq_link 同时只在一个队列中。摘取时原子维护计数，空队列返回空指针。
-// 入队和从队尾窃取 O(1)，选择下一项 O(n)。负载只是选核提示，不能代替加锁检查。
+// 入队 O(1)，选择下一项和从队尾寻找允许在目标核运行的任务最坏 O(n)。
+// 负载只是选核提示，不能代替加锁检查。
 class FairQueue {
 public:
     void init();
     void enqueue(Task* task);
     [[nodiscard]] Task* pick_next();
-    [[nodiscard]] Task* steal_tail();
+    [[nodiscard]] Task* steal_tail(u32 cpu);
     [[nodiscard]] u64 load_hint() const;
 
 private:

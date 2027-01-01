@@ -162,6 +162,7 @@ struct StatusInfo {
     bool no_new_privs = false;
     u32 seccomp = 0;
     u32 seccomp_filters = 0;
+    arch::CpuMask cpus{};
 };
 
 u32 task_parent_pid(const sched::Task* task, const proc::PidNamespace* viewer_ns) {
@@ -186,6 +187,7 @@ void capture_status(sched::Task* task, StatusInfo& info, const proc::PidNamespac
         return;
     }
     info.present = true;
+    info.cpus = proc::container::task_cpus(*task);
     memcpy(info.name, task->name, sizeof(info.name));
     info.state = task->state;
     info.pid = proc::container::pid_in_namespace(*task, viewer_ns);
@@ -323,6 +325,33 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
     append("Seccomp:\t%u\n", info.seccomp);
     append("Seccomp_filters:\t%u\n", info.seccomp_filters);
     append("Threads:\t%u\n", info.threads);
+    constexpr usize MINIOS_FS_PROCFS_CPU_HEX_BITS = 4;
+    constexpr usize MINIOS_FS_PROCFS_CPU_GROUP_BITS = 32;
+    constexpr u64 MINIOS_FS_PROCFS_CPU_NIBBLE_MASK = 0xf;
+    const auto count = arch::smp::online_cpus();
+    const auto digits = (count + MINIOS_FS_PROCFS_CPU_HEX_BITS - 1) / MINIOS_FS_PROCFS_CPU_HEX_BITS;
+    append("%s", "Cpus_allowed:\t");
+    for (auto remaining = digits; remaining; --remaining) {
+        const auto bit = (remaining - 1) * MINIOS_FS_PROCFS_CPU_HEX_BITS;
+        const auto word = info.cpus.words[bit / arch::MINIOS_ARCH_SMP_WORD_BITS];
+        append("%lx", (word >> (bit % arch::MINIOS_ARCH_SMP_WORD_BITS)) & MINIOS_FS_PROCFS_CPU_NIBBLE_MASK);
+        if (bit && bit % MINIOS_FS_PROCFS_CPU_GROUP_BITS == 0) {
+            append("%s", ",");
+        }
+    }
+    append("%s", "\nCpus_allowed_list:\t");
+    bool any = false;
+    info.cpus.visit_ranges([&](usize first, usize last) {
+        if (any) {
+            append("%s", ",");
+        }
+        any = true;
+        append("%lu", first);
+        if (first != last) {
+            append("-%lu", last);
+        }
+    });
+    append("%s", "\nMems_allowed:\t1\nMems_allowed_list:\t0\n");
     return used;
 }
 

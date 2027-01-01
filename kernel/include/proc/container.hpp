@@ -1,5 +1,6 @@
 #pragma once
 
+#include <arch/cpu_set.hpp>
 #include <lib/atomic.hpp>
 #include <lib/list.hpp>
 #include <lib/types.hpp>
@@ -54,9 +55,11 @@ constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT = 1U << 0;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT = 1U << 1;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT = 1U << 2;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT = 1U << 3;
+constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT = 1U << 4;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_CONTROL_SUPPORTED =
-    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT |
-    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT |
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT |
+    MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_CGROUP_DOMAIN_CONTROL =
     MINIOS_PROC_CONTAINER_CGROUP_CONTROL_MEMORY_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
 constexpr u32 MINIOS_PROC_CONTAINER_MOUNT_NSDELEGATE_FLAG = 1U << 0;
@@ -176,6 +179,10 @@ struct Cgroup {
     u32 subtree_controls = 0;
     u32 max_depth = INT32_MAX;
     u32 max_descendants = INT32_MAX;
+    // Empty requests inherit from the closest ancestor with a usable mask.
+    // Both masks are guarded by the hierarchy registry.
+    arch::CpuMask cpuset_cpus{};
+    arch::CpuMask cpuset_mems{};
     mutable sync::IrqSpinLock lock{};
     u64 memory_max_pages = 0;  // 0 = unlimited
     u64 memory_current_pages = 0;
@@ -387,6 +394,19 @@ bool cgroup_handle_oom(sched::Task& task);
 // 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
 void cgroup_refresh_task_weight(sched::Task& task);
 void cgroup_refresh_all_task_weights();
+// Registry-serialized snapshots, O(depth), no allocation. Effective memory
+// nodes consist of node 0 on this UMA machine. An empty request inherits.
+[[nodiscard]] arch::CpuMask cpuset_mask(const Cgroup& group, bool memory, bool effective);
+// Changes membership constraints for the whole subtree, then updates tasks
+// without holding the registry lock. Returns a negative Linux errno on failure.
+[[nodiscard]] i64 cpuset_configure(Cgroup& group, bool memory, const arch::CpuMask& request);
+// Refresh the task's scheduling mask on publication or migration. No allocation.
+void refresh_task_cpus(sched::Task& task);
+// Per-thread requests persist across fork and cpuset changes. Reject empty
+// intersections without changing the task. Caller validates permissions.
+[[nodiscard]] bool set_task_cpus(sched::Task& task, const arch::CpuMask& request);
+// Snapshot the effective online set. O(online CPUs), no allocation.
+[[nodiscard]] arch::CpuMask task_cpus(const sched::Task& task);
 void cgroup_set_freeze(Cgroup* group, bool frozen);
 void cgroup_kill_all(Cgroup* group);
 Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);

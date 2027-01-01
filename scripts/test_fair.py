@@ -13,7 +13,7 @@ int main() {
     using namespace sched;
     detail::FairQueue queue;
     queue.init();
-    assert(!queue.pick_next() && !queue.steal_tail());
+    assert(!queue.pick_next() && !queue.steal_tail(0));
     Task slow{};
     Task fast{};
     Task future{};
@@ -28,7 +28,7 @@ int main() {
     future.vdeadline = 0;
     assert(queue.pick_next() == &fast);
     assert(queue.load_hint() == 2);
-    assert(queue.steal_tail() == &future);
+    assert(queue.steal_tail(0) == &future);
     assert(queue.pick_next() == &slow);
     assert(queue.load_hint() == 0);
     fast.vruntime = 0;
@@ -58,5 +58,11 @@ int main() {
     assert(idle_queue.pick_next() == &normal);
     assert(idle_queue.pick_next() == &idle);
     assert(idle_queue.load_hint() == 0);
+    future.excluded_cpus.add(0);
+    queue.enqueue(&fast);
+    queue.enqueue(&future);
+    assert(queue.steal_tail(0) == &fast);
+    assert(!queue.steal_tail(0) && queue.load_hint() == 1);
+    assert(queue.steal_tail(1) == &future);
 }
 """, "kernel/src/sched/fair_queue.cpp")

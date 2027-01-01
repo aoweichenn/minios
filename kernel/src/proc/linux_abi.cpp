@@ -1,6 +1,8 @@
 #include <abi/path.hpp>
 #include <arch/csr.hpp>
 #include <arch/ecall.hpp>
+#include <arch/percpu.hpp>
+#include <arch/smp.hpp>
 #include <arch/timer.hpp>
 #include <fs/keyring.hpp>
 #include <fs/pipe.hpp>
@@ -195,7 +197,10 @@ constexpr u64 MINIOS_PROC_LINUX_CLONE_SIGNAL_LIMIT = 64;
 constexpr u64 MINIOS_PROC_LINUX_SIGNAL_CHILD_NUMBER = 17;
 constexpr u64 MINIOS_PROC_LINUX_SETNS_NUMBER = 268;
 constexpr u64 MINIOS_PROC_LINUX_FUTEX_NUMBER = 98;
+constexpr u64 MINIOS_PROC_LINUX_SETAFFINITY_NUMBER = 122;
+constexpr u64 MINIOS_PROC_LINUX_GETAFFINITY_NUMBER = 123;
 constexpr u64 MINIOS_PROC_LINUX_YIELD_NUMBER = 124;
+constexpr u64 MINIOS_PROC_LINUX_GETCPU_NUMBER = 168;
 constexpr u64 MINIOS_PROC_LINUX_GETTID_NUMBER = 178;
 constexpr u64 MINIOS_PROC_LINUX_EXECVE_NUMBER = 221;
 constexpr u64 MINIOS_PROC_LINUX_WAIT4_NUMBER = 260;
@@ -576,6 +581,83 @@ void fill_stat_times(Stat& data, const fs::Inode& inode) {
         data.times[i * 2] = static_cast<u64>(seconds);
         data.times[i * 2 + 1] = nanoseconds;
     }
+}
+
+struct AffinityLookup {
+    const sched::Task& caller;
+    u32 pid = 0;
+    bool setting = false;
+    i64 result = MINIOS_PROC_LINUX_ESRCH_CODE;
+    arch::CpuMask mask{};
+};
+
+void collect_affinity(sched::Task* task, void* raw) {
+    auto& lookup = *static_cast<AffinityLookup*>(raw);
+    if (!task || lookup.result != MINIOS_PROC_LINUX_ESRCH_CODE) {
+        return;
+    }
+    if (lookup.pid && container::pid_in_namespace(*task, lookup.caller.pid_ns) != lookup.pid) {
+        return;
+    }
+    if (!lookup.setting) {
+        lookup.mask = container::task_cpus(*task);
+        lookup.result = 0;
+        return;
+    }
+    lookup.result = MINIOS_PROC_LINUX_EPERM_CODE;
+    const auto* const caller = lookup.caller.process;
+    const auto* const target = task->process;
+    if (!caller || !target) {
+        return;
+    }
+    const auto owner = caller->euid == target->uid || caller->euid == target->euid;
+    if (!owner && !userns::capable(*caller, target->user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_NICE)) {
+        return;
+    }
+    lookup.result = container::set_task_cpus(*task, lookup.mask) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
+}
+
+i64 affinity_call(sched::Task& caller, i32 pid, usize length, vaddr_t address, bool setting) {
+    const auto count = arch::smp::online_cpus();
+    const auto words = (count + arch::MINIOS_ARCH_SMP_WORD_BITS - 1) / arch::MINIOS_ARCH_SMP_WORD_BITS;
+    const auto bytes = words * sizeof(u64);
+    AffinityLookup lookup{caller, static_cast<u32>(pid), setting};
+    if (setting) {
+        const auto used = length < bytes ? length : bytes;
+        if (!used) {
+            return MINIOS_PROC_LINUX_EINVAL_CODE;
+        }
+        if (!copy_from_user(lookup.mask.words, address, used)) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    } else if (length < bytes || length % sizeof(u64) != 0) {
+        return MINIOS_PROC_LINUX_EINVAL_CODE;
+    }
+    if (pid == 0) {
+        collect_affinity(&caller, &lookup);
+    } else {
+        sched::for_each_task(collect_affinity, &lookup);
+    }
+    if (setting || lookup.result) {
+        return lookup.result;
+    }
+    return copy_to_user(address, lookup.mask.words, bytes) ? static_cast<i64>(bytes) : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 get_cpu(vaddr_t cpu_out, vaddr_t node_out) {
+    const auto cpu = static_cast<u32>(arch::current_cpu().cpu_index);
+    constexpr u32 MINIOS_PROC_LINUX_GETCPU_UMA_NODE = 0;
+    if (cpu_out) {
+        if (!copy_to_user(cpu_out, &cpu, sizeof(cpu))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    if (node_out) {
+        if (!copy_to_user(node_out, &MINIOS_PROC_LINUX_GETCPU_UMA_NODE, sizeof(MINIOS_PROC_LINUX_GETCPU_UMA_NODE))) {
+            return MINIOS_PROC_LINUX_EFAULT_CODE;
+        }
+    }
+    return 0;
 }
 
 i64 describe(fs::Inode* inode, vaddr_t dst) {
@@ -5431,6 +5513,15 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_WAIT4_NUMBER: {
             return wait_process(static_cast<i32>(a), b, c, d);
+        }
+        case MINIOS_PROC_LINUX_SETAFFINITY_NUMBER: {
+            return affinity_call(*task, static_cast<i32>(a), b, c, true);
+        }
+        case MINIOS_PROC_LINUX_GETAFFINITY_NUMBER: {
+            return affinity_call(*task, static_cast<i32>(a), b, c, false);
+        }
+        case MINIOS_PROC_LINUX_GETCPU_NUMBER: {
+            return get_cpu(a, b);
         }
         case MINIOS_PROC_LINUX_YIELD_NUMBER: {
             sched::yield();

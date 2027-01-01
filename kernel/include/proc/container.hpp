@@ -123,6 +123,33 @@ struct MountNamespace {
     userns::UserNamespace* user_ns = nullptr;
 };
 
+struct CgroupPressureAverage {
+    u64 avg10_q31 = 0;
+    u64 avg60_q31 = 0;
+    u64 avg300_q31 = 0;
+};
+
+struct CgroupPressure {
+    u64 some_total_us = 0;
+    u64 full_total_us = 0;
+    u64 some_pending_us = 0;
+    u64 full_pending_us = 0;
+    u64 last_update_us = 0;
+    CgroupPressureAverage some{};
+    CgroupPressureAverage full{};
+};
+
+struct CgroupPressureSnapshot {
+    u64 some_total_us = 0;
+    u64 full_total_us = 0;
+    u32 some_avg10_hundredths = 0;
+    u32 some_avg60_hundredths = 0;
+    u32 some_avg300_hundredths = 0;
+    u32 full_avg10_hundredths = 0;
+    u32 full_avg60_hundredths = 0;
+    u32 full_avg300_hundredths = 0;
+};
+
 // Mini Cgroup v2 resource control group (analogous to Linux kernel/cgroup/)
 struct Cgroup {
     lib::Atomic<u32> refs{1};
@@ -144,6 +171,12 @@ struct Cgroup {
     lib::ListHead memory_peak_watchers{};
     u64 kernel_bytes = 0;  // 小对象按尺寸类合计，整页按实际页数计算。
     u64 memory_oom_rejects = 0;
+    bool memory_oom_group = false;
+    u64 memory_oom_events = 0;
+    u64 memory_oom_kills = 0;
+    u64 memory_oom_group_kills = 0;
+    CgroupPressure cpu_pressure{};
+    CgroupPressure memory_pressure{};
     bool memory_swap_max_set = false;
     u64 memory_swap_max_pages = 0;
     u64 memory_swap_current_pages = 0;
@@ -285,6 +318,13 @@ void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& thrott
 void cgroup_set_cpu_limits(Cgroup* group, bool quota_limited, u64 quota_us, u64 period_us, u64 burst_us);
 [[nodiscard]] i64 cgroup_set_cpu_burst(Cgroup* group, u64 burst_us);
 void cgroup_set_cpu_uclamp(Cgroup* group, bool minimum, u64 percent);
+// 记录组及其祖先的 CPU/内存 PSI 压力时间（微秒），并更新衰减平均。
+void cgroup_note_cpu_pressure(Cgroup* group, u64 some_us, u64 full_us);
+void cgroup_note_memory_pressure(Cgroup* group, u64 some_us, u64 full_us);
+CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup* group, bool memory);
+// 在用户缺页或全局 OOM 路径执行 OOM 策略；若组启用 memory.oom.group，则杀死整个子树。
+// 返回 true 表示执行了组级杀死。
+bool cgroup_handle_oom(sched::Task& task);
 // 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
 void cgroup_refresh_task_weight(sched::Task& task);
 void cgroup_refresh_all_task_weights();

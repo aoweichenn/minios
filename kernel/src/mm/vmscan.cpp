@@ -1,6 +1,7 @@
 #include <arch/address.hpp>
 #include <arch/csr.hpp>
 #include <arch/smp.hpp>
+#include <arch/timer.hpp>
 #include <fs/page_cache.hpp>
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
@@ -833,8 +834,15 @@ bool prepare_user_page() {
     if (free > g_wmark_min) {
         return true;
     }
+    const auto started_us = arch::timer::microseconds();
     const auto reclaimed = reclaim_pages(MINIOS_MM_RECLAIM_BATCH_PAGES);
     g_direct_pages.fetch_add(reclaimed);
+    const auto finished_us = arch::timer::microseconds();
+    auto* const task = sched::current();
+    auto* const group = task ? (task->allocation_group ? task->allocation_group : task->cgroup) : nullptr;
+    if (group && finished_us > started_us) {
+        proc::container::cgroup_note_memory_pressure(group, finished_us - started_us, finished_us - started_us);
+    }
     if (buddy::stats().free_pages > g_wmark_min) {
         return true;
     }

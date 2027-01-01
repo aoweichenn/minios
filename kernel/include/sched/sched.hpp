@@ -129,7 +129,7 @@ bool wake_up_task(Task* task);
 bool wake_up_task_on_current_cpu(Task* task);
 WaitQueueHead& cgroup_freeze_wait_queue();
 void wake_cgroup_freeze_waiters();
-void kill_cgroup_tasks(const proc::Cgroup* group);
+u64 kill_cgroup_tasks(const proc::Cgroup* group);
 [[noreturn]] void exit_current(i32 exit_code = 0);
 // 仅结束当前线程，不向同进程其他线程传播 group_exit；最后一个线程退出时进程仍正常结算。
 [[noreturn]] void exit_current_thread(i32 exit_code = 0);

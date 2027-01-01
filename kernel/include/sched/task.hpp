@@ -112,6 +112,7 @@ struct Task {
     u64 runtime_ticks = 0;
     u64 start_tick = 0;
     u64 wake_tick = 0;
+    u64 psi_ready_since_us = 0;          // 进入运行队列时的单调时间，用于 CPU PSI some 统计。
     const char* wait_channel = nullptr;  // 当前睡眠等待通道（由 state_lock 保护）。
 
     // Context & kernel stack
@@ -222,6 +223,7 @@ struct Task {
     u64 timer_slack_ns = MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS;  // PR_SET_TIMERSLACK / proc 接口
     lib::Atomic<bool> io_canceled{false};                      // 仅在执行可取消请求期间有效。
     lib::Atomic<bool> oom_killed{false};
+    lib::Atomic<bool> cgroup_oom_pending{false};  // 缺页计费触及 memory.max，等待陷入路径执行 OOM
 
     // Intrusive list links
     lib::ListHead member_link{};

@@ -149,6 +149,48 @@ void check_kernel_charges(void*) {
     KASSERT(!group->memory_current_pages, "failed allocation left a charge");
 }
 
+__attribute__((noinline)) void check_cgroup_pressure_and_oom() {
+    constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US = 1234;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_SOME_US = 2000;
+    constexpr u64 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US = 3000;
+    constexpr u32 MINIOS_TESTS_CONTAINERS_PSI_HUNDREDTHS_MAX = 10000;
+    auto* const pressure = new Cgroup();
+    auto* const victim = new sched::Task();
+    auto* const single = new sched::Task();
+    KASSERT(pressure, "cgroup pressure fixture");
+    KASSERT(victim, "cgroup pressure victim fixture");
+    KASSERT(single, "cgroup pressure single fixture");
+    proc::container::cgroup_note_cpu_pressure(pressure, MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US, 0);
+    const auto cpu = proc::container::cgroup_pressure_snapshot(pressure, false);
+    KASSERT(cpu.some_total_us == MINIOS_TESTS_CONTAINERS_PSI_CPU_SOME_US, "cgroup cpu pressure some total mismatch");
+    KASSERT(cpu.full_total_us == 0, "cgroup cpu pressure full total mismatch");
+    KASSERT(cpu.some_avg10_hundredths <= MINIOS_TESTS_CONTAINERS_PSI_HUNDREDTHS_MAX,
+            "cgroup cpu pressure average out of range");
+    proc::container::cgroup_note_memory_pressure(pressure, MINIOS_TESTS_CONTAINERS_PSI_MEMORY_SOME_US,
+                                                 MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US);
+    const auto memory = proc::container::cgroup_pressure_snapshot(pressure, true);
+    KASSERT(memory.some_total_us == MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US,
+            "cgroup memory pressure some total mismatch");
+    KASSERT(memory.full_total_us == MINIOS_TESTS_CONTAINERS_PSI_MEMORY_FULL_US,
+            "cgroup memory pressure full total mismatch");
+    victim->allocation_group = pressure;
+    pressure->memory_oom_group = true;
+    KASSERT(proc::container::cgroup_handle_oom(*victim), "cgroup OOM group policy not selected");
+    KASSERT(pressure->memory_oom_group_kills == 1, "cgroup OOM group kill count mismatch");
+    KASSERT(pressure->memory_oom_events == 1, "cgroup OOM group event count mismatch");
+    KASSERT(pressure->memory_oom_kills >= 1, "cgroup OOM group victim count mismatch");
+    KASSERT(victim->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER), "cgroup OOM victim not marked");
+    pressure->memory_oom_group = false;
+    single->allocation_group = pressure;
+    KASSERT(!proc::container::cgroup_handle_oom(*single), "cgroup OOM group policy leaked");
+    KASSERT(pressure->memory_oom_group_kills == 1, "cgroup single OOM group kill changed");
+    KASSERT(pressure->memory_oom_events == 2, "cgroup single OOM event count mismatch");
+    KASSERT(pressure->memory_oom_kills >= 2, "cgroup single OOM victim count mismatch");
+    delete single;
+    delete victim;
+    delete pressure;
+}
+
 void check_memory_limit() {
     auto* const group = create_cgroup("one-page", 1, 0);
     auto* const space = mm::mm_create();
@@ -179,6 +221,7 @@ void check_containers() {
     KASSERT(!probed && group_count() == 1, "kernel charge cleanup");
     check_private_mounts();
     check_memory_limit();
+    check_cgroup_pressure_and_oom();
     auto* const family = sched::kthread_create("family", check_family);
     KASSERT(family, "namespace init");
     const auto result = sched::wait_pid(family->pid);

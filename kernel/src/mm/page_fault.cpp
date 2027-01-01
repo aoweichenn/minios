@@ -13,6 +13,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <sched/sched.hpp>
 
 namespace mm {
 
@@ -36,6 +37,12 @@ public:
     explicit ResidentCharge(MmStruct& space, u64 pages = 1) : space_(space), pages_(pages) {
         if (this->space_.group) {
             this->reserved_ = this->space_.group->try_charge_memory(pages);
+            if (!this->reserved_) {
+                auto* const task = sched::current();
+                if (task && task->mm == &this->space_) {
+                    task->cgroup_oom_pending.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+                }
+            }
         }
     }
     ResidentCharge(const ResidentCharge&) = delete;

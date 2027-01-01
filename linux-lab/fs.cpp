@@ -18157,6 +18157,9 @@ constexpr char MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL[] =
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CONTROLLERS[] = "/tmp/abi/cgroup-mount/parent/child/cgroup.controllers";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/parent/child/memory.max";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount/parent/child/memory.events";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/parent/child/memory.oom.group";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/cpu.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE[] = "/tmp/abi/cgroup-mount/parent/child/memory.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PEAK[] = "/tmp/abi/cgroup-mount/parent/child/memory.peak";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_CURRENT[] = "/tmp/abi/cgroup-mount/parent/child/memory.current";
 constexpr char MINIOS_LAB_FS_CGROUP_CHILD_CPU_MAX[] = "/tmp/abi/cgroup-mount/parent/child/cpu.max";
@@ -18194,6 +18197,11 @@ constexpr char MINIOS_LAB_FS_CGROUP_PEAK_CMD_FREE = 'F';
 constexpr char MINIOS_LAB_FS_CGROUP_PEAK_CMD_GROW = 'G';
 constexpr char MINIOS_LAB_FS_CGROUP_PEAK_CMD_SHRINK = 'S';
 constexpr char MINIOS_LAB_FS_CGROUP_PEAK_CMD_EXIT = 'X';
+constexpr size_t MINIOS_LAB_FS_CGROUP_OOM_MAP_BYTES = 256 * 1024;
+constexpr uint64_t MINIOS_LAB_FS_CGROUP_OOM_MAX_SLACK_BYTES = 32ULL * 4096ULL;
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_FAULT = 'F';
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_CMD_EXIT = 'X';
+constexpr uint64_t MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_BUSY_MS = 250;
 constexpr char MINIOS_LAB_FS_CGROUP_ROOT_STAT[] = "/tmp/abi/cgroup-mount/cgroup.stat";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_GROUP[] = "/tmp/abi/cgroup-mount/statgroup";
 constexpr char MINIOS_LAB_FS_CGROUP_STAT_A[] = "/tmp/abi/cgroup-mount/statgroup/a";
@@ -18255,6 +18263,21 @@ constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_SUBTREE_CONTROL[] =
     "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.subtree_control";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_KILL[] = "/tmp/abi/cgroup-mount/thread-root/threaded/cgroup.kill";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/thread-root/threaded/memory.max";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CPU_PRESSURE[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/cpu.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE[] =
+    "/tmp/abi/cgroup-mount/thread-root/threaded/memory.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_DIR[] = "/tmp/abi/cgroup-mount/oomgroup";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_PROCS[] = "/tmp/abi/cgroup-mount/oomgroup/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX[] = "/tmp/abi/cgroup-mount/oomgroup/memory.max";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_CURRENT[] = "/tmp/abi/cgroup-mount/oomgroup/memory.current";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS[] = "/tmp/abi/cgroup-mount/oomgroup/memory.events";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_OOM_GROUP[] = "/tmp/abi/cgroup-mount/oomgroup/memory.oom.group";
+constexpr char MINIOS_LAB_FS_CGROUP_OOM_MEMORY_PRESSURE[] = "/tmp/abi/cgroup-mount/oomgroup/memory.pressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_DIR[] = "/tmp/abi/cgroup-mount/cpupressure";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_PROCS[] = "/tmp/abi/cgroup-mount/cpupressure/cgroup.procs";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MAX[] = "/tmp/abi/cgroup-mount/cpupressure/cpu.max";
+constexpr char MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_FILE[] = "/tmp/abi/cgroup-mount/cpupressure/cpu.pressure";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_GRAND[] = "/tmp/abi/cgroup-mount/thread-root/threaded/grand";
 constexpr char MINIOS_LAB_FS_CGROUP_THREAD_GRAND_TYPE[] =
     "/tmp/abi/cgroup-mount/thread-root/threaded/grand/cgroup.type";
@@ -26098,6 +26121,136 @@ bool cgroup_read_stat_field(const char* path, const char* key, uint64_t& value) 
     return false;
 }
 
+bool cgroup_parse_pressure_point(const char* text, size_t length, size_t& pos, uint32_t& hundredths) {
+    constexpr uint32_t MINIOS_LAB_FS_CGROUP_PRESSURE_MAX_HUNDREDTHS = 10000;
+    constexpr uint32_t MINIOS_LAB_FS_CGROUP_PRESSURE_DECIMAL_BASE = 10;
+    if (pos >= length || !cgroup_digit(text[pos])) {
+        return false;
+    }
+    uint32_t whole = 0;
+    size_t digits = 0;
+    while (pos < length && cgroup_digit(text[pos])) {
+        whole = whole * MINIOS_LAB_FS_CGROUP_PRESSURE_DECIMAL_BASE + static_cast<uint32_t>(text[pos] - '0');
+        ++digits;
+        ++pos;
+        if (digits > 3 || whole > 100) {
+            return false;
+        }
+    }
+    if (!digits) {
+        return false;
+    }
+    if (pos >= length) {
+        return false;
+    }
+    if (text[pos] != '.') {
+        return false;
+    }
+    ++pos;
+    if (pos + 2 > length) {
+        return false;
+    }
+    if (!cgroup_digit(text[pos])) {
+        return false;
+    }
+    if (!cgroup_digit(text[pos + 1])) {
+        return false;
+    }
+    const auto fraction = static_cast<uint32_t>(text[pos] - '0') * 10U + static_cast<uint32_t>(text[pos + 1] - '0');
+    pos += 2;
+    if (pos < length && cgroup_digit(text[pos])) {
+        return false;
+    }
+    const auto value = whole * 100U + fraction;
+    if (value > MINIOS_LAB_FS_CGROUP_PRESSURE_MAX_HUNDREDTHS) {
+        return false;
+    }
+    hundredths = value;
+    return true;
+}
+
+bool cgroup_parse_pressure_line(const char* text, size_t length, size_t& pos, const char* label, uint64_t& total) {
+    const auto label_length = strlen(label);
+    if (length - pos < label_length || memcmp(text + pos, label, label_length) != 0) {
+        return false;
+    }
+    pos += label_length;
+    const char* const names[] = {" avg10=", " avg60=", " avg300="};
+    for (const auto* name : names) {
+        const auto name_length = strlen(name);
+        if (length - pos < name_length || memcmp(text + pos, name, name_length) != 0) {
+            return false;
+        }
+        pos += name_length;
+        uint32_t hundredths = 0;
+        if (!cgroup_parse_pressure_point(text, length, pos, hundredths)) {
+            return false;
+        }
+    }
+    constexpr char MINIOS_LAB_FS_CGROUP_PRESSURE_TOTAL_PREFIX[] = " total=";
+    const auto prefix_length = strlen(MINIOS_LAB_FS_CGROUP_PRESSURE_TOTAL_PREFIX);
+    if (length - pos < prefix_length ||
+        memcmp(text + pos, MINIOS_LAB_FS_CGROUP_PRESSURE_TOTAL_PREFIX, prefix_length) != 0) {
+        return false;
+    }
+    pos += prefix_length;
+    if (pos >= length || !cgroup_digit(text[pos])) {
+        return false;
+    }
+    uint64_t value = 0;
+    while (pos < length && cgroup_digit(text[pos])) {
+        const auto digit = static_cast<uint64_t>(text[pos] - '0');
+        if (value > (UINT64_MAX - digit) / 10ULL) {
+            return false;
+        }
+        value = value * 10ULL + digit;
+        ++pos;
+    }
+    if (pos >= length || text[pos] != '\n') {
+        return false;
+    }
+    ++pos;
+    total = value;
+    return true;
+}
+
+bool cgroup_pressure_read(const char* path, uint64_t& some_total, uint64_t& full_total) {
+    char text[512]{};
+    size_t length = 0;
+    if (!read_file_text(path, text, sizeof(text), length) || !length) {
+        return false;
+    }
+    size_t pos = 0;
+    if (!cgroup_parse_pressure_line(text, length, pos, "some", some_total)) {
+        return false;
+    }
+    if (!cgroup_parse_pressure_line(text, length, pos, "full", full_total)) {
+        return false;
+    }
+    return pos == length;
+}
+
+bool cgroup_write_u64_path(const char* path, uint64_t value) {
+    char digits[24]{};
+    size_t count = 0;
+    if (!value) {
+        digits[count++] = '0';
+    } else {
+        while (value && count < sizeof(digits)) {
+            digits[count++] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        }
+    }
+    char text[32]{};
+    size_t used = 0;
+    while (count > 0) {
+        text[used++] = digits[--count];
+    }
+    text[used++] = '\n';
+    text[used] = '\0';
+    return write_text_to_path(path, text);
+}
+
 bool cgroup_read_u64_fd(int fd, uint64_t& value) {
     if (lseek(fd, 0, SEEK_SET) != 0) {
         return false;
@@ -26418,6 +26571,362 @@ bool cgroup_read_error(const char* path, int wanted_errno) {
     return result == -1 && observed == wanted_errno;
 }
 
+void cgroup_close_pipe(int32_t fds[2]) {
+    for (size_t index = 0; index < 2; ++index) {
+        if (fds[index] >= 0) {
+            close(fds[index]);
+            fds[index] = -1;
+        }
+    }
+}
+
+int32_t cgroup_oom_helper_process(int32_t argc, char** argv) {
+    if (argc != 4) {
+        return 1;
+    }
+    uint64_t ready_fd = 0;
+    uint64_t wait_fd = 0;
+    if (!parse_u64_token(argv[2], strlen(argv[2]), ready_fd) || !parse_u64_token(argv[3], strlen(argv[3]), wait_fd)) {
+        return 2;
+    }
+    auto* const mapping =
+        mmap(nullptr, MINIOS_LAB_FS_CGROUP_OOM_MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return 3;
+    }
+    const char ready = MINIOS_LAB_FS_CGROUP_PEAK_READY;
+    if (!write_all_fd(static_cast<int32_t>(ready_fd), &ready, 1)) {
+        return 4;
+    }
+    char command = 0;
+    if (!read_exact_fd(static_cast<int32_t>(wait_fd), &command, 1)) {
+        return 5;
+    }
+    if (command == MINIOS_LAB_FS_CGROUP_OOM_CMD_EXIT) {
+        return 0;
+    }
+    if (command != MINIOS_LAB_FS_CGROUP_OOM_CMD_FAULT) {
+        return 6;
+    }
+    auto* const bytes = static_cast<volatile uint8_t*>(mapping);
+    for (size_t offset = 0; offset < MINIOS_LAB_FS_CGROUP_OOM_MAP_BYTES;
+         offset += MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES) {
+        bytes[offset] = static_cast<uint8_t>(offset / MINIOS_LAB_FS_CGROUP_PEAK_PAGE_BYTES);
+    }
+    return 7;
+}
+
+int32_t run_cgroup_oom_group_checks() {
+    if (!running_minios()) {
+        return 0;
+    }
+    int32_t result = 0;
+    int32_t gate[2][2] = {{-1, -1}, {-1, -1}};
+    int32_t ready[2][2] = {{-1, -1}, {-1, -1}};
+    int32_t command[2][2] = {{-1, -1}, {-1, -1}};
+    int32_t children[2] = {0, 0};
+    do {
+        if (mkdir(MINIOS_LAB_FS_CGROUP_OOM_DIR, 0755) != 0) {
+            result = 1;
+            break;
+        }
+        if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_OOM_GROUP, "1\n",
+                                      MINIOS_LAB_FS_CGROUP_OOM_MEMORY_OOM_GROUP, "1\n")) {
+            result = 2;
+            break;
+        }
+        for (size_t index = 0; index < 2; ++index) {
+            if (pipe(gate[index]) != 0) {
+                result = 3;
+                break;
+            }
+            if (pipe(ready[index]) != 0) {
+                result = 3;
+                break;
+            }
+            if (pipe(command[index]) != 0) {
+                result = 3;
+                break;
+            }
+        }
+        if (result) {
+            break;
+        }
+        for (size_t index = 0; index < 2; ++index) {
+            const auto child = fork();
+            if (child < 0) {
+                result = 4;
+                break;
+            }
+            if (!child) {
+                for (size_t peer = 0; peer < 2; ++peer) {
+                    if (peer == index) {
+                        if (gate[peer][1] >= 0) {
+                            close(gate[peer][1]);
+                        }
+                        if (ready[peer][0] >= 0) {
+                            close(ready[peer][0]);
+                        }
+                        if (command[peer][1] >= 0) {
+                            close(command[peer][1]);
+                        }
+                    } else {
+                        cgroup_close_pipe(gate[peer]);
+                        cgroup_close_pipe(ready[peer]);
+                        cgroup_close_pipe(command[peer]);
+                    }
+                }
+                char start = 0;
+                if (!read_exact_fd(gate[index][0], &start, 1)) {
+                    _exit(20);
+                }
+                close(gate[index][0]);
+                char ready_text[16]{};
+                char wait_text[16]{};
+                if (!format_decimal(ready_text, sizeof(ready_text), static_cast<uint32_t>(ready[index][1])) ||
+                    !format_decimal(wait_text, sizeof(wait_text), static_cast<uint32_t>(command[index][0]))) {
+                    _exit(21);
+                }
+                const char* const args[] = {"/musl", "cgroup-oom-helper", ready_text, wait_text, nullptr};
+                const char* const env[] = {"PATH=/", nullptr};
+                execve("/musl", const_cast<char* const*>(args), const_cast<char* const*>(env));
+                _exit(22);
+            }
+            children[index] = static_cast<int32_t>(child);
+            if (gate[index][0] >= 0) {
+                close(gate[index][0]);
+                gate[index][0] = -1;
+            }
+            if (ready[index][1] >= 0) {
+                close(ready[index][1]);
+                ready[index][1] = -1;
+            }
+            if (command[index][0] >= 0) {
+                close(command[index][0]);
+                command[index][0] = -1;
+            }
+            if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_OOM_PROCS, static_cast<uint32_t>(child))) {
+                result = 5;
+                break;
+            }
+        }
+        if (result) {
+            break;
+        }
+        for (size_t index = 0; index < 2; ++index) {
+            const char start = 1;
+            if (!write_all_fd(gate[index][1], &start, 1)) {
+                result = 6;
+                break;
+            }
+            close(gate[index][1]);
+            gate[index][1] = -1;
+        }
+        if (result) {
+            break;
+        }
+        for (size_t index = 0; index < 2; ++index) {
+            char byte = 0;
+            if (!read_exact_fd(ready[index][0], &byte, 1) || byte != MINIOS_LAB_FS_CGROUP_PEAK_READY) {
+                result = 7;
+                break;
+            }
+            close(ready[index][0]);
+            ready[index][0] = -1;
+        }
+        if (result) {
+            break;
+        }
+        uint64_t current = 0;
+        if (!cgroup_read_u64_path(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_CURRENT, current)) {
+            result = 8;
+            break;
+        }
+        if (!cgroup_write_u64_path(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_MAX,
+                                   current + MINIOS_LAB_FS_CGROUP_OOM_MAX_SLACK_BYTES)) {
+            result = 9;
+            break;
+        }
+        uint64_t before_some = 0;
+        uint64_t before_full = 0;
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_PRESSURE, before_some, before_full)) {
+            result = 10;
+            break;
+        }
+        const char fault_command = MINIOS_LAB_FS_CGROUP_OOM_CMD_FAULT;
+        if (!write_all_fd(command[0][1], &fault_command, 1)) {
+            result = 11;
+            break;
+        }
+        close(command[0][1]);
+        command[0][1] = -1;
+        int32_t victim_status = 0;
+        if (waitpid(static_cast<pid_t>(children[0]), &victim_status, 0) != static_cast<pid_t>(children[0])) {
+            result = 12;
+            break;
+        }
+        children[0] = 0;
+        if (command[1][1] >= 0) {
+            close(command[1][1]);
+            command[1][1] = -1;
+        }
+        int32_t watcher_status = 0;
+        if (waitpid(static_cast<pid_t>(children[1]), &watcher_status, 0) != static_cast<pid_t>(children[1])) {
+            result = 13;
+            break;
+        }
+        children[1] = 0;
+        if (!WIFSIGNALED(victim_status) || WTERMSIG(victim_status) != SIGKILL) {
+            result = 14;
+            break;
+        }
+        if (!WIFSIGNALED(watcher_status) || WTERMSIG(watcher_status) != SIGKILL) {
+            result = 15;
+            break;
+        }
+        uint64_t group_kills = 0;
+        uint64_t oom_events = 0;
+        uint64_t oom_kills = 0;
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS, "oom_group_kill", group_kills) ||
+            group_kills != 1) {
+            result = 16;
+            break;
+        }
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS, "oom", oom_events) || oom_events != 1) {
+            result = 17;
+            break;
+        }
+        if (!cgroup_read_stat_field(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_EVENTS, "oom_kill", oom_kills) || oom_kills < 1) {
+            result = 18;
+            break;
+        }
+        uint64_t after_some = 0;
+        uint64_t after_full = 0;
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_OOM_MEMORY_PRESSURE, after_some, after_full)) {
+            result = 19;
+            break;
+        }
+        if (after_some <= before_some || after_full <= before_full) {
+            result = 20;
+            break;
+        }
+    } while (false);
+    for (size_t index = 0; index < 2; ++index) {
+        cgroup_close_pipe(gate[index]);
+        cgroup_close_pipe(ready[index]);
+        cgroup_close_pipe(command[index]);
+        if (children[index] > 0) {
+            kill(static_cast<pid_t>(children[index]), SIGKILL);
+            int32_t status = 0;
+            (void)waitpid(static_cast<pid_t>(children[index]), &status, 0);
+        }
+    }
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_OOM_DIR);
+    return result;
+}
+
+int32_t run_cgroup_cpu_pressure_checks() {
+    if (!running_minios()) {
+        return 0;
+    }
+    int32_t result = 0;
+    int32_t gate[2] = {-1, -1};
+    int32_t child = 0;
+    do {
+        if (mkdir(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_DIR, 0755) != 0) {
+            result = 1;
+            break;
+        }
+        if (!write_text_to_path(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_MAX, "10000 100000\n")) {
+            result = 2;
+            break;
+        }
+        if (pipe(gate) != 0) {
+            result = 3;
+            break;
+        }
+        child = static_cast<int32_t>(fork());
+        if (child < 0) {
+            result = 4;
+            break;
+        }
+        if (!child) {
+            close(gate[1]);
+            char start = 0;
+            if (!read_exact_fd(gate[0], &start, 1)) {
+                _exit(20);
+            }
+            close(gate[0]);
+            struct timespec begin{};
+            if (clock_gettime(CLOCK_MONOTONIC, &begin) != 0) {
+                _exit(21);
+            }
+            volatile uint64_t sink = 0;
+            for (;;) {
+                for (uint64_t index = 0; index < 1000; ++index) {
+                    sink += index;
+                }
+                struct timespec now{};
+                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                    _exit(22);
+                }
+                const auto elapsed_ms = static_cast<uint64_t>(now.tv_sec - begin.tv_sec) * 1000ULL +
+                                        static_cast<uint64_t>(now.tv_nsec - begin.tv_nsec) / 1000000ULL;
+                if (elapsed_ms >= MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_BUSY_MS) {
+                    break;
+                }
+            }
+            _exit(sink ? 0 : 23);
+        }
+        close(gate[0]);
+        gate[0] = -1;
+        if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_PROCS, static_cast<uint32_t>(child))) {
+            result = 5;
+            break;
+        }
+        const char start = 1;
+        if (!write_all_fd(gate[1], &start, 1)) {
+            result = 6;
+            break;
+        }
+        close(gate[1]);
+        gate[1] = -1;
+        int32_t status = 0;
+        if (waitpid(static_cast<pid_t>(child), &status, 0) != static_cast<pid_t>(child)) {
+            result = 7;
+            break;
+        }
+        child = 0;
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            result = 8;
+            break;
+        }
+        uint64_t some = 0;
+        uint64_t full = 0;
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_FILE, some, full)) {
+            result = 9;
+            break;
+        }
+        if (!some || !full) {
+            result = 10;
+            break;
+        }
+    } while (false);
+    if (gate[0] >= 0) {
+        close(gate[0]);
+    }
+    if (gate[1] >= 0) {
+        close(gate[1]);
+    }
+    if (child > 0) {
+        kill(static_cast<pid_t>(child), SIGKILL);
+        int32_t status = 0;
+        (void)waitpid(static_cast<pid_t>(child), &status, 0);
+    }
+    (void)rmdir(MINIOS_LAB_FS_CGROUP_CPU_PRESSURE_DIR);
+    return result;
+}
+
 volatile int32_t g_lab_cgroup_thread_tid = 0;
 volatile int32_t g_lab_cgroup_thread_stop = 0;
 
@@ -26652,6 +27161,12 @@ int32_t run_cgroup_threaded_mode() {
         return 11;
     }
     if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_MAX)) {
+        return 11;
+    }
+    if (!cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_MEMORY_PRESSURE)) {
+        return 11;
+    }
+    if (running_minios() && cgroup_path_missing(MINIOS_LAB_FS_CGROUP_THREAD_CHILD_CPU_PRESSURE)) {
         return 11;
     }
     if (!write_text_to_path_errno(MINIOS_LAB_FS_CGROUP_THREAD_ROOT_SUBTREE_CONTROL, "+memory\n", EOPNOTSUPP)) {
@@ -27224,6 +27739,53 @@ int32_t cgroup_mount_child() {
     }
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS, "oom_kill 0")) {
         return 67;
+    }
+    if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_EVENTS, "oom_group_kill 0")) {
+        return 67;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "0\n")) {
+        return 240;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "bogus\n", EINVAL)) {
+        return 241;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "2\n", EINVAL)) {
+        return 242;
+    }
+    if (!cgroup_cpu_write_errno(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "-1\n", EINVAL)) {
+        return 243;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "1\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "1\n")) {
+        return 244;
+    }
+    if (!cgroup_cpu_write_matches(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "0\n",
+                                  MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_OOM_GROUP, "0\n")) {
+        return 245;
+    }
+    if (running_minios()) {
+        uint64_t pressure_some = 0;
+        uint64_t pressure_full = 0;
+        uint64_t next_pressure_some = 0;
+        uint64_t next_pressure_full = 0;
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE, pressure_some, pressure_full)) {
+            return 246;
+        }
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_CPU_PRESSURE, next_pressure_some, next_pressure_full)) {
+            return 246;
+        }
+        if (next_pressure_some < pressure_some || next_pressure_full < pressure_full) {
+            return 247;
+        }
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE, pressure_some, pressure_full)) {
+            return 248;
+        }
+        if (!cgroup_pressure_read(MINIOS_LAB_FS_CGROUP_CHILD_MEMORY_PRESSURE, next_pressure_some, next_pressure_full)) {
+            return 248;
+        }
+        if (next_pressure_some < pressure_some || next_pressure_full < pressure_full) {
+            return 249;
+        }
     }
     char peak_text[64]{};
     size_t peak_length = 0;
@@ -27846,6 +28408,14 @@ int32_t cgroup_mount_child() {
     }
     if (rmdir(MINIOS_LAB_FS_CGROUP_OUTSIDE) != 0) {
         return 21;
+    }
+    const auto cpu_pressure_result = run_cgroup_cpu_pressure_checks();
+    if (cpu_pressure_result != 0) {
+        return 250 + cpu_pressure_result;
+    }
+    const auto oom_group_result = run_cgroup_oom_group_checks();
+    if (oom_group_result != 0) {
+        return 270 + oom_group_result;
     }
     if (mkdir(MINIOS_LAB_FS_CGROUP_GROUP_A, 0755) != 0) {
         return 22;
@@ -36695,6 +37265,9 @@ int32_t run(int32_t argc, char** argv) {
             return 1;
         }
         return cgroup_memory_peak_helper_process(static_cast<int>(command_fd), static_cast<int>(ack_fd));
+    }
+    if (argc == 4 && !strcmp(argv[1], "cgroup-oom-helper")) {
+        return cgroup_oom_helper_process(argc, argv);
     }
     if (argc >= 2 && !strcmp(argv[1], "procmarker")) {
         return procmarker();

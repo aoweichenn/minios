@@ -11,6 +11,7 @@
 #include <lib/panic.hpp>
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
+#include <proc/container.hpp>
 #include <proc/linux_abi.hpp>
 #include <proc/syscall.hpp>
 #include <sched/process.hpp>
@@ -179,10 +180,12 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                 sched::Task* cur = sched::current();
                 bool from_user = (tf->sstatus & MINIOS_ARCH_SSTATUS_SPP_MASK) == 0;
                 u32 fault_signal = mm::MINIOS_MM_PAGE_FAULT_SIGSEGV;
+                const auto fault_started_us = arch::timer::microseconds();
                 if (cur && cur->mm) {
                     if (from_user) {
                         const auto available = mm::vmscan::prepare_user_page();
                         if (!available) {
+                            (void)proc::container::cgroup_handle_oom(*cur);
                             lib::kprintf("[oom] exhausted user fault budget pid=%u\n", cur->pid);
                             sched::exit_current(-9);
                         }
@@ -190,6 +193,20 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
                     const auto resolved = mm::do_page_fault(cur->mm, tf->stval, tf->scause, &fault_signal);
                     if (resolved) {
                         break;
+                    }
+                    if (from_user) {
+                        const auto oom_pending =
+                            cur->cgroup_oom_pending.exchange(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
+                        if (oom_pending) {
+                            const auto finished_us = arch::timer::microseconds();
+                            auto* const group = cur->allocation_group ? cur->allocation_group : cur->cgroup;
+                            if (group && finished_us > fault_started_us) {
+                                proc::container::cgroup_note_memory_pressure(group, finished_us - fault_started_us,
+                                                                             finished_us - fault_started_us);
+                            }
+                            (void)proc::container::cgroup_handle_oom(*cur);
+                            sched::exit_current(-9);
+                        }
                     }
                 }
                 if (from_user && !cur) {

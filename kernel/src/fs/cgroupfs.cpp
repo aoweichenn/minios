@@ -48,6 +48,9 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND = 30,
     MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND = 31,
     MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND = 32,
+    MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND = 33,
+    MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND = 34,
+    MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND = 35,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -58,6 +61,8 @@ constexpr u64 MINIOS_FS_CGROUPFS_PIDS_MAX_LIMIT = 4'194'305ULL;
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_PERCENT_DIVISOR = 100;
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_TWO_DIGIT_LIMIT = 10;
 constexpr u64 MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_PERCENT = 10000;
+constexpr u64 MINIOS_FS_CGROUPFS_PRESSURE_HUNDREDTHS_DIVISOR = 100;
+constexpr u32 MINIOS_FS_CGROUPFS_PRESSURE_TWO_DIGIT_LIMIT = 10;
 
 lib::Atomic<u64> g_cgroupfs_next_ino{1};
 
@@ -171,6 +176,18 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND;
         return true;
     }
+    if (strcmp(name, "memory.oom.group") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND;
+        return true;
+    }
+    if (strcmp(name, "cpu.pressure") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND;
+        return true;
+    }
+    if (strcmp(name, "memory.pressure") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND;
+        return true;
+    }
     if (strcmp(name, "memory.peak") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND;
         return true;
@@ -271,6 +288,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_STAT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_SWAP_CURRENT_KIND:
@@ -289,7 +308,8 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_IDLE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_BURST_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MIN_KIND:
-        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND: {
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_UCLAMP_MAX_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT;
             return true;
         }
@@ -313,6 +333,9 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_CURRENT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_EVENTS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_PIDS_CURRENT_KIND:
@@ -363,6 +386,9 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND) {
@@ -515,13 +541,65 @@ void render_controllers(proc::Cgroup* group, CgroupOutput& out) {
 
 void render_memory_events(proc::Cgroup* group, CgroupOutput& out) {
     u64 max_events = 0;
+    u64 oom_events = 0;
+    u64 oom_kills = 0;
+    u64 oom_group_kills = 0;
     {
         sync::IrqLockGuard guard(group->lock);
         max_events = group->memory_oom_rejects;
+        oom_events = group->memory_oom_events;
+        oom_kills = group->memory_oom_kills;
+        oom_group_kills = group->memory_oom_group_kills;
     }
     out.append_text("low 0\nhigh 0\nmax ");
     out.append_u64(max_events);
-    out.append_text("\noom 0\noom_kill 0\noom_group_kill 0\n");
+    out.append_text("\noom ");
+    out.append_u64(oom_events);
+    out.append_text("\noom_kill ");
+    out.append_u64(oom_kills);
+    out.append_text("\noom_group_kill ");
+    out.append_u64(oom_group_kills);
+    out.append_char('\n');
+}
+
+void render_memory_oom_group(proc::Cgroup* group, CgroupOutput& out) {
+    bool enabled = false;
+    {
+        sync::IrqLockGuard guard(group->lock);
+        enabled = group->memory_oom_group;
+    }
+    out.append_text(enabled ? "1\n" : "0\n");
+}
+
+void append_pressure_average(CgroupOutput& out, u32 hundredths) {
+    out.append_u64(hundredths / MINIOS_FS_CGROUPFS_PRESSURE_HUNDREDTHS_DIVISOR);
+    out.append_char('.');
+    const auto fraction = hundredths % MINIOS_FS_CGROUPFS_PRESSURE_HUNDREDTHS_DIVISOR;
+    if (fraction < MINIOS_FS_CGROUPFS_PRESSURE_TWO_DIGIT_LIMIT) {
+        out.append_char('0');
+    }
+    out.append_u64(fraction);
+}
+
+void render_pressure(proc::Cgroup* group, CgroupOutput& out, bool memory) {
+    const auto snapshot = proc::container::cgroup_pressure_snapshot(group, memory);
+    out.append_text("some avg10=");
+    append_pressure_average(out, snapshot.some_avg10_hundredths);
+    out.append_text(" avg60=");
+    append_pressure_average(out, snapshot.some_avg60_hundredths);
+    out.append_text(" avg300=");
+    append_pressure_average(out, snapshot.some_avg300_hundredths);
+    out.append_text(" total=");
+    out.append_u64(snapshot.some_total_us);
+    out.append_text("\nfull avg10=");
+    append_pressure_average(out, snapshot.full_avg10_hundredths);
+    out.append_text(" avg60=");
+    append_pressure_average(out, snapshot.full_avg60_hundredths);
+    out.append_text(" avg300=");
+    append_pressure_average(out, snapshot.full_avg300_hundredths);
+    out.append_text(" total=");
+    out.append_u64(snapshot.full_total_us);
+    out.append_char('\n');
 }
 
 void render_memory_peak(proc::Cgroup* group, CgroupOutput& out, const CgroupFileState* state) {
@@ -887,6 +965,18 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_memory_events(group, out);
             break;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND: {
+            render_memory_oom_group(group, out);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_PRESSURE_KIND: {
+            render_pressure(group, out, false);
+            break;
+        }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PRESSURE_KIND: {
+            render_pressure(group, out, true);
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_PEAK_KIND: {
             render_memory_peak(group, out, state);
             break;
@@ -1210,39 +1300,16 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     if (!limit) {
         return 0;
     }
-    const char* const names[] = {"cgroup.procs",
-                                 "cgroup.threads",
-                                 "cgroup.controllers",
-                                 "cgroup.subtree_control",
-                                 "memory.max",
-                                 "memory.current",
-                                 "memory.events",
-                                 "memory.peak",
-                                 "cpu.max",
-                                 "cpu.stat",
-                                 "cpu.stat.local",
-                                 "cpu.weight",
-                                 "cpu.weight.nice",
-                                 "cpu.idle",
-                                 "cpu.max.burst",
-                                 "cpu.uclamp.min",
-                                 "cpu.uclamp.max",
-                                 "cgroup.type",
-                                 "cgroup.events",
-                                 "pids.max",
-                                 "pids.current",
-                                 "pids.peak",
-                                 "pids.events",
-                                 "pids.events.local",
-                                 "cgroup.freeze",
-                                 "cgroup.kill",
-                                 "memory.stat",
-                                 "cgroup.stat",
-                                 "memory.swap.current",
-                                 "memory.swap.max",
-                                 "memory.swap.events",
-                                 "memory.swap.high",
-                                 "memory.swap.peak"};
+    const char* const names[] = {
+        "cgroup.procs",    "cgroup.threads",     "cgroup.controllers", "cgroup.subtree_control",
+        "memory.max",      "memory.current",     "memory.events",      "memory.oom.group",
+        "cpu.pressure",    "memory.pressure",    "memory.peak",        "cpu.max",
+        "cpu.stat",        "cpu.stat.local",     "cpu.weight",         "cpu.weight.nice",
+        "cpu.idle",        "cpu.max.burst",      "cpu.uclamp.min",     "cpu.uclamp.max",
+        "cgroup.type",     "cgroup.events",      "pids.max",           "pids.current",
+        "pids.peak",       "pids.events",        "pids.events.local",  "cgroup.freeze",
+        "cgroup.kill",     "memory.stat",        "cgroup.stat",        "memory.swap.current",
+        "memory.swap.max", "memory.swap.events", "memory.swap.high",   "memory.swap.peak"};
     constexpr usize MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT = sizeof(names) / sizeof(names[0]);
     usize count = 0;
     for (usize i = 0; i < MINIOS_FS_CGROUPFS_FIXED_ENTRY_COUNT && count < limit; ++i) {
@@ -1617,6 +1684,18 @@ bool parse_cgroup_control_int(const char* text, usize length, i64& value) {
     return true;
 }
 
+bool parse_memory_oom_group(const char* text, usize length, bool& enabled) {
+    i64 value = 0;
+    if (!parse_cgroup_control_int(text, length, value)) {
+        return false;
+    }
+    if (value < 0 || value > 1) {
+        return false;
+    }
+    enabled = value == 1;
+    return true;
+}
+
 bool is_cpu_digit(char value) {
     return value >= '0' && value <= '9';
 }
@@ -1869,6 +1948,13 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         }
         sync::IrqLockGuard guard(data->group->lock);
         data->group->memory_max_pages = pages;
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_OOM_GROUP_KIND) {
+        bool enabled = false;
+        if (!parse_memory_oom_group(text, length, enabled)) {
+            return static_cast<isize>(MINIOS_FS_ERROR_INVALID_CODE);
+        }
+        sync::IrqLockGuard guard(data->group->lock);
+        data->group->memory_oom_group = enabled;
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_CPU_MAX_KIND) {
         u64 quota_us = 0;
         u64 period_us = 0;

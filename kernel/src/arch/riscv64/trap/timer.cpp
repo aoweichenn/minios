@@ -18,6 +18,10 @@ u64 ticks() {
     return g_ticks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
 }
 
+u64 microseconds() {
+    return arch::read_time() / MINIOS_ARCH_TIMER_TIMEBASE_PER_MICROSECOND;
+}
+
 void init() {
     i64 expected = -1;
     i64 self = static_cast<i64>(arch::current_cpu().cpu_index);

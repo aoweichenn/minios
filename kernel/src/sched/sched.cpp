@@ -455,6 +455,9 @@ void finish_task_switch() {
             const auto needs_queue = !prev->is_idle && !prev->on_rq;
             if (prev->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE && needs_queue) {
                 prev->on_rq = true;
+                if (!prev->psi_ready_since_us) {
+                    prev->psi_ready_since_us = arch::timer::microseconds();
+                }
                 need_enqueue = true;
             }
         }
@@ -525,14 +528,23 @@ void schedule_irqoff(bool prev_stays_runnable) {
         arch::cpu_relax();
     }
 
+    u64 ready_since_us = 0;
     {
         sync::IrqLockGuard g(next->state_lock);
         next->on_rq = false;
         next->on_cpu.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
         next->state = TaskState::MINIOS_SCHED_TASK_RUNNING_STATE;
         next->last_cpu = cpu;
+        ready_since_us = next->psi_ready_since_us;
+        next->psi_ready_since_us = 0;
     }
     next->slice_remaining = next->slice_ticks;
+    if (ready_since_us && next->cgroup) {
+        const auto now_us = arch::timer::microseconds();
+        if (now_us > ready_since_us) {
+            proc::container::cgroup_note_cpu_pressure(next->cgroup, now_us - ready_since_us, 0);
+        }
+    }
 
     if (prev->is_idle != next->is_idle) {
         rq.busy.store(!next->is_idle, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -834,6 +846,9 @@ void enqueue_task(Task* task, i32 preferred_cpu) {
         }
         task->last_cpu = target;
         task->on_rq = true;
+        if (!task->psi_ready_since_us) {
+            task->psi_ready_since_us = arch::timer::microseconds();
+        }
     }
     {
         arch::IrqGuard irq;
@@ -1923,6 +1938,9 @@ bool wake_up_task_impl(Task* task, bool on_current_cpu) {
         // it exactly once!
         if (!task->on_cpu.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) && !task->on_rq) {
             task->on_rq = true;
+            if (!task->psi_ready_since_us) {
+                task->psi_ready_since_us = arch::timer::microseconds();
+            }
             should_enqueue = true;
             if (on_current_cpu) {
                 target = static_cast<u32>(arch::current_cpu().cpu_index);
@@ -2217,7 +2235,12 @@ void preempt_schedule() {
     auto* const task = current();
     const auto now = arch::timer::ticks();
     if (task->throttle_until > now) {
+        const auto started_us = arch::timer::microseconds();
         sleep_ticks(task->throttle_until - now);
+        const auto finished_us = arch::timer::microseconds();
+        if (finished_us > started_us) {
+            proc::container::cgroup_note_cpu_pressure(task->cgroup, finished_us - started_us, finished_us - started_us);
+        }
         return;
     }
     arch::IrqGuard irq;
@@ -2292,10 +2315,11 @@ bool task_in_cgroup_tree(const Task& task, const proc::Cgroup* group) {
 }
 }  // namespace
 
-void kill_cgroup_tasks(const proc::Cgroup* group) {
+u64 kill_cgroup_tasks(const proc::Cgroup* group) {
     if (!group) {
-        return;
+        return 0;
     }
+    u64 killed = 0;
     sync::IrqLockGuard registry(g_all_tasks_lock);
     for (auto* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
         auto* const task = lib::container_of(cur, &Task::all_link);
@@ -2309,7 +2333,9 @@ void kill_cgroup_tasks(const proc::Cgroup* group) {
             continue;
         }
         queue_signal_locked(*task->process, MINIOS_SCHED_SIGNAL_KILL_NUMBER, MINIOS_SCHED_SIGNAL_KERNEL_CODE, 0, 0);
+        ++killed;
     }
+    return killed;
 }
 
 void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx) {

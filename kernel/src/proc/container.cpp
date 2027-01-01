@@ -17,6 +17,13 @@ namespace proc {
 namespace {
 lib::Atomic<i64> g_realtime_offset_ns{0};
 lib::Atomic<u64> g_realtime_generation{0};
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_US_PER_SECOND = 1'000'000ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS = 31ULL;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_FIXED_ONE = 1ULL << MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_TAU10_US = 10ULL * MINIOS_PROC_CONTAINER_PSI_US_PER_SECOND;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_TAU60_US = 60ULL * MINIOS_PROC_CONTAINER_PSI_US_PER_SECOND;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_TAU300_US = 300ULL * MINIOS_PROC_CONTAINER_PSI_US_PER_SECOND;
+constexpr u64 MINIOS_PROC_CONTAINER_PSI_HUNDREDTHS_MAX = 10'000ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_PRECISION_SHIFT = 20ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SCALING_SHIFT = 14ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_CHARGE_BATCH_PAGES = 64ULL;
@@ -25,6 +32,108 @@ constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR = 100ULL;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_TICKS =
     arch::timer::MINIOS_ARCH_TIMER_TICK_HZ / MINIOS_PROC_CONTAINER_SWAP_HIGH_DELAY_SKIP_DIVISOR;
 constexpr u64 MINIOS_PROC_CONTAINER_SWAP_HIGH_OVERAGE_LIMIT = 1ULL << 21;
+
+u64 pressure_add_saturating(u64 left, u64 right) {
+    return right > UINT64_MAX - left ? UINT64_MAX : left + right;
+}
+
+u64 pressure_mul_q31(u64 left, u64 right) {
+    return (left * right) >> MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS;
+}
+
+u64 pressure_fraction_q31(u64 numerator, u64 denominator) {
+    if (!numerator || !denominator) {
+        return 0;
+    }
+    if (numerator >= denominator) {
+        return MINIOS_PROC_CONTAINER_PSI_FIXED_ONE;
+    }
+    u64 result = 0;
+    u64 remainder = numerator;
+    const auto fraction_bits = static_cast<usize>(MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS);
+    for (usize bit = 0; bit < fraction_bits; ++bit) {
+        const auto shift = fraction_bits - 1 - bit;
+        remainder <<= 1;
+        if (remainder >= denominator) {
+            remainder -= denominator;
+            result |= 1ULL << shift;
+        }
+    }
+    return result;
+}
+
+u64 pressure_decay_base_q31(u64 tau_us) {
+    return MINIOS_PROC_CONTAINER_PSI_FIXED_ONE - MINIOS_PROC_CONTAINER_PSI_FIXED_ONE / tau_us;
+}
+
+u64 pressure_pow_q31(u64 base, u64 exponent) {
+    u64 result = MINIOS_PROC_CONTAINER_PSI_FIXED_ONE;
+    while (exponent) {
+        if ((exponent & 1ULL) != 0) {
+            result = pressure_mul_q31(result, base);
+        }
+        base = pressure_mul_q31(base, base);
+        exponent >>= 1;
+    }
+    return result;
+}
+
+void pressure_update_window(u64& average, u64 elapsed_us, u64 active_q31, u64 tau_us) {
+    const auto decay = pressure_pow_q31(pressure_decay_base_q31(tau_us), elapsed_us);
+    const auto kept = pressure_mul_q31(average, decay);
+    const auto added = pressure_mul_q31(active_q31, MINIOS_PROC_CONTAINER_PSI_FIXED_ONE - decay);
+    average = kept + added;
+}
+
+void pressure_flush_locked(CgroupPressure& pressure, u64 now_us) {
+    const auto pending =
+        pressure.some_pending_us > pressure.full_pending_us ? pressure.some_pending_us : pressure.full_pending_us;
+    if (!pressure.last_update_us) {
+        pressure.last_update_us = now_us > pending ? now_us - pending : 0;
+    }
+    auto elapsed_us = now_us > pressure.last_update_us ? now_us - pressure.last_update_us : 0;
+    if (!elapsed_us) {
+        if (!pending) {
+            return;
+        }
+        elapsed_us = pending;
+    }
+    const auto some_q31 = pressure_fraction_q31(pressure.some_pending_us, elapsed_us);
+    const auto full_q31 = pressure_fraction_q31(pressure.full_pending_us, elapsed_us);
+    pressure_update_window(pressure.some.avg10_q31, elapsed_us, some_q31, MINIOS_PROC_CONTAINER_PSI_TAU10_US);
+    pressure_update_window(pressure.some.avg60_q31, elapsed_us, some_q31, MINIOS_PROC_CONTAINER_PSI_TAU60_US);
+    pressure_update_window(pressure.some.avg300_q31, elapsed_us, some_q31, MINIOS_PROC_CONTAINER_PSI_TAU300_US);
+    pressure_update_window(pressure.full.avg10_q31, elapsed_us, full_q31, MINIOS_PROC_CONTAINER_PSI_TAU10_US);
+    pressure_update_window(pressure.full.avg60_q31, elapsed_us, full_q31, MINIOS_PROC_CONTAINER_PSI_TAU60_US);
+    pressure_update_window(pressure.full.avg300_q31, elapsed_us, full_q31, MINIOS_PROC_CONTAINER_PSI_TAU300_US);
+    pressure.some_pending_us = 0;
+    pressure.full_pending_us = 0;
+    pressure.last_update_us = now_us;
+}
+
+void reset_pressure_locked(CgroupPressure& pressure, u64 now_us) {
+    pressure = CgroupPressure{};
+    pressure.last_update_us = now_us;
+}
+
+void note_pressure_locked(Cgroup& group, bool memory, u64 some_us, u64 full_us, u64 now_us) {
+    auto& pressure = memory ? group.memory_pressure : group.cpu_pressure;
+    const auto normalized_some = some_us > full_us ? some_us : full_us;
+    pressure.some_total_us = pressure_add_saturating(pressure.some_total_us, normalized_some);
+    pressure.full_total_us = pressure_add_saturating(pressure.full_total_us, full_us);
+    pressure.some_pending_us = pressure_add_saturating(pressure.some_pending_us, normalized_some);
+    pressure.full_pending_us = pressure_add_saturating(pressure.full_pending_us, full_us);
+    pressure_flush_locked(pressure, now_us);
+}
+
+u32 pressure_hundredths_from_q31(u64 average_q31) {
+    const auto scaled = average_q31 * MINIOS_PROC_CONTAINER_PSI_HUNDREDTHS_MAX;
+    const auto rounded = scaled + MINIOS_PROC_CONTAINER_PSI_FIXED_ONE / 2;
+    const auto hundredths = rounded >> MINIOS_PROC_CONTAINER_PSI_FRACTION_BITS;
+    return hundredths > MINIOS_PROC_CONTAINER_PSI_HUNDREDTHS_MAX
+               ? static_cast<u32>(MINIOS_PROC_CONTAINER_PSI_HUNDREDTHS_MAX)
+               : static_cast<u32>(hundredths);
+}
 
 void note_swap_high_charge_locked(Cgroup& group, u64 pages) {
     if (!pages) {
@@ -305,6 +414,13 @@ void init() {
     g_root_cgroup.memory_peak_local_pages = 0;
     g_root_cgroup.memory_peak_watchers.init();
     g_root_cgroup.memory_oom_rejects = 0;
+    g_root_cgroup.memory_oom_group = false;
+    g_root_cgroup.memory_oom_events = 0;
+    g_root_cgroup.memory_oom_kills = 0;
+    g_root_cgroup.memory_oom_group_kills = 0;
+    const auto pressure_now = arch::timer::microseconds();
+    reset_pressure_locked(g_root_cgroup.cpu_pressure, pressure_now);
+    reset_pressure_locked(g_root_cgroup.memory_pressure, pressure_now);
     g_root_cgroup.memory_swap_max_set = false;
     g_root_cgroup.memory_swap_max_pages = 0;
     g_root_cgroup.memory_swap_current_pages = 0;
@@ -382,6 +498,104 @@ void init() {
 
     g_cgroups[0] = &g_root_cgroup;
     g_num_cgroups = 1;
+}
+
+namespace {
+void note_pressure_hierarchy(Cgroup* group, bool memory, u64 some_us, u64 full_us) {
+    if (!group) {
+        return;
+    }
+    if (!some_us && !full_us) {
+        return;
+    }
+    const auto normalized_some = some_us > full_us ? some_us : full_us;
+    const auto now_us = arch::timer::microseconds();
+    auto* cursor = group;
+    usize depth = 0;
+    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        sync::IrqLockGuard guard(cursor->lock);
+        note_pressure_locked(*cursor, memory, normalized_some, full_us, now_us);
+        if (cursor == &g_root_cgroup) {
+            break;
+        }
+        cursor = cursor->parent;
+        ++depth;
+    }
+}
+}  // namespace
+
+void cgroup_note_cpu_pressure(Cgroup* group, u64 some_us, u64 full_us) {
+    note_pressure_hierarchy(group, false, some_us, full_us);
+}
+
+void cgroup_note_memory_pressure(Cgroup* group, u64 some_us, u64 full_us) {
+    note_pressure_hierarchy(group, true, some_us, full_us);
+}
+
+CgroupPressureSnapshot cgroup_pressure_snapshot(Cgroup* group, bool memory) {
+    CgroupPressureSnapshot snapshot{};
+    if (!group) {
+        return snapshot;
+    }
+    const auto now_us = arch::timer::microseconds();
+    sync::IrqLockGuard guard(group->lock);
+    auto& pressure = memory ? group->memory_pressure : group->cpu_pressure;
+    pressure_flush_locked(pressure, now_us);
+    snapshot.some_total_us = pressure.some_total_us;
+    snapshot.full_total_us = pressure.full_total_us;
+    snapshot.some_avg10_hundredths = pressure_hundredths_from_q31(pressure.some.avg10_q31);
+    snapshot.some_avg60_hundredths = pressure_hundredths_from_q31(pressure.some.avg60_q31);
+    snapshot.some_avg300_hundredths = pressure_hundredths_from_q31(pressure.some.avg300_q31);
+    snapshot.full_avg10_hundredths = pressure_hundredths_from_q31(pressure.full.avg10_q31);
+    snapshot.full_avg60_hundredths = pressure_hundredths_from_q31(pressure.full.avg60_q31);
+    snapshot.full_avg300_hundredths = pressure_hundredths_from_q31(pressure.full.avg300_q31);
+    return snapshot;
+}
+
+namespace {
+void note_oom_events(Cgroup* group, bool group_kill, u64 kills) {
+    auto* cursor = group ? group : &g_root_cgroup;
+    usize depth = 0;
+    while (cursor && depth <= MINIOS_PROC_CONTAINER_CGROUP_DEPTH_LIMIT) {
+        {
+            sync::IrqLockGuard guard(cursor->lock);
+            ++cursor->memory_oom_events;
+            if (group_kill) {
+                ++cursor->memory_oom_group_kills;
+            }
+            cursor->memory_oom_kills = pressure_add_saturating(cursor->memory_oom_kills, kills);
+        }
+        if (cursor == &g_root_cgroup) {
+            break;
+        }
+        cursor = cursor->parent;
+        ++depth;
+    }
+}
+}  // namespace
+
+bool cgroup_handle_oom(sched::Task& task) {
+    auto* const domain = task.allocation_group ? task.allocation_group : task.cgroup;
+    Cgroup* oom_group = nullptr;
+    for (auto* cursor = domain; cursor && cursor != &g_root_cgroup; cursor = cursor->parent) {
+        bool enabled = false;
+        {
+            sync::IrqLockGuard guard(cursor->lock);
+            enabled = cursor->memory_oom_group;
+        }
+        if (enabled) {
+            oom_group = cursor;
+            break;
+        }
+    }
+    task.oom_killed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+    if (oom_group) {
+        const auto killed = sched::kill_cgroup_tasks(oom_group);
+        note_oom_events(oom_group, true, killed ? killed : 1ULL);
+        return true;
+    }
+    note_oom_events(domain, false, 1);
+    return false;
 }
 
 PidNamespace* root_pid_namespace() {
@@ -1051,6 +1265,9 @@ Cgroup* allocate_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks
     cg->hierarchy_ref = hierarchy_ref;
     cg->memory_max_pages = mem_max_pages;
     cg->cpu_quota_ticks = cpu_quota_ticks;
+    const auto pressure_now = arch::timer::microseconds();
+    reset_pressure_locked(cg->cpu_pressure, pressure_now);
+    reset_pressure_locked(cg->memory_pressure, pressure_now);
     if (cpu_quota_ticks) {
         const auto quota_us = cpu_quota_ticks > UINT64_MAX / MINIOS_PROC_CONTAINER_CGROUP_CPU_TICK_US
                                   ? UINT64_MAX

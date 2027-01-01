@@ -1900,22 +1900,6 @@ bool matches_io_target(const IoQuery& query, sched::Task& task) {
     return proc::container::pid_in_namespace(task, query.viewer.pid_ns) == query.pid;
 }
 
-bool may_read_io(const sched::Task& viewer, const sched::Task& target) {
-    if (!proc::ptrace::ptrace_may_access(viewer, target, false, true)) {
-        return false;
-    }
-    if (viewer.process == target.process) {
-        return true;
-    }
-    const auto& caller = viewer.credentials;
-    const auto& cred = target.credentials;
-    sync::IrqLockGuard guard(target.credential_lock);
-    if (proc::userns::capable(caller, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE)) {
-        return true;
-    }
-    return caller.user_ns == cred.user_ns && !(cred.cap_permitted & ~caller.cap_effective);
-}
-
 void collect_io(sched::Task* task, void* raw) {
     auto& query = *static_cast<IoQuery*>(raw);
     if (query.result != MINIOS_FS_PROCFS_IO_ESRCH_CODE || !matches_io_target(query, *task)) {
@@ -1929,7 +1913,7 @@ void collect_io(sched::Task* task, void* raw) {
         query.metadata->gid = task->credentials.egid;
         return;
     }
-    if (!may_read_io(query.viewer, *task)) {
+    if (!proc::ptrace::ptrace_may_access(query.viewer, *task, false, true)) {
         query.result = static_cast<i64>(FileError::MINIOS_FS_ERROR_ACCESS_CODE);
         return;
     }

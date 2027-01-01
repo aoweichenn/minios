@@ -325,6 +325,10 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 `clone` 和 `clone3` 的退出信号为 0 时只唤醒等待者。自定义信号随退出事件发送，`waitid` 成功报告的 `si_signo` 仍是 `SIGCHLD`。`/proc/<pid>/stat` 第 38 项报告退出信号，非组长线程为 -1。待统一验证。
 
+### `setns` 的 pidfd 选择（待验证）
+
+`setns(pidfd, flags)` 可组合 `CLONE_NEWUSER`、`CLONE_NEWNS`、`CLONE_NEWUTS`、`CLONE_NEWIPC`、`CLONE_NEWPID`、`CLONE_NEWCGROUP`、`CLONE_NEWNET` 和 `CLONE_NEWTIME`。空掩码和未知位返回 `EINVAL`，已退出目标返回 `ESRCH`，真实凭证的 ptrace 读取检查失败返回 `EPERM`。使用目标当前的 PID 和时间命名空间。PID 选择只影响之后的子进程，时间选择同时影响调用者。普通命名空间 fd 继续接受零或与文件类型匹配的单个标志。
+
 ### `clone3.set_tid` 的冲突与复用（待验证）
 
 指定每一级编号都要求在对应 PID 命名空间的所属用户命名空间中拥有 `CAP_CHECKPOINT_RESTORE`（第 40 位）或 `CAP_SYS_ADMIN`，不足返回 `EPERM`。省略的祖先编号自动分配。`setns(fd, CLONE_NEWPID)` 要求调用者在自己的用户命名空间和目标所属用户命名空间中都具有 `CAP_SYS_ADMIN`。未另选子进程命名空间时，`ns/pid_for_children` 与 `ns/pid` 一致。

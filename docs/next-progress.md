@@ -349,6 +349,10 @@ UID、GID、文件系统身份、附加组、五组 capability 和 securebits �
 
 `procinfo_waitid` 用管道控制子进程退出，覆盖四种选择器、停止及继续、非阻塞 pidfd、无事件时的输出、重复查看、用量和最终收割。另在跟踪停止、转储和 PID 复用场景核对 `CLD_TRAPPED`、`CLD_DUMPED`、`CLD_KILLED` 与旧 pidfd 的 `ECHILD`。待统一验证。
 
+### 通过 pidfd 切换命名空间
+
+`setns` 从 pidfd 固定一次目标任务的命名空间选择。`userns` 通过管道保持目标存活，覆盖七类非用户命名空间的组合切换、后续子进程的 PID 视图、用户和 UTS 的组合切换、空掩码、未知位、访问不可转储目标、目标被收割，以及 UTS 校验成功而 PID 祖先关系非法时的整体回滚。沿用 43 项 ABI 对照，待统一验证。
+
 ### 多级 PID 分配与发布
 
 `set_tid` 逐层检查 PID 命名空间所属用户命名空间中的 `CAP_CHECKPOINT_RESTORE` 或 `CAP_SYS_ADMIN`。`userns` 增加同时移除两项能力后拒绝、只恢复第 40 位后成功、子用户命名空间只能指定自己管辖的编号、拒绝切换到无权管理的根 PID 空间，以及新 PID 1 的 `pid` 与 `pid_for_children` 链接一致性检查。待统一验证。

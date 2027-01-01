@@ -663,8 +663,9 @@ void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup&
 [[nodiscard]] i64 check_child_placement(const sched::Task& parent, const sched::Task& child);
 void detach(sched::Task& task);
 
-// 一次 clone/unshare 请求中已创建但尚未交给任务的命名空间引用集合。
-// 每个非空指针持有一个创建引用；失败时由 release_clone_namespaces 回收。
+// Owned references prepared for clone, unshare or setns. A null field
+// leaves that namespace unchanged. Consume at publication, or release the
+// entire set with release_clone_namespaces on failure.
 struct CloneNamespaces {
     userns::UserNamespace* user_ns = nullptr;
     PidNamespace* pid_ns = nullptr;

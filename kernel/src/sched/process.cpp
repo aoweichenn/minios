@@ -4,6 +4,7 @@
 #include <lib/string.hpp>
 #include <mm/vma.hpp>
 #include <proc/container.hpp>
+#include <proc/ipc.hpp>
 #include <proc/ptrace.hpp>
 #include <proc/seccomp.hpp>
 #include <proc/userns.hpp>
@@ -53,27 +54,47 @@ ProcessTimes current_times() {
     return {group.user_ticks, group.system_ticks, children.user_ticks, children.system_ticks};
 }
 
-void install_user_namespace(proc::userns::UserNamespace* target) {
+void install_namespaces(proc::container::CloneNamespaces& prepared, NamespaceChange change) {
     auto& task = *current();
-    proc::userns::UserNamespace* previous = nullptr;
+    proc::TimeNamespace* old_children = nullptr;
     {
         detail::Registry registry;
-        sync::IrqLockGuard guard(task.credential_lock);
-        previous = task.credentials.user_ns;
-        task.credentials.enter_namespace(target);
+        // A null input means unselected. An explicit root becomes the
+        // implicit task default except for pid_for_children.
+        const auto replace = [](auto*& slot, auto*& incoming, const auto* root) {
+            if (incoming) {
+                auto* const old = slot;
+                slot = incoming == root ? nullptr : incoming;
+                incoming = old;
+            }
+        };
+        if (prepared.user_ns) {
+            sync::IrqLockGuard guard(task.credential_lock);
+            auto* const previous = task.credentials.user_ns;
+            task.credentials.enter_namespace(prepared.user_ns);
+            prepared.user_ns = previous;
+        }
+        if (prepared.pid_ns) {
+            auto* const previous = task.process->child_pid_ns;
+            task.process->child_pid_ns = prepared.pid_ns;
+            prepared.pid_ns = previous;
+        }
+        replace(task.mnt_ns, prepared.mnt_ns, proc::container::root_mnt_namespace());
+        replace(task.uts_ns, prepared.uts_ns, proc::container::root_uts_namespace());
+        replace(task.ipc_ns, prepared.ipc_ns, proc::ipc::root());
+        replace(task.net_ns, prepared.net_ns, proc::container::root_net_namespace());
+        replace(task.cgroup_ns, prepared.cgroup_ns, proc::container::root_cgroup_namespace());
+        if (prepared.time_ns && change == NamespaceChange::kJoin) {
+            proc::container::seal_time_namespace(prepared.time_ns);
+            old_children = task.time_for_children_ns;
+            task.time_for_children_ns = nullptr;
+            replace(task.time_ns, prepared.time_ns, proc::container::root_time_namespace());
+        } else {
+            replace(task.time_for_children_ns, prepared.time_ns, proc::container::root_time_namespace());
+        }
     }
-    proc::userns::put(previous);
-}
-
-void install_child_pid_namespace(proc::PidNamespace* target) {
-    auto& process = *current()->process;
-    proc::PidNamespace* previous = nullptr;
-    {
-        detail::Registry registry;
-        previous = process.child_pid_ns;
-        process.child_pid_ns = target;
-    }
-    proc::container::put_pid_ns(previous);
+    proc::container::put_time_ns(old_children);
+    proc::container::release_clone_namespaces(prepared);
 }
 
 ResourceUsage Process::resource_usage_locked() const {
@@ -3312,6 +3333,13 @@ bool ptrace_may_access(const sched::Task& caller, const sched::Task& target, boo
         const auto accessible = ids_match && target_process.dumpable.load();
         if (!accessible && !capable) {
             return false;
+        }
+        if (!attach && !capable) {
+            const auto& source = caller.credentials;
+            const auto capabilities = fs_creds ? source.cap_effective : source.cap_permitted;
+            if (source.user_ns != cred.user_ns || (cred.cap_permitted & ~capabilities)) {
+                return false;
+            }
         }
     }
     if (!attach) {

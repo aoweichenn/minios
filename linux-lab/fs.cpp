@@ -26592,7 +26592,159 @@ bool procinfo_pidfd_expect_signal(int32_t fd, int32_t expected_code, int32_t exp
            record.pid == expected_pid && record.uid == expected_uid && record.value == expected_value;
 }
 
+constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_MASK = MINIOS_LAB_FS_USERNS_NEWNS_FLAG | MINIOS_LAB_FS_USERNS_NEWUTS_FLAG |
+                                                MINIOS_LAB_FS_USERNS_NEWIPC_FLAG | MINIOS_LAB_FS_USERNS_NEWNET_FLAG |
+                                                MINIOS_LAB_FS_USERNS_NEWTIME_FLAG |
+                                                MINIOS_LAB_FS_USERNS_NEWCGROUP_FLAG | MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK =
+    MINIOS_LAB_FS_USERNS_NEWUSER_FLAG | MINIOS_LAB_FS_USERNS_NEWUTS_FLAG;
+
+bool pidfd_join_user(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& target) {
+    LabNamespaceLinks before{};
+    if (!read_namespace_links(before) || !strcmp(before.user, target.user)) {
+        return false;
+    }
+    if (syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK)) {
+        return false;
+    }
+    LabNamespaceLinks after{};
+    return read_namespace_links(after) && namespace_links_equal(after, target);
+}
+
+bool pidfd_join_rollback(decltype(STDIN_FILENO) ancestor, const LabNamespaceLinks& before) {
+    // The UTS selection is valid, but the ancestor PID namespace is not.
+    constexpr auto MINIOS_LAB_FS_PIDFD_REJECT_MASK =
+        MINIOS_LAB_FS_USERNS_NEWUTS_FLAG | MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
+    if (syscall(SYS_setns, ancestor, MINIOS_LAB_FS_PIDFD_REJECT_MASK) != -1 || errno != EINVAL) {
+        return false;
+    }
+    LabNamespaceLinks after{};
+    return read_namespace_links(after) && namespace_links_equal(after, before);
+}
+
+bool pidfd_join_namespaces(decltype(STDIN_FILENO) fd, const LabNamespaceLinks& target) {
+    constexpr char MINIOS_LAB_FS_PIDFD_CHILD_PID_PATH[] = "/proc/self/ns/pid_for_children";
+    LabNamespaceLinks before{};
+    if (!read_namespace_links(before) || !strcmp(before.uts, target.uts)) {
+        return false;
+    }
+    if (syscall(SYS_setns, fd, 0) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_MASK | 1) != -1 || errno != EINVAL) {
+        return false;
+    }
+    const auto same_user = MINIOS_LAB_FS_PIDFD_SETNS_MASK | MINIOS_LAB_FS_USERNS_NEWUSER_FLAG;
+    if (syscall(SYS_setns, fd, same_user) != -1 || errno != EINVAL) {
+        return false;
+    }
+    LabCapData baseline[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (!get_capabilities(baseline) ||
+        !set_effective_capabilities(baseline[0].effective & ~MINIOS_LAB_FS_CAP_SYS_PTRACE)) {
+        return false;
+    }
+    if (syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_MASK) != -1 || errno != EPERM) {
+        return false;
+    }
+    if (!set_effective_capabilities(baseline[0].effective)) {
+        return false;
+    }
+    LabNamespaceLinks after{};
+    if (!read_namespace_links(after) || !namespace_links_equal(before, after)) {
+        return false;
+    }
+    if (syscall(SYS_setns, fd, MINIOS_LAB_FS_PIDFD_SETNS_MASK) || !read_namespace_links(after)) {
+        return false;
+    }
+    if (strcmp(after.pid, before.pid) ||
+        !readlink_text(MINIOS_LAB_FS_PIDFD_CHILD_PID_PATH, after.pid, sizeof(after.pid))) {
+        return false;
+    }
+    if (!namespace_links_equal(after, target)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        LabNamespaceLinks inherited{};
+        const auto same = read_namespace_links(inherited) && namespace_links_equal(inherited, target);
+        _exit(same && !getppid() ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
+bool pidfd_setns_helper(bool user) {
+    constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_PIPE_ENDS = 2;
+    decltype(STDIN_FILENO) ready[MINIOS_LAB_FS_PIDFD_SETNS_PIPE_ENDS]{};
+    decltype(STDIN_FILENO) release[MINIOS_LAB_FS_PIDFD_SETNS_PIPE_ENDS]{};
+    if (pipe(ready) || pipe(release)) {
+        return false;
+    }
+    const auto ancestor = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_pidfd_open, getpid(), 0));
+    if (ancestor < 0) {
+        return false;
+    }
+    LabCloneArgs args{};
+    args.flags = user ? MINIOS_LAB_FS_PIDFD_SETNS_USER_MASK : MINIOS_LAB_FS_PIDFD_SETNS_MASK;
+    args.exit_signal = SIGCHLD;
+    const auto source = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (source < 0) {
+        return false;
+    }
+    LabNamespaceLinks target{};
+    if (!source) {
+        close(ready[0]);
+        close(release[1]);
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || !read_namespace_links(target)) {
+            _exit(1);
+        }
+        if (!user && !pidfd_join_rollback(ancestor, target)) {
+            _exit(1);
+        }
+        close(ancestor);
+        if (!write_all_fd(ready[1], &target, sizeof(target))) {
+            _exit(1);
+        }
+        char byte = 0;
+        _exit(!read(release[0], &byte, 1) ? 0 : 1);
+    }
+    close(ancestor);
+    close(ready[1]);
+    close(release[0]);
+    const auto published = read_exact_fd(ready[0], &target, sizeof(target));
+    close(ready[0]);
+    const auto fd = static_cast<decltype(STDIN_FILENO)>(syscall(SYS_pidfd_open, source, 0));
+    const auto available = published && fd >= 0;
+    const auto joined = available && (user ? pidfd_join_user(fd, target) : pidfd_join_namespaces(fd, target));
+    close(release[1]);
+    const auto exited = waited_child_ok(source);
+    if (fd < 0) {
+        return false;
+    }
+    const auto retired = syscall(SYS_setns, fd, MINIOS_LAB_FS_USERNS_NEWUTS_FLAG) == -1 && errno == ESRCH;
+    close(fd);
+    return joined && (exited && retired);
+}
+
+bool pidfd_setns_checks() {
+    const auto helper = fork();
+    if (!helper) {
+        _exit(pidfd_setns_helper(false) ? 0 : 1);
+    }
+    if (helper < 0 || !waited_child_ok(helper)) {
+        return false;
+    }
+    const auto user = fork();
+    if (!user) {
+        _exit(pidfd_setns_helper(true) ? 0 : 1);
+    }
+    return user > 0 && waited_child_ok(user);
+}
+
 int32_t run_pidfd_extended_checks() {
+    if (!pidfd_setns_checks()) {
+        constexpr auto MINIOS_LAB_FS_PIDFD_SETNS_FAILURE = 90;
+        return MINIOS_LAB_FS_PIDFD_SETNS_FAILURE;
+    }
     const auto self_fd = syscall(SYS_pidfd_open, getpid(), 0);
     if (self_fd < 0) {
         return 1;

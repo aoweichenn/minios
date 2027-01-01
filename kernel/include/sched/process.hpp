@@ -3,8 +3,8 @@
 #include <proc/ptrace.hpp>
 #include <sched/task.hpp>
 
-namespace proc::userns {
-struct UserNamespace;
+namespace proc::container {
+struct CloneNamespaces;
 }
 namespace proc {
 struct PidNamespace;
@@ -331,14 +331,12 @@ struct ProcessTimes {
 // one registry traversal. O(group size), no allocation or blocking.
 [[nodiscard]] ProcessTimes current_times();
 
-// Active single-threaded Linux caller. Consume the prepared namespace
-// reference and reset capability sets under registry and credential locks.
-// No allocation. Releasing the old reference can walk its ancestor chain.
-void install_user_namespace(proc::userns::UserNamespace* target);
-// Single-threaded caller transfers one owned PID namespace reference.
-// Serialize replacement with procfs and pidfd readers. No allocation;
-// releasing the previous namespace after unlocking can walk its ancestors.
-void install_child_pid_namespace(proc::PidNamespace* target);
+enum class NamespaceChange : u8 { kJoin, kUnshare };
+// Active single-threaded caller, after validation. Consume every supplied
+// reference under one registry lock. A time namespace is entered on join
+// and reserved for children on unshare. No allocation or failure during
+// publication; release old references (possibly entire trees) after unlock.
+void install_namespaces(proc::container::CloneNamespaces& prepared, NamespaceChange change);
 
 // Active Linux caller. Scan under the registry and optionally sleep until
 // an event or signal. O(tasks) per scan, no allocation. Only a positive PID

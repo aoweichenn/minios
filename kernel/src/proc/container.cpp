@@ -12,6 +12,7 @@
 #include <proc/container.hpp>
 #include <proc/detail/cpuset.hpp>
 #include <proc/detail/io_dispatch.hpp>
+#include <proc/detail/namespace_id.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -361,10 +362,6 @@ AllocationScope::~AllocationScope() {
 namespace {
 
 constexpr usize MINIOS_PROC_CONTAINER_CGROUP_LIMIT = 1024;
-constexpr u64 MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID = 4026532000ULL;
-constexpr u64 MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID = 4026532000ULL;
-constexpr u64 MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID = 4026532000ULL;
-constexpr u64 MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID = 4026532000ULL;
 constexpr i64 MINIOS_PROC_CONTAINER_TIME_EACCES_CODE = -13;
 constexpr i64 MINIOS_PROC_CONTAINER_TIME_EPERM_CODE = -1;
 constexpr i64 MINIOS_PROC_CONTAINER_TIME_EINVAL_CODE = -22;
@@ -375,13 +372,7 @@ constexpr u64 MINIOS_PROC_CONTAINER_TIME_MAX_OFFSET_SECONDS =
 
 sync::IrqSpinLock g_ct_lock;
 PidNamespace g_root_pid_ns{};
-lib::Atomic<u64> g_next_pid_namespace_id{MINIOS_PROC_CONTAINER_PID_NAMESPACE_FIRST_ID};
-lib::Atomic<u64> g_next_net_namespace_id{MINIOS_PROC_CONTAINER_NET_NAMESPACE_FIRST_ID};
-lib::Atomic<u64> g_next_uts_namespace_id{MINIOS_PROC_CONTAINER_UTS_NAMESPACE_FIRST_ID};
 sync::IrqSpinLock g_mnt_ns_lock;
-u64 g_next_mnt_namespace_id = MINIOS_PROC_CONTAINER_MNT_NAMESPACE_FIRST_ID;
-lib::Atomic<u64> g_next_time_namespace_id{MINIOS_PROC_CONTAINER_TIME_NAMESPACE_FIRST_ID};
-lib::Atomic<u64> g_next_cgroup_namespace_id{MINIOS_PROC_CONTAINER_CGROUP_NAMESPACE_FIRST_ID};
 NetworkNamespace g_root_net_ns{};
 UtsNamespace g_root_uts_ns{};
 TimeNamespace g_root_time_ns{};
@@ -720,7 +711,7 @@ PidNamespace* create_pid_ns(const char* name, PidNamespace* parent, userns::User
     ns->user_ns = owner;
     userns::get(owner);
     ns->level = effective_parent->level + 1;
-    ns->id = g_next_pid_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
     ns->task_count.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return ns;
@@ -743,7 +734,7 @@ NetworkNamespace* create_net_ns(const char* name, userns::UserNamespace* owner) 
         return nullptr;
     }
     strncpy(ns->name, name ? name : "net", sizeof(ns->name) - 1);
-    ns->id = g_next_net_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     if (owner) {
         userns::get(owner);
         ns->user_ns = owner;
@@ -793,7 +784,7 @@ UtsNamespace* clone_uts_ns(UtsNamespace* source, userns::UserNamespace* owner) {
         memcpy(ns->domainname, active->domainname, sizeof(ns->domainname));
     }
     strncpy(ns->name, active->name, sizeof(ns->name) - 1);
-    ns->id = g_next_uts_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     if (owner) {
         userns::get(owner);
         ns->user_ns = owner;
@@ -839,7 +830,7 @@ TimeNamespace* clone_time_ns(TimeNamespace* source, userns::UserNamespace* owner
         ns->boottime_offset_ns = active->boottime_offset_ns;
     }
     strncpy(ns->name, active->name, sizeof(ns->name) - 1);
-    ns->id = g_next_time_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     if (owner) {
         userns::get(owner);
         ns->user_ns = owner;
@@ -1202,7 +1193,7 @@ void publish_mount_namespace(MountNamespace& ns, userns::UserNamespace* owner) {
     userns::get(owner);
     ns.user_ns = owner;
     sync::IrqLockGuard registry(g_mnt_ns_lock);
-    ns.id = g_next_mnt_namespace_id++;
+    ns.id = nsfs::allocate_id();
     g_root_mnt_ns.registry_link.push_back(&ns.registry_link);
 }
 
@@ -3281,7 +3272,7 @@ CgroupNamespace* create_cgroup_namespace(Cgroup* root, userns::UserNamespace* ow
     }
     auto* const selected = root ? root : &g_root_cgroup;
     strncpy(ns->name, selected->name, sizeof(ns->name) - 1);
-    ns->id = g_next_cgroup_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     ns->root = selected;
     if (selected != &g_root_cgroup) {
         selected->refs.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);

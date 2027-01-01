@@ -1,5 +1,6 @@
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
+#include <proc/detail/namespace_id.hpp>
 #include <proc/userns.hpp>
 #include <sched/credentials.hpp>
 #include <sync/spinlock.hpp>
@@ -11,8 +12,6 @@ constexpr i64 MINIOS_PROC_USERNS_EPERM_CODE = -1;
 constexpr i64 MINIOS_PROC_USERNS_EINVAL_CODE = -22;
 
 sync::IrqSpinLock g_map_write_lock;
-constexpr u64 MINIOS_PROC_USERNS_FIRST_NAMESPACE_ID = 4026532000ULL;
-lib::Atomic<u64> g_next_namespace_id{MINIOS_PROC_USERNS_FIRST_NAMESPACE_ID};
 
 bool is_root(const UserNamespace* ns) {
     return ns == nullptr;
@@ -298,7 +297,7 @@ UserNamespace* create(UserNamespace* parent, u32 owner_uid, u32 owner_gid, bool 
     ns->owner_gid = owner_gid;
     ns->parent_memlock_bytes = parent_memlock_bytes;
     ns->parent_could_setfcap = parent_could_setfcap;
-    ns->id = g_next_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     strncpy(ns->name, "user", sizeof(ns->name) - 1);
     return ns;
 }

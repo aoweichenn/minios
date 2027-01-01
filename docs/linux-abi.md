@@ -329,6 +329,8 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 ### 命名空间文件的 `ioctl`（待验证）
 
+`/proc/<pid>/ns` 链接中的动态编号由八类命名空间共同分配，同一类型内允许跳号。`pid_for_children` 和 `time_for_children` 指向当前空间时与对应主入口共用编号。
+
 `NS_GET_MNTNS_ID` 写出 64 位挂载命名空间编号。`NS_MNT_GET_INFO` 返回 16 字节的 `mnt_ns_info`（32 位大小、32 位非根挂载数、64 位编号）。`NS_MNT_GET_NEXT` 和 `NS_MNT_GET_PREV` 按编号方向选择有管理权限的空间，返回带 `FD_CLOEXEC` 的新文件并可选地写出同一结构，抵达边界返回 `ENOENT`。三种结构请求均按命令中编码的长度处理，少于 16 字节返回 `EINVAL`，更长时只写前 16 字节。
 
 `NS_GET_PID_FROM_PIDNS`、`NS_GET_TGID_FROM_PIDNS` 从文件对应空间换算到调用者空间，`NS_GET_PID_IN_PIDNS`、`NS_GET_TGID_IN_PIDNS` 方向相反。第三参数直接传入编号，返回值为目标空间中的 TID 或组长 PID。编号不存在或不可见返回 `ESRCH`，其他命名空间类型返回 `EINVAL`。

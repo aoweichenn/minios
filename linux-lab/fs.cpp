@@ -21334,7 +21334,32 @@ bool namespace_links_equal(const LabNamespaceLinks& left, const LabNamespaceLink
     return strcmp(left.time, right.time) == 0 && strcmp(left.cgroup, right.cgroup) == 0;
 }
 
+bool distinct_namespace_ids(const LabNamespaceLinks& links) {
+    constexpr char MINIOS_LAB_FS_NSFS_NUMBER_START = '[';
+    const char* const names[] = {links.user, links.mnt, links.uts,  links.ipc,
+                                 links.net,  links.pid, links.time, links.cgroup};
+    for (const auto* name : names) {
+        const auto* const id = strchr(name, MINIOS_LAB_FS_NSFS_NUMBER_START);
+        if (!id) {
+            return false;
+        }
+        for (const auto* previous : names) {
+            if (previous == name) {
+                break;
+            }
+            const auto* const other = strchr(previous, MINIOS_LAB_FS_NSFS_NUMBER_START);
+            if (!other || !strcmp(id, other)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool clone_namespace_links_valid(const LabNamespaceLinks& links) {
+    if (!distinct_namespace_ids(links)) {
+        return false;
+    }
     if (!valid_user_ns_link(links.user) || !valid_mnt_ns_link(links.mnt)) {
         return false;
     }

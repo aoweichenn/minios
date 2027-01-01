@@ -355,6 +355,8 @@ UID、GID、文件系统身份、附加组、五组 capability 和 securebits �
 
 ### 命名空间描述符查询
 
+八类命名空间已共用动态编号序列。组合克隆回归分别取出八条 `readlink` 结果的数字部分，检查不同空间之间没有重号，待统一验证。
+
 挂载命名空间支持 `NS_GET_MNTNS_ID`、`NS_MNT_GET_INFO`、`NS_MNT_GET_NEXT` 和 `NS_MNT_GET_PREV`。`userns` 连续创建两个私有空间，核对双向遍历、临时挂载和卸载引起的计数变化、权限过滤、结构长度、扩展尾部、可选输出、坏地址下描述符回滚及 `FD_CLOEXEC`。待统一验证。
 
 PID 命名空间文件支持四种 PID/TGID 换算。`userns` 让新 PID 1 和工作线程同时存活，按内部 TID 查外部 TID、双向查组长并反向还原内部 TID，检查不可见祖先、零编号和非 PID 文件。待统一验证。

@@ -3,6 +3,7 @@
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <proc/container.hpp>
+#include <proc/detail/namespace_id.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 #include <sched/sched.hpp>
@@ -166,7 +167,6 @@ usize IpcShmSegment::resident_pages() const {
 
 namespace ipc {
 namespace {
-lib::Atomic<u64> g_next_ipc_namespace_id{MINIOS_PROC_IPC_NAMESPACE_FIRST_ID};
 IpcNamespace g_root_ipc_ns{};
 }  // namespace
 
@@ -191,7 +191,7 @@ IpcNamespace* clone(IpcNamespace* source, userns::UserNamespace* owner) {
     }
     auto* const parent = source ? source : &g_root_ipc_ns;
     strncpy(ns->name, parent->name, sizeof(ns->name) - 1);
-    ns->id = g_next_ipc_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+    ns->id = nsfs::allocate_id();
     if (owner) {
         userns::get(owner);
         ns->user_ns = owner;

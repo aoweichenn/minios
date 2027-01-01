@@ -7607,6 +7607,8 @@ bool format_decimal(char* out, size_t capacity, uint32_t value) {
     return true;
 }
 
+}  // namespace
+
 bool format_pid_subpath(char* out, size_t capacity, uint32_t pid, const char* suffix) {
     constexpr char MINIOS_LAB_FS_PROC_PREFIX[] = "/proc/";
     char digits[16]{};
@@ -7630,6 +7632,7 @@ bool format_pid_subpath(char* out, size_t capacity, uint32_t pid, const char* su
     return true;
 }
 
+namespace {
 bool format_pid_fd_subpath(char* out, size_t capacity, uint32_t pid, const char* suffix, uint32_t fd) {
     char base[128]{};
     if (!format_pid_subpath(base, sizeof(base), pid, suffix)) {

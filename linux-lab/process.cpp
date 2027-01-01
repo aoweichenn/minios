@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
+#include <linux-lab/fs.hpp>
 #include <linux-lab/process.hpp>
 
 namespace process_tests {
@@ -34,7 +35,7 @@ volatile sig_atomic_t g_rt_codes[8]{};
 volatile sig_atomic_t g_rt_pids[8]{};
 volatile sig_atomic_t g_rt_uids[8]{};
 volatile sig_atomic_t g_restart_count = 0;
-int32_t g_ack_fd = -1;
+volatile sig_atomic_t g_ack_fd = -1;
 void record(int32_t sig, siginfo_t* info, void* frame) {
     const auto* const context = static_cast<ucontext_t*>(frame);
     if (sig != SIGUSR1 || !context->uc_mcontext.__gregs[REG_PC]) {
@@ -65,15 +66,119 @@ void record_rt(int32_t sig, siginfo_t* info, void*) {
 void count_signal(int32_t) {
     const auto saved = errno;
     g_restart_count = g_restart_count + 1;
-    if (g_ack_fd >= 0) {
+    const auto fd = g_ack_fd;
+    if (fd >= 0) {
         const char marker = 'a';
-        (void)write(g_ack_fd, &marker, 1);
+        (void)write(fd, &marker, 1);
     }
     errno = saved;
 }
 
+// After the gate byte, the parent's only blocking operation is the pipe
+// read under test. Observe the sleep instead of guessing its start time.
+bool wait_for_pipe_reader(pid_t parent) {
+    constexpr size_t MINIOS_LAB_RESTART_PATH_BYTES = 48;
+    constexpr size_t MINIOS_LAB_RESTART_STAT_BYTES = 128;
+    constexpr size_t MINIOS_LAB_RESTART_PROBE_LIMIT = 4096;
+    char path[MINIOS_LAB_RESTART_PATH_BYTES]{};
+    if (!fs_tests::format_pid_subpath(path, sizeof(path), static_cast<uint32_t>(parent), "/stat")) {
+        return false;
+    }
+    for (size_t attempt = 0; attempt < MINIOS_LAB_RESTART_PROBE_LIMIT; ++attempt) {
+        const auto fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        char text[MINIOS_LAB_RESTART_STAT_BYTES]{};
+        const auto count = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        if (count <= 0) {
+            return false;
+        }
+        const auto* const end = strrchr(text, ')');
+        if (end && strncmp(end, ") S ", sizeof(") S ") - 1) == 0) {
+            return true;
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+bool interrupt_pipe_reader(pid_t parent, int32_t commands, int32_t data, bool restart) {
+    constexpr int32_t MINIOS_LAB_RESTART_ACK_TIMEOUT_MS = 2000;
+    char token = 0;
+    if (read(commands, &token, 1) != 1 || token != 'g') {
+        return false;
+    }
+    const auto ep = epoll_create1(0);
+    epoll_event event{};
+    event.events = EPOLLIN;
+    if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, commands, &event)) {
+        return false;
+    }
+    if (!wait_for_pipe_reader(parent) || kill(parent, SIGUSR2)) {
+        return false;
+    }
+    // Keep the data writer open until the signal handler confirms delivery.
+    // On timeout, exit closes it and releases a reader even if the signal was lost.
+    if (epoll_wait(ep, &event, 1, MINIOS_LAB_RESTART_ACK_TIMEOUT_MS) != 1) {
+        return false;
+    }
+    if (read(commands, &token, 1) != 1 || token != 'a') {
+        return false;
+    }
+    return !restart || write(data, "R", 1) == 1;
+}
+
+bool check_interrupted_read(bool restart) {
+    constexpr size_t MINIOS_LAB_RESTART_PIPE_ENDS = 2;
+    struct sigaction action{};
+    action.sa_handler = count_signal;
+    action.sa_flags = restart ? SA_RESTART : 0;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGUSR2, &action, nullptr) != 0) {
+        return false;
+    }
+    g_restart_count = 0;
+    int32_t data[MINIOS_LAB_RESTART_PIPE_ENDS]{};
+    int32_t commands[MINIOS_LAB_RESTART_PIPE_ENDS]{};
+    if (pipe(data) != 0 || pipe(commands) != 0) {
+        return false;
+    }
+    const auto parent = getpid();
+    const auto child = fork();
+    if (child < 0) {
+        return false;
+    }
+    if (!child) {
+        close(data[0]);
+        close(commands[1]);
+        _exit(interrupt_pipe_reader(parent, commands[0], data[1], restart) ? 0 : 1);
+    }
+    close(data[1]);
+    close(commands[0]);
+    g_ack_fd = commands[1];
+    const auto started = write(commands[1], "g", 1) == 1;
+    char byte = 0;
+    const auto count = started ? read(data[0], &byte, 1) : 0;
+    const auto saved_errno = errno;
+    g_ack_fd = -1;
+    close(commands[1]);
+    close(data[0]);
+    int32_t status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+        return false;
+    }
+    if (WEXITSTATUS(status) || g_restart_count != 1) {
+        return false;
+    }
+    if (restart) {
+        return count == 1 && byte == 'R';
+    }
+    return count == -1 && saved_errno == EINTR;
+}
+
 int32_t realtime() {
-    constexpr int32_t MINIOS_LAB_RESTART_SPIN_COUNT = 100000;
     const auto first_signal = static_cast<int32_t>(SIGRTMIN);
     const auto second_signal = static_cast<int32_t>(SIGRTMIN) + 1;
     struct sigaction action{};
@@ -173,114 +278,13 @@ int32_t realtime() {
     if (g_rt_uids[4] != expected_uid) {
         return 21;
     }
-    struct sigaction restart_action{};
-    restart_action.sa_handler = count_signal;
-    restart_action.sa_flags = SA_RESTART;
-    sigemptyset(&restart_action.sa_mask);
-    if (sigaction(SIGUSR2, &restart_action, nullptr) != 0) {
-        return 14;
+    constexpr int32_t MINIOS_LAB_RESTART_READ_ERROR = 22;
+    constexpr int32_t MINIOS_LAB_RESTART_INTERRUPT_ERROR = 23;
+    if (!check_interrupted_read(true)) {
+        return MINIOS_LAB_RESTART_READ_ERROR;
     }
-    int32_t data[2];
-    int32_t gate[2];
-    if (pipe(data) != 0 || pipe(gate) != 0) {
-        return 15;
-    }
-    const auto child = fork();
-    if (child < 0) {
-        return 16;
-    }
-    if (!child) {
-        close(data[0]);
-        close(gate[1]);
-        char byte = 0;
-        if (read(gate[0], &byte, 1) != 1) {
-            _exit(1);
-        }
-        for (int32_t spin = 0; spin < MINIOS_LAB_RESTART_SPIN_COUNT; ++spin) {
-            sched_yield();
-        }
-        kill(getppid(), SIGUSR2);
-        write(data[1], "R", 1);
-        _exit(0);
-    }
-    close(data[1]);
-    close(gate[0]);
-    if (write(gate[1], "g", 1) != 1) {
-        return 17;
-    }
-    close(gate[1]);
-    char byte = 0;
-    const auto count = read(data[0], &byte, 1);
-    int32_t status = 0;
-    if (waitpid(child, &status, 0) != child) {
-        return 18;
-    }
-    close(data[0]);
-    if (count != 1 || byte != 'R') {
-        return 19;
-    }
-    if (g_restart_count != 1) {
-        return 19;
-    }
-    action.sa_handler = count_signal;
-    action.sa_flags = 0;
-    if (sigaction(SIGUSR2, &action, nullptr) != 0) {
-        return 20;
-    }
-    g_restart_count = 0;
-    int32_t data2[2];
-    int32_t gate2[2];
-    int32_t ack[2];
-    if (pipe(data2) != 0 || pipe(gate2) != 0) {
-        return 21;
-    }
-    if (pipe(ack) != 0) {
-        return 21;
-    }
-    g_ack_fd = ack[1];
-    const auto child2 = fork();
-    if (child2 < 0) {
-        return 22;
-    }
-    if (!child2) {
-        close(data2[0]);
-        close(gate2[1]);
-        close(ack[1]);
-        char token = 0;
-        if (read(gate2[0], &token, 1) != 1) {
-            _exit(1);
-        }
-        for (int32_t spin = 0; spin < MINIOS_LAB_RESTART_SPIN_COUNT; ++spin) {
-            sched_yield();
-        }
-        kill(getppid(), SIGUSR2);
-        char marker = 0;
-        const auto acknowledged = read(ack[0], &marker, 1);
-        _exit(acknowledged == 1 ? 0 : 2);
-    }
-    close(data2[1]);
-    close(gate2[0]);
-    close(ack[0]);
-    if (write(gate2[1], "g", 1) != 1) {
-        return 23;
-    }
-    close(gate2[1]);
-    byte = 0;
-    const auto interrupted = read(data2[0], &byte, 1);
-    const auto saved_errno = errno;
-    int32_t status2 = 0;
-    if (waitpid(child2, &status2, 0) != child2) {
-        g_ack_fd = -1;
-        return 24;
-    }
-    close(data2[0]);
-    close(ack[1]);
-    g_ack_fd = -1;
-    if (interrupted != -1 || saved_errno != EINTR) {
-        return 25;
-    }
-    if (g_restart_count != 1) {
-        return 25;
+    if (!check_interrupted_read(false)) {
+        return MINIOS_LAB_RESTART_INTERRUPT_ERROR;
     }
     return report("realtime-ok\n");
 }

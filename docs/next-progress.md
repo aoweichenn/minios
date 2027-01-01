@@ -41,6 +41,10 @@
 | 可观测性三种模式与长期轮次检查 | 追加 trace 模式：`OFF` 不计数、`COUNT` 只累计命中、`FULL` 执行 BPF 并在 64 项有界环形缓冲记录，超过容量累计丢失数；提供重置、计数查询和记录复制；Linux 增加 32 轮 fork/exec/wait 资源回收用例；保留既有 WAL 故障重放和 `test-stress` 重复启动 | `kernel/src/tests/bpf.cpp` 的 `trace modes` 检查输出 `[observe] trace modes ...: PASS`；`linux-lab/process.cpp` 的 `recycle` 用例；`make -s -j6 test-all MEM=128M` 与 `make -s -j6 test-linux` 通过 |
 | 多核与资源隔离分项证据 | 保留 [服务、存储与进程实验](services-storage-process.md) 的 1/4/8 核 `test-scale` 吞吐/查找/调度让出数据，以及 cgroup 内存/CPU 配额自检和私有挂载隔离；本轮增加 `tail` 预请求分位与套接字固定内存样本，使任务等待和每连接成本可与吞吐量分项报告 | `make -s -j6 test-scale SCALE_ROUNDS=5`、`make -s -j6 test-stress STRESS_ROUNDS=5 MEM=128M`、`make -s -j6 test-all MEM=128M`；`[container] private mounts and kernel memory charges: PASS` |
 
+### 阻塞读与实时信号
+
+`linux-lab/process.cpp` 的 `realtime` 在管道握手后通过 `/proc/<pid>/stat` 确认读者进入睡眠，再发送 `SIGUSR2`。信号处理器通过同一条命令管道确认送达，写端在收到确认前保留数据管道，不会提前用数据或 EOF 唤醒读者。确认等待有 2 秒上限。每次分别验证 `SA_RESTART` 读到指定字节和无重启时的 `EINTR`，信号处理器均只运行一次。参考 Linux 曾在此用例超时，未能稳定复现原始超时；修改后在 1、4、8 核参考来宾各连续执行 32 次全部通过，`make test-linux` 的 43 项对照也通过。
+
 ### 中断压力和阈值通知
 
 `irq.pressure` 只输出一行 `full avg10=… avg60=… avg300=… total=…`。`trap.cpp` 在非空闲任务的最外层中断入口和处理结束时读时钟，按任务所属组向祖先累计软件中断、定时器和外部中断耗时。计算不含中断返回后的抢占等待。`check_pressure_switch` 用固定样本核对禁用本组时祖先仍计数；`userns` 在限流进程运行后核对实际中断增量、根组总量和开关前后的目录项。参考 Linux 未启用 PSI，这部分走 MiniOS 专属分支。
@@ -102,4 +106,4 @@ make -s -j6 check-format check-constants check-flow check-layers check-headers c
 make -s tidy LLVM_BIN=/opt/llvm-23/bin
 ```
 
-一次记录的 `make -s -j6 test-all MEM=128M` 结果为 84 个宿主测试（含 `scripts/test_ipv6_peer.py` 的路由器与普通主机邻居应答标志、`scripts/test_crypto.py` 的 SHA-384/512、HMAC 与 AES-128/192/256-CBC 已知答案及离线 peer 算法向量）、125 项串口检查和全部阶段自检通过；其中 8 MiB 实验输出 `virtual=2048 data=3 tables=1/5/5`，trace 512 次事件的一次采样为 `off/count/full ticks=194/1684/752`（不同启动会有波动，测试只要求记录数/丢失数正确，不把计时当门槛）。`make -s -j6 test-linux` 在同一轮验证 Linux 与 MiniOS 1/4/8 核的 43 个案例全部一致，包含 `xattr-ok`、`filecaps-ok`、`procinfo-ok`（含 maps/limits/fd/seccomp/coredump）、`securebits-ok`、`userns-ok`、`sysvipc-ok`、`timestamps-ok`、`compile-ok`、`tty-ok`、`ipv6-ok`（含外部 NDP/DNS/UDP/TCP、扩展首部与分片重组、RA/SLAAC、默认路由和 RA 生命周期老化）、`recycle-ok` 和 `sqlite-ok`。`test-scale`、`test-stress`、`test-cold` 和 `test-sqlite-fault` 可按 [limits.md](limits.md) 和 [services-storage-process.md](services-storage-process.md) 复测。SQLite、TinyCC 和 Linux 测试材料只通过准备脚本写入用户缓存，不把外部二进制纳入仓库。
+一次记录的 `make -s -j6 test-all MEM=128M` 结果为 84 个宿主测试（含 `scripts/test_ipv6_peer.py` 的路由器与普通主机邻居应答标志、`scripts/test_crypto.py` 的 SHA-384/512、HMAC 与 AES-128/192/256-CBC 已知答案及离线 peer 算法向量）、125 项串口检查和全部阶段自检通过；其中 8 MiB 实验输出 `virtual=2048 data=3 tables=1/5/5`，trace 512 次事件的一次采样为 `off/count/full ticks=216/614/666`（不同启动会有波动，测试只要求记录数/丢失数正确，不把计时当门槛）。`make -s -j6 test-linux` 在同一轮验证 Linux 与 MiniOS 1/4/8 核的 43 个案例全部一致，包含 `xattr-ok`、`filecaps-ok`、`procinfo-ok`（含 maps/limits/fd/seccomp/coredump）、`securebits-ok`、`userns-ok`、`sysvipc-ok`、`timestamps-ok`、`compile-ok`、`tty-ok`、`ipv6-ok`（含外部 NDP/DNS/UDP/TCP、扩展首部与分片重组、RA/SLAAC、默认路由和 RA 生命周期老化）、`recycle-ok` 和 `sqlite-ok`。`test-scale`、`test-stress`、`test-cold` 和 `test-sqlite-fault` 可按 [limits.md](limits.md) 和 [services-storage-process.md](services-storage-process.md) 复测。SQLite、TinyCC 和 Linux 测试材料只通过准备脚本写入用户缓存，不把外部二进制纳入仓库。

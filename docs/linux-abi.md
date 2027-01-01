@@ -56,7 +56,7 @@ make -s -j6 test-linux
 | `/musl routes` | `routes-ok` | 0 | 256 个已绑定的端口，8 个进程各自收发和核对 1,024 个报文 |
 | `/musl rename` | `rename-ok` | 0 | 拒绝覆盖、替换后旧名字消失、已打开文件仍指向原对象 |
 | `/musl signals` | `signals-ok` | 0 | 备用栈、屏蔽与恢复、定向投递、同步取信号、epoll_pwait 中断和 SIGPIPE |
-| `/musl realtime` | `realtime-ok` | 0 | 实时信号逐条排队、FIFO `siginfo`（`si_code`/`si_pid`/`si_uid`/`si_value`）、`rt_sigqueueinfo`/`rt_tgsigqueueinfo` 和 `SA_RESTART` |
+| `/musl realtime` | `realtime-ok` | 0 | 实时信号逐条排队、FIFO `siginfo`（`si_code`/`si_pid`/`si_uid`/`si_value`）、`rt_sigqueueinfo`/`rt_tgsigqueueinfo`，确认读者阻塞后对照 `SA_RESTART` 重启与 `EINTR` |
 | `/musl jobs` | `jobs-ok` | 0 | 会话、进程组、停止、继续和终止状态 |
 | `/musl orphan` | `orphan-ok` | 0 | 失去父进程后托管、挂断和继续暂停的作业、忽略 SIGCHLD 后自动回收；`PR_SET/GET_CHILD_SUBREAPER` 非零设置、获取与非法指针 `EFAULT`、fork 不继承、中间父进程退出后最近祖先 subreaper 收养并可通过 `getppid`/`waitpid` 观察孙进程退出 |
 | `/musl execleader` | `exec-ok` | 0 | 组长执行新程序，其他线程退出 |

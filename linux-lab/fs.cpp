@@ -33660,6 +33660,53 @@ bool cgroup_pids_events_match(const char* child, const char* parent, const char*
     return cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PARENT_PIDS_EVENTS_LOCAL, parent_local);
 }
 
+bool cgroup_pids_redelegate() {
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_DISABLE[] = "-pids\n";
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_ENABLE[] = "+pids\n";
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_DENY[] = "0\n";
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_UNLIMITED[] = "max\n";
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_MEMBER[] = "1\n";
+    constexpr char MINIOS_LAB_FS_PIDS_DELEGATE_NO_EVENTS[] = "max 0\n";
+    const auto* const control = MINIOS_LAB_FS_CGROUP_PARENT_ROOT_SUBTREE_CONTROL;
+    const auto* const limit = MINIOS_LAB_FS_CGROUP_PIDS_GROUP_MAX;
+    if (!write_text_to_path(limit, MINIOS_LAB_FS_PIDS_DELEGATE_DENY)) {
+        return false;
+    }
+    const auto old = open(limit, O_RDWR);
+    if (old < 0) {
+        return false;
+    }
+    const auto disabled =
+        write_text_to_path(control, MINIOS_LAB_FS_PIDS_DELEGATE_DISABLE) && cgroup_path_missing(limit);
+    const auto enabled = disabled && write_text_to_path(control, MINIOS_LAB_FS_PIDS_DELEGATE_ENABLE);
+    char byte = 0;
+    const auto stale_read = read(old, &byte, 1) == -1 && errno == ENODEV;
+    const auto stale_write =
+        write(old, MINIOS_LAB_FS_PIDS_DELEGATE_DENY, sizeof(MINIOS_LAB_FS_PIDS_DELEGATE_DENY) - 1) == -1 &&
+        errno == ENODEV;
+    (void)close(old);
+    if (!enabled || !(stale_read && stale_write)) {
+        return false;
+    }
+    if (!cgroup_file_matches(limit, MINIOS_LAB_FS_PIDS_DELEGATE_UNLIMITED) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_CURRENT, MINIOS_LAB_FS_PIDS_DELEGATE_MEMBER)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_PEAK, MINIOS_LAB_FS_PIDS_DELEGATE_MEMBER) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PARENT_PIDS_CURRENT, MINIOS_LAB_FS_PIDS_DELEGATE_MEMBER)) {
+        return false;
+    }
+    if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_EVENTS, MINIOS_LAB_FS_PIDS_DELEGATE_NO_EVENTS) ||
+        !cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PIDS_GROUP_EVENTS_LOCAL, MINIOS_LAB_FS_PIDS_DELEGATE_NO_EVENTS)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        _exit(0);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
 bool cgroup_pids_undelegated_fork() {
     if (mkdir(MINIOS_LAB_FS_CGROUP_PIDS_LEAF, 0755) != 0) {
         return false;
@@ -37790,7 +37837,7 @@ int32_t cgroup_mount_child() {
     if (!cgroup_file_matches(MINIOS_LAB_FS_CGROUP_PARENT_PIDS_PEAK, "1\n")) {
         return 86;
     }
-    if (!cgroup_pids_event_checks()) {
+    if (!cgroup_pids_event_checks() || !cgroup_pids_redelegate()) {
         return 88;
     }
     if (!write_pid_to_cgroup_file(MINIOS_LAB_FS_CGROUP_ROOT_PROCS, static_cast<uint32_t>(getpid()))) {

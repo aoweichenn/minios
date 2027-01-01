@@ -1576,7 +1576,7 @@ bool pids_try_charge_hierarchy_locked(Cgroup* group) {
     // A subtree with no pids delegation uses the closest controller above it.
     auto* requester = group;
     while (requester && requester != &g_root_cgroup) {
-        if (cgroup_available_controllers(requester) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
+        if (requester->pids_delegated()) {
             break;
         }
         requester = requester->parent;
@@ -2494,6 +2494,19 @@ void change_cpu_delegation_locked(Cgroup& child, bool enabled) {
     child.cpu_epoch.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
 }
 
+void change_pids_delegation_locked(Cgroup& child, bool enabled) {
+    if (child.pids_delegated() == enabled) {
+        return;
+    }
+    child.pids_max_set = false;
+    child.pids_max = 0;
+    child.pids_peak = child.pids_current;
+    child.pids_events = 0;
+    child.pids_events_local = 0;
+    child.pids_fork_failures = 0;
+    child.pids_epoch.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
+}
+
 i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_EBUSY_CODE = -16;
     constexpr i64 MINIOS_PROC_CONTAINER_CGROUP_ENOTFOUND_CODE = -2;
@@ -2559,12 +2572,19 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
         sync::IrqLockGuard guard(group->lock);
         group->subtree_controls = (current | to_enable) & ~to_disable;
     }
-    if ((to_enable | to_disable) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
-        const auto enabled = (to_enable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) != 0;
+    constexpr auto MINIOS_PROC_CONTAINER_TASK_CONTROLLERS =
+        MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT | MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT;
+    const auto changed = (to_enable | to_disable) & MINIOS_PROC_CONTAINER_TASK_CONTROLLERS;
+    if (changed) {
         for (auto* link = group->children.next; link != &group->children; link = link->next) {
             auto& child = *lib::container_of(link, &Cgroup::child_link);
             sync::IrqLockGuard guard(child.lock);
-            change_cpu_delegation_locked(child, enabled);
+            if (changed & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) {
+                change_cpu_delegation_locked(child, (to_enable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) != 0);
+            }
+            if (changed & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) {
+                change_pids_delegation_locked(child, (to_enable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) != 0);
+            }
         }
     }
     if ((to_enable | to_disable) & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT) {
@@ -2802,6 +2822,12 @@ void cgroup_set_hierarchy_limit(Cgroup& group, bool depth, u32 limit) {
 }
 
 namespace {
+void init_task_controllers_locked(Cgroup& child, Cgroup& parent) {
+    const auto controls = cgroup_subtree_controls_locked(&parent);
+    child.cpu_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) ? 1 : 0);
+    child.pids_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_PIDS_BIT) ? 1 : 0);
+}
+
 bool hierarchy_allows_child_locked(Cgroup* parent) {
     usize level = 0;
     for (auto* group = parent; group; group = group->parent) {
@@ -2839,8 +2865,7 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks) 
             return nullptr;
         }
         cg->memory_parent = &g_root_cgroup;
-        const auto controls = cgroup_subtree_controls_locked(&g_root_cgroup);
-        cg->cpu_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) ? 1 : 0);
+        init_task_controllers_locked(*cg, g_root_cgroup);
         g_root_cgroup.children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
@@ -2885,8 +2910,7 @@ Cgroup* cgroup_create_child(Cgroup* parent, const char* name, bool* limited) {
         }
         get_cgroup(parent);
         cg->memory_parent = parent;
-        const auto controls = cgroup_subtree_controls_locked(parent);
-        cg->cpu_epoch.store((controls & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPU_BIT) ? 1 : 0);
+        init_task_controllers_locked(*cg, *parent);
         parent->children.push_back(&cg->child_link);
         g_cgroups[g_num_cgroups++] = cg.get();
         get_cgroup(cg.get());
@@ -2921,6 +2945,7 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
             // still apply to every outstanding dirty page.
             child->io_limiter.configure({});
             change_cpu_delegation_locked(*child, false);
+            change_pids_delegation_locked(*child, false);
         }
         had_hierarchy_ref = child->hierarchy_ref;
         refresh = !child->cpuset_cpus.empty() || !child->cpuset.exclusive.empty();

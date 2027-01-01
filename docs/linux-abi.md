@@ -147,6 +147,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 向 `cgroup.procs` 写入存活工作线程的 TID 时，组长及其余存活线程一并迁移。`cgroup.threads` 仅迁移对应线程，仍要求源和目标在同一资源域。指定已退出的 TID 返回 `ESRCH`。启用 `nsdelegate` 后，整组迁移中任一存活成员位于写者的 cgroup 命名空间根之外时返回 `ENOENT`，所有成员保留原归属。
 
+### `pids` 重新委派（待验证）
+
+撤销 `pids` 后五个控制器文件消失，旧描述符读写返回 `ENODEV`。重新委派时，`pids.max` 恢复为 `max`，`pids.current` 和 `pids.peak` 从子树当前线程数开始，`pids.events` 和 `pids.events.local` 从零开始。只有 `pids.max` 可写。
+
 ### `cpu.stat` 运行时间（待验证）
 
 未委派 `cpu` 的组仍能读取 `cpu.stat` 的三项基本时间，`cpu.stat.local` 为空。父组写 `+cpu` 后出现带宽字段和控制文件。撤销后原控制文件描述符读写返回 `ENODEV`，再次委派会创建新的控制文件；两份统计文件均为只读，生命周期跟随组。

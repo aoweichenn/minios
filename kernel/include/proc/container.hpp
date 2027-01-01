@@ -430,6 +430,10 @@ struct Cgroup {
     lib::Atomic<bool> cpu_idle_request{false};
     u64 cpu_uclamp_min_percent = 0;
     u64 cpu_uclamp_max_percent = MINIOS_PROC_CONTAINER_CGROUP_CPU_UCLAMP_PERCENT_SCALE;
+    // Same generation convention as cpu_epoch. pids_current tracks the
+    // subtree even while the controller is absent, for re-delegation and PSI.
+    lib::Atomic<u64> pids_epoch{1};
+    [[nodiscard]] bool pids_delegated() const { return (this->pids_epoch.load() & 1) != 0; }
     bool pids_max_set = false;
     u64 pids_max = 0;
     u64 pids_current = 0;

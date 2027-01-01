@@ -307,9 +307,27 @@ struct OverlayCreateOptions {
     usize data_lower_start = MINIOS_FS_OVERLAY_LOWER_LIMIT;
 };
 
+// Zero totals mean that this backend has no corresponding fixed quota.
+struct FilesystemUsage {
+    u64 block_bytes = 0;
+    u64 blocks = 0;
+    u64 free_blocks = 0;
+    u64 files = 0;
+    u64 free_files = 0;
+};
+
+struct FilesystemStats {
+    u32 magic = 0;
+    u64 id = 0;
+    u64 mount_flags = 0;
+    FilesystemUsage usage{};
+};
+
 // Layer 4: Superblock (represents a mounted filesystem instance)
 struct Superblock {
     char fs_type[24]{};
+    u32 magic = 0;
+    lib::Atomic<u64> filesystem_id{0};    // Assigned once, shared across bind mounts and namespace copies.
     u32 device_minor = 1;                 // Linux stat reports major zero for virtual devices.
     const char* mount_options = nullptr;  // Immutable static text for mountinfo, without a leading comma.
     // 挂载该文件系统的用户命名空间；空指针表示初始用户命名空间。
@@ -318,7 +336,7 @@ struct Superblock {
     bool mount_release = false;      // 最后一个挂载引用消失时回收独立挂载的文件树。
     bool lookup_revalidate = false;  // 动态视图（如 procfs）每次路径解析都重新查询 inode。
     lib::Atomic<u32> mount_refs{0};
-    u64 mount_flags = 0;
+    lib::Atomic<u64> mount_flags{0};   // Remount may publish from a different mount namespace.
     lib::Atomic<u32> active_users{0};  // 打开文件、映射与路径查找持有的外部 inode 引用。
     lib::Atomic<bool> release_queued{false};
     lib::ListHead release_link{};
@@ -335,6 +353,9 @@ struct Superblock {
     const lib::Atomic<u64>* external_version = nullptr;
     const ExportOps* export_ops = nullptr;
     [[nodiscard]] u64 lookup_version() const;
+    // Optional backend counters. Called with a pinned superblock, without
+    // mount or inode locks. No allocation, user memory access or I/O.
+    bool (*read_usage)(const Superblock&, FilesystemUsage&) = nullptr;
     // Whole-filesystem sync also commits delayed metadata on other inodes.
     bool (*sync_fs)(Superblock* sb, bool whole_filesystem) = nullptr;
     // 页缓存锁保护：超级块最新写回错误序号及是否已由上层直接同步观察。
@@ -687,6 +708,10 @@ void pin_mount_root(Dentry* dentry);
 void unpin_mount_root(Dentry* dentry);
 void superblock_retain_user(Superblock* sb);
 void superblock_release_user(Superblock* sb);
+// Caller holds a live inode reference, including after lazy unmount.
+// Returns a value snapshot or a backend error. No allocation or I/O;
+// O(overlay depth + block groups), may take the MiniFS metadata lock.
+[[nodiscard]] FileError filesystem_stats(const Inode& inode, FilesystemStats& out);
 [[nodiscard]] bool mount_readonly(const Inode& inode);
 [[nodiscard]] bool mount_noexec(const Inode& inode);
 [[nodiscard]] bool mount_nosuid(const Inode& inode);

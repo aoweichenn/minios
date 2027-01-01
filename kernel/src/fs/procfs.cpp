@@ -3812,6 +3812,8 @@ Superblock* create_procfs() {
         return nullptr;
     }
     memcpy(sb->fs_type, "procfs", sizeof("procfs"));
+    constexpr u32 MINIOS_FS_PROCFS_SUPER_MAGIC = 0x9fa0;
+    sb->magic = MINIOS_FS_PROCFS_SUPER_MAGIC;
     sb->lookup_revalidate = true;
     lib::ScopedOwner<Inode> meminfo(make_proc_file(sb.get(), 100, ProcEntryKind::MINIOS_FS_PROCFS_MEM_INFO_KIND));
     if (!meminfo) {

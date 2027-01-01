@@ -10,11 +10,14 @@ public:
     UserPath(const UserPath&) = delete;
     UserPath& operator=(const UserPath&) = delete;
     ~UserPath() { delete[] this->data_; }
-    bool load(vaddr_t source) {
+    bool load(vaddr_t source, bool* truncated = nullptr) {
         if (!this->data_) {
+            if (truncated) {
+                *truncated = false;
+            }
             return false;
         }
-        return copy_str_from_user(this->data_, source, abi::MINIOS_ABI_FILE_PATH_BYTES);
+        return copy_str_from_user(this->data_, source, abi::MINIOS_ABI_FILE_PATH_BYTES, truncated);
     }
     const char* data() const { return this->data_; }
 

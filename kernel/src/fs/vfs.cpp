@@ -1317,7 +1317,7 @@ void inode_touch_read(Inode* inode) {
     if (!inode) {
         return;
     }
-    const auto flags = inode->sb ? inode->sb->mount_flags : 0;
+    const auto flags = inode->sb ? inode->sb->mount_flags.load() : 0;
     if (flags & MINIOS_FS_MOUNT_NOATIME_FLAG) {
         return;
     }
@@ -2741,20 +2741,90 @@ void superblock_release_user(Superblock* sb) {
     }
 }
 
+namespace {
+// Reserve the low 32 bits of the ID space for anonymous pseudo-filesystems.
+constexpr u64 MINIOS_FS_STATFS_FIRST_ID = static_cast<u64>(UINT32_MAX) + 1;
+lib::Atomic<u64> g_next_filesystem_id{MINIOS_FS_STATFS_FIRST_ID};
+
+u64 filesystem_id(Superblock& sb) {
+    auto id = sb.filesystem_id.load();
+    if (!id) {
+        const auto fresh = g_next_filesystem_id.fetch_add(1);
+        if (sb.filesystem_id.compare_exchange_strong(id, fresh)) {
+            return fresh;
+        }
+    }
+    return id;
+}
+
+u32 anonymous_magic(InodeType type) {
+    constexpr u32 MINIOS_FS_STATFS_PIPE_MAGIC = 0x50495045;
+    constexpr u32 MINIOS_FS_STATFS_SOCKET_MAGIC = 0x534f434b;
+    constexpr u32 MINIOS_FS_STATFS_PIDFD_MAGIC = 0x50494446;
+    constexpr u32 MINIOS_FS_STATFS_ANONYMOUS_MAGIC = 0x09041934;
+    switch (type) {
+        case InodeType::MINIOS_FS_INODE_PIPE_TYPE: {
+            return MINIOS_FS_STATFS_PIPE_MAGIC;
+        }
+        case InodeType::MINIOS_FS_INODE_SOCKET_TYPE: {
+            return MINIOS_FS_STATFS_SOCKET_MAGIC;
+        }
+        case InodeType::MINIOS_FS_INODE_PIDFD_TYPE: {
+            return MINIOS_FS_STATFS_PIDFD_MAGIC;
+        }
+        default: {
+            return MINIOS_FS_STATFS_ANONYMOUS_MAGIC;
+        }
+    }
+}
+}  // namespace
+
+FileError filesystem_stats(const Inode& inode, FilesystemStats& out) {
+    using enum FileError;
+    out = {};
+    out.usage.block_bytes = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+    auto* const sb = inode.sb;
+    if (!sb) {
+        if (!inode.anonymous) {
+            return MINIOS_FS_ERROR_NO_DEVICE_CODE;
+        }
+        out.magic = anonymous_magic(inode.type);
+        out.id = out.magic;
+        out.mount_flags = MINIOS_FS_MOUNT_STRICTATIME_FLAG;
+        return MINIOS_FS_ERROR_NONE_CODE;
+    }
+    if (!sb->magic) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    out.magic = sb->magic;
+    out.id = filesystem_id(*sb);
+    out.mount_flags = sb->mount_flags.load();
+    // Each overlay root holds its upper directory open. The immutable
+    // chain leads to the filesystem that will accept new allocations.
+    const auto* storage = sb;
+    while (storage->upper) {
+        storage = storage->upper;
+    }
+    if (storage->read_usage && !storage->read_usage(*storage, out.usage)) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 bool mount_readonly(const Inode& inode) {
-    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
+    return inode.sb && (inode.sb->mount_flags.load() & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
 }
 
 bool mount_noexec(const Inode& inode) {
-    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOEXEC_FLAG) != 0;
+    return inode.sb && (inode.sb->mount_flags.load() & MINIOS_FS_MOUNT_NOEXEC_FLAG) != 0;
 }
 
 bool mount_nosuid(const Inode& inode) {
-    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOSUID_FLAG) != 0;
+    return inode.sb && (inode.sb->mount_flags.load() & MINIOS_FS_MOUNT_NOSUID_FLAG) != 0;
 }
 
 bool mount_nosymfollow(const Inode& inode) {
-    return inode.sb && (inode.sb->mount_flags & MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG) != 0;
+    return inode.sb && (inode.sb->mount_flags.load() & MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG) != 0;
 }
 
 namespace {
@@ -4010,7 +4080,7 @@ FileError remount_mount(const char* target, const char* fs_type, u64 flags, cons
         }
     }
     if (sb) {
-        sb->mount_flags = stored_flags;
+        sb->mount_flags.store(stored_flags);
     }
     return MINIOS_FS_ERROR_NONE_CODE;
 }
@@ -4083,7 +4153,7 @@ FileError mount_attach_superblock(PathText& target_path, DentryRef& mp, Superblo
         release_private_tree(sb);
         return result;
     }
-    sb->mount_flags = stored_flags;
+    sb->mount_flags.store(stored_flags);
     mark_mount_root(sb->root);
     sb->root->parent = mp->parent;
     bool added = false;
@@ -5623,7 +5693,7 @@ usize list_namespace_mounts(const proc::MountNamespace* ns, char* buf, usize cap
                 parent_id = j + 1;
             }
         }
-        const auto readonly = (entry.sb->mount_flags & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
+        const auto readonly = (entry.sb->mount_flags.load() & MINIOS_FS_MOUNT_READONLY_FLAG) != 0;
         const auto* const options = readonly ? "ro" : "rw";
         const auto written = lib::ksnprintf(buf + pos, cap - pos, "%lu %lu 0:1 %s %s %s - %s none %s", i + 1, parent_id,
                                             entry.fs_root, entry.path, options, entry.sb->fs_type, options);

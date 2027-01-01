@@ -849,11 +849,25 @@ void test_flush_failures(u64 block, u8* before, u8* after, u8* scratch) {
     }
 }
 
+void check_disk_usage(const Inode& mount) {
+    MiniFsStats disk{};
+    KASSERT(get_minifs_stats(disk), "MiniFS usage source");
+    FilesystemStats stats{};
+    KASSERT(filesystem_stats(mount, stats) == FileError::MINIOS_FS_ERROR_NONE_CODE, "MiniFS filesystem statistics");
+    KASSERT(stats.id && stats.magic == minifs::MINIOS_FS_MINIFS_SUPER_MAGIC, "MiniFS superblock identity");
+    KASSERT(stats.usage.block_bytes == drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES, "MiniFS block size");
+    KASSERT(stats.usage.blocks == disk.total_blocks && stats.usage.free_blocks == disk.free_blocks,
+            "MiniFS disk space");
+    KASSERT(stats.usage.files == disk.total_inodes && stats.usage.free_files == disk.free_inodes,
+            "MiniFS inode totals");
+}
+
 void test_live_recovery(u64 block, u8* before, u8* after, u8* scratch) {
     constexpr u32 MINIOS_TEST_WAL_COMMIT_WRITE = 3;
     constexpr u32 MINIOS_TEST_WAL_TOTAL_WRITES = 6;
     TestFile mounted(open("/mnt"));
     KASSERT(mounted, "WAL mount handle");
+    check_disk_usage(*mounted->inode);
     for (u32 failed_write = 1; failed_write <= MINIOS_TEST_WAL_TOTAL_WRITES; ++failed_write) {
         const auto seeded = drivers::virtio_blk::write_block(block, before);
         KASSERT(seeded, "WAL seed");

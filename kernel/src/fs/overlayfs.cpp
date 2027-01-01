@@ -3354,6 +3354,8 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
     }
     inode->ino = map_overlay_inode(config.get(), upper->ino, 0, InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE);
     memcpy(sb->fs_type, "overlayfs", sizeof("overlayfs"));
+    constexpr u32 MINIOS_FS_OVERLAY_SUPER_MAGIC = 0x794c7630;
+    sb->magic = MINIOS_FS_OVERLAY_SUPER_MAGIC;
     memcpy(root->name, "overlay", sizeof("overlay"));
     root->inode.store(inode);
     root->init_lists();

@@ -14,6 +14,7 @@
 namespace fs {
 namespace {
 constexpr u32 MINIOS_FS_NSFS_DEVICE_MINOR = 2;
+constexpr u32 MINIOS_FS_NSFS_SUPER_MAGIC = 0x6e736673;
 constexpr u32 MINIOS_FS_NSFS_FILE_MODE = 0444;
 constexpr i64 MINIOS_FS_NSFS_ESRCH_CODE = -3;
 constexpr usize MINIOS_FS_NSFS_LINK_BYTES = 32;
@@ -27,8 +28,9 @@ constexpr char MINIOS_FS_NSFS_LABEL_NETWORK[] = "net";
 constexpr char MINIOS_FS_NSFS_LABEL_TIME[] = "time";
 constexpr char MINIOS_FS_NSFS_LABEL_CGROUP[] = "cgroup";
 constinit Superblock g_nsfs{.fs_type = "nsfs",
+                            .magic = MINIOS_FS_NSFS_SUPER_MAGIC,
                             .device_minor = MINIOS_FS_NSFS_DEVICE_MINOR,
-                            .mount_flags = MINIOS_FS_MOUNT_READONLY_FLAG};
+                            .mount_flags = lib::Atomic<u64>{MINIOS_FS_MOUNT_READONLY_FLAG}};
 
 // One inode owns one selection, including when a descriptor is reopened
 // through /proc/<pid>/fd. No task pointer survives the registry walk.

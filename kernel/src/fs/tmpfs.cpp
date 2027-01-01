@@ -76,6 +76,26 @@ struct TmpfsSuperData {
     TmpfsMpolPolicy mpol_policy = TmpfsMpolPolicy::MINIOS_FS_TMPFS_MPOL_DEFAULT;
 };
 
+constexpr u32 MINIOS_FS_TMPFS_SUPER_MAGIC = 0x01021994;
+constexpr u32 MINIOS_FS_RAMFS_SUPER_MAGIC = 0x858458f6;
+constexpr u32 MINIOS_FS_HUGETLBFS_SUPER_MAGIC = 0x958458f6;
+
+bool tmpfs_usage(const Superblock& sb, FilesystemUsage& usage) {
+    const auto& data = *static_cast<const TmpfsSuperData*>(sb.fs_priv);
+    if (sb.magic == MINIOS_FS_HUGETLBFS_SUPER_MAGIC) {
+        usage.block_bytes = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES;
+    }
+    // A concurrent over-quota charge can be visible until it rolls back.
+    // Clamp at zero instead of reporting a wrapped free count.
+    const auto pages = data.pages_used.load();
+    const auto files = data.inodes_used.load();
+    usage.blocks = data.max_pages;
+    usage.free_blocks = pages < data.max_pages ? data.max_pages - pages : 0;
+    usage.files = data.max_inodes;
+    usage.free_files = files < data.max_inodes ? data.max_inodes - files : 0;
+    return true;
+}
+
 lib::Atomic<u64> g_tmpfs_huge_active_blocks{0};
 lib::Atomic<u64> g_tmpfs_huge_total_allocations{0};
 lib::Atomic<u64> g_tmpfs_huge_fallback_allocations{0};
@@ -1297,6 +1317,13 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
         super_data->mpol_policy = config->mpol_policy;
     }
     memcpy(sb->fs_type, fs_type, fs_type_bytes);
+    constexpr char MINIOS_FS_TMPFS_RAMFS_TYPE[] = "ramfs";
+    sb->magic =
+        !strcmp(fs_type, MINIOS_FS_TMPFS_RAMFS_TYPE) ? MINIOS_FS_RAMFS_SUPER_MAGIC : MINIOS_FS_TMPFS_SUPER_MAGIC;
+    if (!strcmp(fs_type, detail::MINIOS_FS_HUGETLB_MOUNT_TYPE)) {
+        sb->magic = MINIOS_FS_HUGETLBFS_SUPER_MAGIC;
+    }
+    sb->read_usage = tmpfs_usage;
     sb->mount_release = true;
     sb->fs_priv = super_data;
     sb->destroy_fs_priv = destroy_tmpfs_super_data;

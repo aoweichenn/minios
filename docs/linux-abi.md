@@ -217,6 +217,10 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 RV64 系统调用号 267。普通文件或目录均可指定目标，文件偏移不变；无效编号返回 `EBADF`。普通 overlay 同步上层文件系统，`volatile` 跳过写回并持续报告挂载后出现的上层 `EIO`。上层 `syncfs` 首次观察未确认的错误时返回 `EIO`，随后新打开的描述符从已确认的位置开始。此前独立打开的文件仍分别报告该错误，dup 和 fork 共享同一游标。`fsync` 与 `fdatasync` 只消费文件自身的写回错误。
 
+### 文件系统统计（待验证）
+
+RV64 `statfs(43)` 跟随最终符号链接，`fstatfs(44)` 查询描述符实际持有的文件系统。两者返回 120 字节，含 64 位文件系统标识、255 字节文件名上限和四个清零的保留字。`f_frsize` 等于 `f_bsize`，`f_bavail` 等于 `f_bfree`。`f_flags` 设置 `ST_VALID`，映射只读、nosuid、nodev、noexec、同步、noatime、nodiratime、relatime 和 nosymfollow。空路径返回 `ENOENT`，4096 字节内无终止符返回 `ENAMETOOLONG`，无效描述符返回 `EBADF`，用户地址无效返回 `EFAULT`。
+
 ### 文件写回的组统计（待验证）
 
 MiniFS 缓存页在每轮首次写脏时记录所属组。即使写入者已经退出，其他组调用 `fsync` 或后台线程回收该页产生的块传输仍计入原组和祖先的 `io.stat`。写回完成后再次写脏重新确定归属。`io.max` 对后台写回按页检查后续预算，`io.weight` 和 `io.latency` 作用于原组获得委派的调度层级。刷盘本身不增加 `wios`。直接 I/O 仍按提交线程计费。

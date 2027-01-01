@@ -80,7 +80,10 @@ struct UserWord {
 // 仅复制当前可写的页。持地址空间锁验证并复制，映射改变返回 false，绝不处理缺页或阻塞。
 [[nodiscard]] bool copy_to_present_user(vaddr_t dst, const void* src, usize len);
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);
-bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len);
+// Copies at most max_len bytes including NUL. A false result with truncated
+// set distinguishes an unterminated string from a user memory fault.
+// Borrows both buffers; may fault in pages. Does not retain any user pointer.
+bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len, bool* truncated = nullptr);
 
 // Invoked by trap_dispatch() on EXC_ECALL_U
 void dispatch(arch::trap::TrapFrame* tf);

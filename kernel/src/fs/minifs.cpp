@@ -2324,6 +2324,19 @@ static Superblock* mount_minifs(bool format_if_needed) {
         return nullptr;
     }
     g_vfs_sb->sync_fs = mini_sync;
+    g_vfs_sb->magic = minifs::MINIOS_FS_MINIFS_SUPER_MAGIC;
+    g_vfs_sb->read_usage = [](const Superblock&, FilesystemUsage& usage) {
+        MiniFsStats stats{};
+        if (!get_minifs_stats(stats)) {
+            return false;
+        }
+        usage.block_bytes = drivers::virtio_blk::MINIOS_DRIVERS_VIRTIO_BLOCK_BYTES;
+        usage.blocks = stats.total_blocks;
+        usage.free_blocks = stats.free_blocks;
+        usage.files = stats.total_inodes;
+        usage.free_files = stats.free_inodes;
+        return true;
+    };
     constexpr char MINIOS_FS_MINIFS_DRIVER_NAME[] = "minifs";
     // 包含结尾的 NUL，保证整个名称可直接读取。
     memcpy(g_vfs_sb->fs_type, MINIOS_FS_MINIFS_DRIVER_NAME, sizeof(MINIOS_FS_MINIFS_DRIVER_NAME));

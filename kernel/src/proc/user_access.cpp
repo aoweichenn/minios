@@ -168,7 +168,10 @@ bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len) {
     });
 }
 
-bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len) {
+bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len, bool* truncated) {
+    if (truncated) {
+        *truncated = false;
+    }
     if (max_len == 0) {
         return false;
     }
@@ -199,6 +202,9 @@ bool copy_str_from_user(char* dst_kernel, vaddr_t src_user, usize max_len) {
         offset += chunk;
     }
     dst_kernel[max_len - 1] = '\0';
+    if (truncated) {
+        *truncated = true;
+    }
     return false;
 }
 

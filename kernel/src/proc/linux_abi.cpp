@@ -46,6 +46,8 @@ using syscall::copy_to_user;
 constexpr u64 MINIOS_PROC_LINUX_SETXATTR_NUMBER = 5;
 constexpr u64 MINIOS_PROC_LINUX_UMOUNT2_NUMBER = 39;
 constexpr u64 MINIOS_PROC_LINUX_MOUNT_NUMBER = 40;
+constexpr u64 MINIOS_PROC_LINUX_STATFS_NUMBER = 43;
+constexpr u64 MINIOS_PROC_LINUX_FSTATFS_NUMBER = 44;
 constexpr u64 MINIOS_PROC_LINUX_LSETXATTR_NUMBER = 6;
 constexpr u64 MINIOS_PROC_LINUX_FSETXATTR_NUMBER = 7;
 constexpr u64 MINIOS_PROC_LINUX_GETXATTR_NUMBER = 8;
@@ -732,7 +734,7 @@ i64 current_directory(const sched::Task& task, const char*& out) {
     return 0;
 }
 
-i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out) {
+i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out, bool require_name = false) {
     if (!out.data()) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
@@ -740,9 +742,13 @@ i64 resolve_path(sched::Task& task, i32 dirfd, vaddr_t address, FullPath& out) {
     if (!path.data()) {
         return MINIOS_PROC_LINUX_ENOMEM_CODE;
     }
-    const auto loaded = path.load(address);
+    bool truncated = false;
+    const auto loaded = path.load(address, &truncated);
     if (!loaded) {
-        return MINIOS_PROC_LINUX_EFAULT_CODE;
+        return truncated ? MINIOS_PROC_LINUX_ENAMETOOLONG_CODE : MINIOS_PROC_LINUX_EFAULT_CODE;
+    }
+    if (require_name && !path.data()[0]) {
+        return MINIOS_PROC_LINUX_ENOENT_CODE;
     }
     if (path.data()[0] == '/') {
         if (!paths::absolute("/", path.data(), out.data(), abi::MINIOS_ABI_FILE_PATH_BYTES)) {
@@ -1756,6 +1762,80 @@ void fill_statx_attributes(Statx& data, const fs::Inode& inode) {
     }
     data.attributes |= MINIOS_PROC_LINUX_STATX_ATTR_VERITY;
     data.attributes_mask |= MINIOS_PROC_LINUX_STATX_ATTR_VERITY;
+}
+
+constexpr usize MINIOS_PROC_LINUX_STATFS_SPARE_WORDS = 4;
+constexpr usize MINIOS_PROC_LINUX_STATFS_RESULT_BYTES = 120;
+constexpr usize MINIOS_PROC_LINUX_STATFS_FLAGS_OFFSET = 80;
+struct Statfs {
+    u64 type;
+    u64 block_bytes;
+    u64 blocks;
+    u64 free_blocks;
+    u64 available_blocks;
+    u64 files;
+    u64 free_files;
+    u64 id;  // RV64 little-endian pair of 32-bit fsid words.
+    u64 name_limit;
+    u64 fragment_bytes;
+    u64 flags;
+    u64 spare[MINIOS_PROC_LINUX_STATFS_SPARE_WORDS];
+};
+static_assert(sizeof(Statfs) == MINIOS_PROC_LINUX_STATFS_RESULT_BYTES);
+static_assert(offsetof(Statfs, flags) == MINIOS_PROC_LINUX_STATFS_FLAGS_OFFSET);
+
+u64 statfs_flags(u64 mount_flags) {
+    constexpr u64 MINIOS_PROC_LINUX_STATFS_VALID = 0x20;
+    constexpr u64 MINIOS_PROC_LINUX_STATFS_RELATIME = 0x1000;
+    constexpr u64 MINIOS_PROC_LINUX_STATFS_NOSYMFOLLOW = 0x2000;
+    constexpr u64 MINIOS_PROC_LINUX_STATFS_DIRECT_FLAGS =
+        fs::MINIOS_FS_MOUNT_READONLY_FLAG | fs::MINIOS_FS_MOUNT_NOSUID_FLAG | fs::MINIOS_FS_MOUNT_NODEV_FLAG |
+        fs::MINIOS_FS_MOUNT_NOEXEC_FLAG | fs::MINIOS_FS_MOUNT_SYNCHRONOUS_FLAG | fs::MINIOS_FS_MOUNT_NOATIME_FLAG |
+        fs::MINIOS_FS_MOUNT_NODIRATIME_FLAG;
+    auto flags = MINIOS_PROC_LINUX_STATFS_VALID | (mount_flags & MINIOS_PROC_LINUX_STATFS_DIRECT_FLAGS);
+    if (!(mount_flags & (fs::MINIOS_FS_MOUNT_STRICTATIME_FLAG | fs::MINIOS_FS_MOUNT_NOATIME_FLAG))) {
+        flags |= MINIOS_PROC_LINUX_STATFS_RELATIME;
+    }
+    if (mount_flags & fs::MINIOS_FS_MOUNT_NOSYMFOLLOW_FLAG) {
+        flags |= MINIOS_PROC_LINUX_STATFS_NOSYMFOLLOW;
+    }
+    return flags;
+}
+
+i64 describe_filesystem(const fs::Inode* inode, vaddr_t destination) {
+    if (!inode) {
+        return MINIOS_PROC_LINUX_EBADF_CODE;
+    }
+    fs::FilesystemStats stats{};
+    const auto error = fs::filesystem_stats(*inode, stats);
+    if (error != fs::FileError::MINIOS_FS_ERROR_NONE_CODE) {
+        return static_cast<i64>(error);
+    }
+    const auto& usage = stats.usage;
+    const Statfs result{.type = stats.magic,
+                        .block_bytes = usage.block_bytes,
+                        .blocks = usage.blocks,
+                        .free_blocks = usage.free_blocks,
+                        .available_blocks = usage.free_blocks,
+                        .files = usage.files,
+                        .free_files = usage.free_files,
+                        .id = stats.id,
+                        .name_limit = abi::MINIOS_ABI_FILE_NAME_LIMIT,
+                        .fragment_bytes = usage.block_bytes,
+                        .flags = statfs_flags(stats.mount_flags),
+                        .spare = {}};
+    return copy_to_user(destination, &result, sizeof(result)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
+}
+
+i64 statfs_call(sched::Task& task, vaddr_t source, vaddr_t destination) {
+    FullPath path;
+    const auto resolved = resolve_path(task, static_cast<i32>(MINIOS_PROC_LINUX_AT_FDCWD), source, path, true);
+    if (resolved) {
+        return resolved;
+    }
+    fs::FileError error{};
+    lib::ScopedOwner<fs::Inode, fs::inode_put_ref> inode(fs::lookup_inode(path.get(), &error, true));
+    return inode ? describe_filesystem(inode.get(), destination) : static_cast<i64>(error);
 }
 
 i64 stat_at(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t stat_address, u64 flags) {
@@ -5708,6 +5788,13 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_STATX_NUMBER: {
             return statx_at(*task, static_cast<i32>(a), b, c, d, e);
+        }
+        case MINIOS_PROC_LINUX_STATFS_NUMBER: {
+            return statfs_call(*task, a, b);
+        }
+        case MINIOS_PROC_LINUX_FSTATFS_NUMBER: {
+            const auto file = detail::lookup(static_cast<u32>(a));
+            return describe_filesystem(file ? file->inode : nullptr, b);
         }
         case MINIOS_PROC_LINUX_FSTAT_NUMBER: {
             const auto file = detail::lookup(a);

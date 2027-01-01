@@ -703,6 +703,8 @@ Superblock* create_cowfs() {
         return nullptr;
     }
     memcpy(sb->fs_type, "cowfs", sizeof("cowfs"));
+    constexpr u32 MINIOS_FS_COWFS_SUPER_MAGIC = 0x434f5746;
+    sb->magic = MINIOS_FS_COWFS_SUPER_MAGIC;
     init_root->generation = 1;
     init_root->refcount = 1;
     g_sb_slots[0] = init_root.release();

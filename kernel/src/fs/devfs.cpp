@@ -1377,6 +1377,8 @@ Superblock* create_devfs() {
         return nullptr;
     }
     memcpy(sb->fs_type, "devfs", sizeof("devfs"));
+    constexpr u32 MINIOS_FS_DEVFS_SUPER_MAGIC = 0x1373;
+    sb->magic = MINIOS_FS_DEVFS_SUPER_MAGIC;
     lib::ScopedOwner<Inode> root(make_dev_inode(sb.get(), MINIOS_FS_TTY_DEV_ROOT_INO,
                                                 InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE,
                                                 &MINIOS_FS_TTY_ROOT_INODE_OPS, nullptr, MINIOS_FS_TTY_MODE_0755));

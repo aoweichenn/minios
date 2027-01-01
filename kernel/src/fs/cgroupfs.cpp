@@ -3700,6 +3700,8 @@ Superblock* create_cgroupfs(proc::Cgroup* root, proc::userns::UserNamespace* own
     }
     inode->ino = 1;
     memcpy(sb->fs_type, "cgroup2", sizeof("cgroup2"));
+    constexpr u32 MINIOS_FS_CGROUPFS_SUPER_MAGIC = 0x63677270;
+    sb->magic = MINIOS_FS_CGROUPFS_SUPER_MAGIC;
     sb->mount_release = true;
     sb->external_version = proc::container::cgroup_hierarchy_version();
     if (owner) {

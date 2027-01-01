@@ -4,6 +4,12 @@
 
 ## 已开发，待统一验证
 
+### 消息队列按序号复制
+
+对照 Linux 6.12 的 `ipc/msg.c` 和 `ipc/msgutil.c`，实现 `msgrcv(MSG_COPY | IPC_NOWAIT)`。按从零开始的序号复制消息，保持队列顺序、消息数、字节数、最后接收者和接收时间。普通接收对负类型取不超过给定幅度的最小类型，覆盖 RV64 最小有符号值。
+
+`userns` 在独立 IPC 命名空间覆盖重复类型、零长度、非法标志、负序号、越界、短缓冲、错误地址、读权限和复制后正常消费。参考 Linux 未配置 `CONFIG_CHECKPOINT_RESTORE` 时只允许合法复制返回 `ENOSYS`，MiniOS 必须执行复制检查。仍为 43 项 ABI，待统一验证。
+
 ### 回收与缺页事件
 
 `memory.stat` 的 `pgscan` 和 `pgsteal` 已接入文件缓存及匿名帧的实际回收，分别列出 `direct`、`kswapd`、`proactive`。同步增加成功缺页、主缺页、透明大页缺页及换入换出事件。事件沿计费链累计，`memory_localevents` 只影响原有的事件文件。

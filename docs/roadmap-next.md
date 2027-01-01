@@ -38,6 +38,8 @@
 
 进程权限已接入 [MDWE](next-progress.md#禁止映射新增执行权限)，并按 Linux 能力编号区分 [System V IPC 与网络管理权限](next-progress.md#system-v-ipc-权限与网络管理权限)，待统一验证。
 
+[System V 消息队列按序号复制](next-progress.md#消息队列按序号复制)已支持 `MSG_COPY`，并补齐普通接收的负类型选择，待统一验证。
+
 `capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。

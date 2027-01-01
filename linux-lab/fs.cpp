@@ -23532,6 +23532,97 @@ constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_OWNER_WRITE = 0200;
 constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_GROUP_READ = 0040;
 constexpr auto MINIOS_LAB_FS_IPC_PERMISSION_OTHER_READ = 0004;
 constexpr key_t MINIOS_LAB_FS_IPC_PERMISSION_KEY = 0x49504332;
+constexpr auto MINIOS_LAB_FS_IPC_COPY_FLAG = 040000;
+constexpr auto MINIOS_LAB_FS_IPC_COPY_NOWAIT = MINIOS_LAB_FS_IPC_COPY_FLAG | IPC_NOWAIT;
+constexpr auto MINIOS_LAB_FS_IPC_EXCEPT_FLAG = 020000;
+constexpr auto MINIOS_LAB_FS_IPC_NOERROR_FLAG = 010000;
+
+bool ipc_copy_messages(decltype(STDIN_FILENO) queue) {
+    constexpr auto MINIOS_LAB_FS_IPC_COPY_LAST_INDEX = 2;
+    constexpr auto MINIOS_LAB_FS_IPC_COPY_MISSING_INDEX = 3;
+    constexpr auto MINIOS_LAB_FS_IPC_COPY_SMALL_BYTES = 1;
+    const auto flags = MINIOS_LAB_FS_IPC_COPY_NOWAIT;
+    LabIpcMessage out{};
+    const auto size = sizeof(out.text);
+    if (msgrcv(queue, &out, size, 0, MINIOS_LAB_FS_IPC_COPY_FLAG) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (msgrcv(queue, &out, size, 1, flags | MINIOS_LAB_FS_IPC_EXCEPT_FLAG) != -1 || errno != EINVAL) {
+        return false;
+    }
+    msqid_ds before{};
+    if (msgctl(queue, IPC_STAT, &before)) {
+        return false;
+    }
+    const auto received = msgrcv(queue, &out, size, 1, flags);
+    if (received < 0 && errno == ENOSYS) {
+        // Linux builds without CONFIG_CHECKPOINT_RESTORE have no MSG_COPY.
+        return !running_minios();
+    }
+    constexpr auto MINIOS_LAB_FS_IPC_COPY_LENGTH = sizeof(MINIOS_LAB_FS_IPC_REPLY_TEXT) - 1;
+    if (received != static_cast<ssize_t>(MINIOS_LAB_FS_IPC_COPY_LENGTH) || out.type != MINIOS_LAB_FS_IPC_REPLY_TYPE) {
+        return false;
+    }
+    if (memcmp(out.text, MINIOS_LAB_FS_IPC_REPLY_TEXT, MINIOS_LAB_FS_IPC_COPY_LENGTH)) {
+        return false;
+    }
+    if (msgrcv(queue, &out, 0, MINIOS_LAB_FS_IPC_COPY_LAST_INDEX, flags) || out.type != MINIOS_LAB_FS_IPC_CHILD_TYPE) {
+        return false;
+    }
+    if (msgrcv(queue, &out, size, MINIOS_LAB_FS_IPC_COPY_MISSING_INDEX, flags) != -1 || errno != ENOMSG) {
+        return false;
+    }
+    if (msgrcv(queue, &out, size, -1, flags) != -1 || errno != ENOMSG) {
+        return false;
+    }
+    if (msgrcv(queue, &out, MINIOS_LAB_FS_IPC_COPY_SMALL_BYTES, 0, flags) != -1 || errno != E2BIG) {
+        return false;
+    }
+    const auto truncated = flags | MINIOS_LAB_FS_IPC_NOERROR_FLAG;
+    if (msgrcv(queue, &out, MINIOS_LAB_FS_IPC_COPY_SMALL_BYTES, 0, truncated) != -1 || errno != EINVAL) {
+        return false;
+    }
+    if (syscall(SYS_msgrcv, queue, nullptr, size, 0, flags) != -1 || errno != EFAULT) {
+        return false;
+    }
+    msqid_ds after{};
+    if (msgctl(queue, IPC_STAT, &after)) {
+        return false;
+    }
+    const auto counts = before.msg_cbytes == after.msg_cbytes && before.msg_qnum == after.msg_qnum;
+    const auto receiver = before.msg_lrpid == after.msg_lrpid && before.msg_rtime == after.msg_rtime;
+    return counts && receiver;
+}
+
+bool ipc_message_selection(decltype(STDIN_FILENO) queue) {
+    LabIpcMessage first{MINIOS_LAB_FS_IPC_CHILD_TYPE, {}};
+    LabIpcMessage second{MINIOS_LAB_FS_IPC_REPLY_TYPE, {}};
+    constexpr auto MINIOS_LAB_FS_IPC_FIRST_LENGTH = sizeof(MINIOS_LAB_FS_IPC_CHILD_TEXT) - 1;
+    constexpr auto MINIOS_LAB_FS_IPC_SECOND_LENGTH = sizeof(MINIOS_LAB_FS_IPC_REPLY_TEXT) - 1;
+    memcpy(first.text, MINIOS_LAB_FS_IPC_CHILD_TEXT, MINIOS_LAB_FS_IPC_FIRST_LENGTH);
+    memcpy(second.text, MINIOS_LAB_FS_IPC_REPLY_TEXT, MINIOS_LAB_FS_IPC_SECOND_LENGTH);
+    if (msgsnd(queue, &first, MINIOS_LAB_FS_IPC_FIRST_LENGTH, IPC_NOWAIT) ||
+        msgsnd(queue, &second, MINIOS_LAB_FS_IPC_SECOND_LENGTH, IPC_NOWAIT)) {
+        return false;
+    }
+    if (msgsnd(queue, &first, 0, IPC_NOWAIT) || !ipc_copy_messages(queue)) {
+        return false;
+    }
+    LabIpcMessage out{};
+    const auto except = IPC_NOWAIT | MINIOS_LAB_FS_IPC_EXCEPT_FLAG;
+    const auto lowest = msgrcv(queue, &out, sizeof(out.text), INT64_MIN, except);
+    if (lowest != static_cast<ssize_t>(MINIOS_LAB_FS_IPC_SECOND_LENGTH) || out.type != second.type) {
+        return false;
+    }
+    const auto head = msgrcv(queue, &out, sizeof(out.text), 0, except);
+    if (head != static_cast<ssize_t>(MINIOS_LAB_FS_IPC_FIRST_LENGTH) || out.type != first.type) {
+        return false;
+    }
+    if (msgrcv(queue, &out, sizeof(out.text), first.type, except) != -1 || errno != ENOMSG) {
+        return false;
+    }
+    return !msgrcv(queue, &out, 0, 0, IPC_NOWAIT) && out.type == first.type;
+}
 
 // Only used in a fresh IPC namespace. Mode zero requires CAP_IPC_OWNER
 // even for IPC_STAT by the creator. IPC_RMID checks ownership separately.
@@ -23563,6 +23654,12 @@ bool ipc_permission_checks() {
     }
     if (msgctl(msg, IPC_STAT, &queue_status) != -1 || errno != EACCES) {
         return false;
+    }
+    if (running_minios()) {
+        LabIpcMessage copy{};
+        if (msgrcv(msg, &copy, sizeof(copy.text), 0, MINIOS_LAB_FS_IPC_COPY_NOWAIT) != -1 || errno != EACCES) {
+            return false;
+        }
     }
     if (semctl(sem, 0, IPC_STAT, &sem_status) != -1 || errno != EACCES) {
         return false;
@@ -23682,6 +23779,10 @@ int32_t ipc_namespace_child() {
     LabIpcMessage message{};
     if (msgrcv(queue, &message, sizeof(message.text), 0, IPC_NOWAIT) != -1 || errno != ENOMSG) {
         return 17;
+    }
+    if (!ipc_message_selection(queue)) {
+        constexpr auto MINIOS_LAB_FS_IPC_SELECTION_ERROR = 53;
+        return MINIOS_LAB_FS_IPC_SELECTION_ERROR;
     }
     message.type = MINIOS_LAB_FS_IPC_CHILD_TYPE;
     const auto child_length = strlen(MINIOS_LAB_FS_IPC_CHILD_TEXT);

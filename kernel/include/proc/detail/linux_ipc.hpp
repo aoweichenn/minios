@@ -29,6 +29,10 @@ struct IpcAccess {
 
 [[nodiscard]] i64 ipc_msgget(sched::Task& task, i32 key, i32 flags);
 [[nodiscard]] i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 flags);
+// Ordinary receives may wait and consume the selected message before copying
+// to userspace. MSG_COPY requires IPC_NOWAIT, addresses a zero-based ordinal
+// and leaves the queue unchanged on success or error. Bounded stack snapshot;
+// no user memory access under the namespace lock.
 [[nodiscard]] i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 type, i32 flags);
 [[nodiscard]] i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer);
 [[nodiscard]] i64 ipc_semget(sched::Task& task, i32 key, i32 count, i32 flags);

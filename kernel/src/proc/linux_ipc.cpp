@@ -28,6 +28,7 @@ constexpr i32 MINIOS_PROC_LINUX_IPC_EXCL_FLAG = 02000;
 constexpr i32 MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG = 04000;
 constexpr i32 MINIOS_PROC_LINUX_IPC_NOERROR_FLAG = 010000;
 constexpr i32 MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG = 020000;
+constexpr i32 MINIOS_PROC_LINUX_IPC_COPY_FLAG = 040000;
 constexpr i32 MINIOS_PROC_LINUX_IPC_RMID_COMMAND = 0;
 constexpr i32 MINIOS_PROC_LINUX_IPC_SET_COMMAND = 1;
 constexpr i32 MINIOS_PROC_LINUX_IPC_STAT_COMMAND = 2;
@@ -196,8 +197,18 @@ IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const 
 }
 
 bool selected_message(const IpcMessageQueue& queue, i64 type, i32 flags, usize& index) {
+    if (flags & MINIOS_PROC_LINUX_IPC_COPY_FLAG) {
+        if (type < 0 || static_cast<u64>(type) >= queue.count) {
+            return false;
+        }
+        index = static_cast<usize>(type);
+        return true;
+    }
     bool found = false;
     i64 best_type = 0;
+    // All message types are positive, so the magnitude of INT64_MIN
+    // includes every possible type without negating the signed minimum.
+    const auto ceiling = type == INT64_MIN ? INT64_MAX : -type;
     const auto except = (flags & MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG) != 0;
     for (usize i = 0; i < queue.count; ++i) {
         const auto& message = queue.messages[i];
@@ -213,10 +224,7 @@ bool selected_message(const IpcMessageQueue& queue, i64 type, i32 flags, usize& 
             }
             continue;
         }
-        if (except) {
-            continue;
-        }
-        if (message.type > -type) {
+        if (message.type > ceiling) {
             continue;
         }
         if (!found || message.type < best_type) {
@@ -226,6 +234,42 @@ bool selected_message(const IpcMessageQueue& queue, i64 type, i32 flags, usize& 
         }
     }
     return found;
+}
+
+void consume_message_locked(IpcMessageQueue& queue, usize index, u32 receiver) {
+    queue.cbytes -= queue.messages[index].length;
+    for (auto i = index + 1; i < queue.count; ++i) {
+        queue.messages[i - 1] = queue.messages[i];
+    }
+    --queue.count;
+    queue.messages[queue.count] = {};
+    queue.rtime = ipc_seconds();
+    queue.lrpid = receiver;
+}
+
+i64 snapshot_message_locked(const IpcMessage& selected, usize capacity, i32 flags, IpcMessage& received) {
+    if (selected.length > capacity) {
+        if (!(flags & MINIOS_PROC_LINUX_IPC_NOERROR_FLAG)) {
+            return MINIOS_PROC_LINUX_IPC_E2BIG_CODE;
+        }
+        // Linux copy_msg requires room for the complete snapshot.
+        if (flags & MINIOS_PROC_LINUX_IPC_COPY_FLAG) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
+    }
+    received = selected;
+    return static_cast<i64>(selected.length < capacity ? selected.length : capacity);
+}
+
+i64 deliver_message(vaddr_t destination, const IpcMessage& received, usize length) {
+    if (!syscall::copy_to_user(destination, &received.type, MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES)) {
+        return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+    }
+    const auto text = destination + MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES;
+    if (length && !syscall::copy_to_user(text, received.text, length)) {
+        return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+    }
+    return static_cast<i64>(length);
 }
 
 bool has_matching_message_locked(IpcNamespace& ns, i32 msqid, i64 type, i32 flags, i64& return_code) {
@@ -390,20 +434,32 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
         return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
     }
     constexpr i32 MINIOS_PROC_LINUX_IPC_RECV_FLAGS =
-        MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG | MINIOS_PROC_LINUX_IPC_NOERROR_FLAG | MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG;
+        MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG | MINIOS_PROC_LINUX_IPC_NOERROR_FLAG | MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG |
+        MINIOS_PROC_LINUX_IPC_COPY_FLAG;
+    if (msqid < 0 || size > static_cast<usize>(INT64_MAX)) {
+        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    }
     if ((flags & ~MINIOS_PROC_LINUX_IPC_RECV_FLAGS) != 0) {
         return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
     }
-    if ((flags & MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG) != 0 && type <= 0) {
-        return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+    const auto copy = (flags & MINIOS_PROC_LINUX_IPC_COPY_FLAG) != 0;
+    IpcMessage received{};
+    if (copy) {
+        if ((flags & MINIOS_PROC_LINUX_IPC_EXCEPT_FLAG) || !(flags & MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG)) {
+            return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
+        }
+        // Linux prepare_copy reads the destination before looking up the
+        // queue. Reuse the snapshot buffer and cap the probe at MSGMAX.
+        const auto probe = size < sizeof(received.text) ? size : sizeof(received.text);
+        if (probe && !syscall::copy_from_user(received.text, message, probe)) {
+            return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
+        }
     }
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     auto& process = *task.process;
     bool waited = false;
     for (;;) {
-        IpcMessage received{};
-        usize copy_length = 0;
-        bool found = false;
+        auto copy_length = MINIOS_PROC_LINUX_IPC_ENOMSG_CODE;
         {
             sync::IrqLockGuard guard(ns->lock);
             auto* const queue = find_queue_locked(*ns, msqid);
@@ -415,35 +471,18 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
             }
             usize index = 0;
             if (selected_message(*queue, type, flags, index)) {
-                const auto& selected = queue->messages[index];
-                if (selected.length > size && (flags & MINIOS_PROC_LINUX_IPC_NOERROR_FLAG) == 0) {
-                    return MINIOS_PROC_LINUX_IPC_E2BIG_CODE;
+                copy_length = snapshot_message_locked(queue->messages[index], size, flags, received);
+                if (copy_length < 0) {
+                    return copy_length;
                 }
-                received = selected;
-                copy_length = selected.length < size ? selected.length : size;
-                for (usize i = index + 1; i < queue->count; ++i) {
-                    queue->messages[i - 1] = queue->messages[i];
+                if (!copy) {
+                    consume_message_locked(*queue, index, task.group_leader().visible_pid());
+                    ns->waiters.wake_all();
                 }
-                --queue->count;
-                memset(&queue->messages[queue->count], 0, sizeof(queue->messages[queue->count]));
-                queue->cbytes -= received.length;
-                queue->rtime = ipc_seconds();
-                queue->lrpid = task.group_leader().visible_pid();
-                ns->waiters.wake_all();
-                found = true;
             }
         }
-        if (found) {
-            if (!syscall::copy_to_user(message, &received.type, MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES)) {
-                return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
-            }
-            if (copy_length) {
-                if (!syscall::copy_to_user(message + MINIOS_PROC_LINUX_IPC_MESSAGE_HEADER_BYTES, received.text,
-                                           copy_length)) {
-                    return MINIOS_PROC_LINUX_IPC_EFAULT_CODE;
-                }
-            }
-            return static_cast<i64>(copy_length);
+        if (copy_length >= 0) {
+            return deliver_message(message, received, static_cast<usize>(copy_length));
         }
         if ((flags & MINIOS_PROC_LINUX_IPC_NOWAIT_FLAG) != 0) {
             return MINIOS_PROC_LINUX_IPC_ENOMSG_CODE;

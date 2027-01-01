@@ -474,11 +474,11 @@ FdTable* retain_files(sched::Task& task) {
     return leader.fd_table;
 }
 
-FileTable pin_file_table(ProcTarget& query, sched::MemoryLockLimits* memlock = nullptr) {
+FileTable pin_file_table(ProcTarget& query, sched::ProcessLimits* limits = nullptr) {
     FdTable* files = nullptr;
     query.visit([&](sched::Task& task) {
-        if (memlock && task.process) {
-            *memlock = task.process->memory_lock_limits();
+        if (limits && task.process) {
+            *limits = task.process->resource_limits();
         }
         files = retain_files(task);
     });
@@ -750,8 +750,8 @@ usize render_maps(char* tmp, usize capacity, ProcTarget& query) {
 usize render_limits(char* tmp, usize capacity, ProcTarget& query) {
     u64 soft = 0;
     u64 hard = 0;
-    sched::MemoryLockLimits memlock{0, 0};
-    const auto files = pin_file_table(query, &memlock);
+    sched::ProcessLimits limits{{0, 0}, {0, 0}};
+    const auto files = pin_file_table(query, &limits);
     if (files) {
         soft = files->limit();
         hard = FdTable::MINIOS_FS_FD_HARD_LIMIT;
@@ -761,15 +761,24 @@ usize render_limits(char* tmp, usize capacity, ProcTarget& query) {
     constexpr char MINIOS_FS_PROCFS_LIMIT_UNLIMITED[] = "unlimited";
     constexpr char MINIOS_FS_PROCFS_LIMIT_ROWS[] =
         "Limit                     Soft Limit           Hard Limit           Units\n"
+        "Max core file size        %-20s %-20s bytes\n"
         "Max open files            %-20lu %-20lu files\n"
         "Max locked memory         %-20s %-20s bytes\n";
+    const auto format = [&](char* buffer, u64 bytes) -> const char* {
+        if (bytes == UINT64_MAX) {
+            return MINIOS_FS_PROCFS_LIMIT_UNLIMITED;
+        }
+        lib::ksnprintf(buffer, MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES, MINIOS_FS_PROCFS_LIMIT_FORMAT, bytes);
+        return buffer;
+    };
+    char core_soft[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
+    char core_hard[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
     char locked_soft[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
     char locked_hard[MINIOS_FS_PROCFS_LIMIT_TEXT_BYTES]{};
-    lib::ksnprintf(locked_soft, sizeof(locked_soft), MINIOS_FS_PROCFS_LIMIT_FORMAT, memlock.soft_bytes);
-    lib::ksnprintf(locked_hard, sizeof(locked_hard), MINIOS_FS_PROCFS_LIMIT_FORMAT, memlock.hard_bytes);
-    return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_LIMIT_ROWS, soft, hard,
-                          memlock.soft_bytes == UINT64_MAX ? MINIOS_FS_PROCFS_LIMIT_UNLIMITED : locked_soft,
-                          memlock.hard_bytes == UINT64_MAX ? MINIOS_FS_PROCFS_LIMIT_UNLIMITED : locked_hard);
+    return lib::ksnprintf(tmp, capacity, MINIOS_FS_PROCFS_LIMIT_ROWS, format(core_soft, limits.core.soft_bytes),
+                          format(core_hard, limits.core.hard_bytes), soft, hard,
+                          format(locked_soft, limits.memlock.soft_bytes),
+                          format(locked_hard, limits.memlock.hard_bytes));
 }
 
 char task_state_char(sched::TaskState state) {

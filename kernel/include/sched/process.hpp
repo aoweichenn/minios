@@ -186,9 +186,13 @@ private:
 };
 
 constexpr u64 MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES = 8ULL << 20;
-struct MemoryLockLimits {
-    u64 soft_bytes = MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES;
-    u64 hard_bytes = MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES;
+struct ByteLimits {
+    u64 soft_bytes;
+    u64 hard_bytes;
+};
+struct ProcessLimits {
+    ByteLimits memlock{MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES, MINIOS_SCHED_MEMLOCK_DEFAULT_BYTES};
+    ByteLimits core{0, UINT64_MAX};
 };
 
 // 每个 Linux 进程一个对象，线程共享。父子链、进程组、信号和 exec 所有权由任务表锁保护。
@@ -249,13 +253,13 @@ struct Process {
     bool child_subreaper = false;
     lib::Atomic<u64> coredump_filter{MINIOS_PROC_COREDUMP_FILTER_DEFAULT};
     lib::Atomic<u32> active_core_dumps{0};
-    // Readers snapshot the pair together, including fork and procfs. Never
+    // Readers snapshot all pairs together, including fork and procfs. Never
     // hold this lock while copying to user memory or entering IPC.
-    mutable sync::IrqSpinLock memlock_lock{};
-    MemoryLockLimits memlock{};
-    [[nodiscard]] MemoryLockLimits memory_lock_limits() const {
-        sync::IrqLockGuard guard(this->memlock_lock);
-        return this->memlock;
+    mutable sync::IrqSpinLock limits_lock{};
+    ProcessLimits limits{};
+    [[nodiscard]] ProcessLimits resource_limits() const {
+        sync::IrqLockGuard guard(this->limits_lock);
+        return this->limits;
     }
     Task* executing = nullptr;
     lib::Atomic<bool> stopped{false};

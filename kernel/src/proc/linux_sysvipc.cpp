@@ -1330,7 +1330,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
     if (normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND ||
         normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_UNLOCK_COMMAND) {
         const auto locking = normalized == MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCK_COMMAND;
-        const auto limit = task.process->memory_lock_limits().soft_bytes;
+        const auto limit = task.process->resource_limits().memlock.soft_bytes;
         sync::IrqLockGuard guard(ns->lock);
         auto* const segment = find_shm_segment_locked(*ns, shmid);
         if (!segment) {

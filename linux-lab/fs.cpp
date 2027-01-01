@@ -8735,7 +8735,16 @@ bool pass_aux_vector_to_marker() {
     return installed == STDIN_FILENO;
 }
 
+constexpr auto MINIOS_LAB_FS_CORE_LIMIT_BYTES = UINT64_C(65536);
+constexpr auto MINIOS_LAB_FS_CORE_SOFT_BYTES = UINT64_C(8192);
+constexpr rlimit MINIOS_LAB_FS_CORE_EXEC_LIMIT{MINIOS_LAB_FS_CORE_SOFT_BYTES, MINIOS_LAB_FS_CORE_LIMIT_BYTES};
+
 int32_t procmarker() {
+    rlimit inherited{};
+    if (getrlimit(RLIMIT_CORE, &inherited) || memcmp(&inherited, &MINIOS_LAB_FS_CORE_EXEC_LIMIT, sizeof(inherited))) {
+        constexpr auto MINIOS_LAB_FS_CORE_EXEC_ERROR = 33;
+        return MINIOS_LAB_FS_CORE_EXEC_ERROR;
+    }
     if (syscall(SYS_personality, MINIOS_LAB_FS_PERSONALITY_QUERY) != MINIOS_LAB_FS_PERSONALITY_UNAME26) {
         constexpr auto MINIOS_LAB_FS_PERSONALITY_EXEC_ERROR = 32;
         return MINIOS_LAB_FS_PERSONALITY_EXEC_ERROR;
@@ -8889,7 +8898,7 @@ int32_t procinfo_exec_marker() {
             constexpr int32_t MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR = 5;
             _exit(MINIOS_LAB_FS_MDWE_SET_EXEC_ERROR);
         }
-        if (!pass_aux_vector_to_marker()) {
+        if (setrlimit(RLIMIT_CORE, &MINIOS_LAB_FS_CORE_EXEC_LIMIT) || !pass_aux_vector_to_marker()) {
             constexpr auto MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR = 6;
             _exit(MINIOS_LAB_FS_AUXV_EXEC_SETUP_ERROR);
         }
@@ -10174,11 +10183,134 @@ int32_t run_core_socket_scenario(const char* socket_path, const char* pattern, c
     return verified ? 100 + verified : 0;
 }
 
+bool core_limit_policy() {
+    constexpr char MINIOS_LAB_FS_CORE_LIMITS_PATH[] = "/proc/self/limits";
+    constexpr char MINIOS_LAB_FS_CORE_LIMITS_LABEL[] = "Max core file size";
+    constexpr auto MINIOS_LAB_FS_CORE_LIMITS_CAPACITY = 2048;
+    constexpr auto MINIOS_LAB_FS_CORE_LIMITS_ROW_BYTES = 96;
+    constexpr auto MINIOS_LAB_FS_CORE_LIMITS_COUNT = 2U;
+    const rlimit invalid{1, 0};
+    if (setrlimit(RLIMIT_CORE, &invalid) != -1 || errno != EINVAL) {
+        return false;
+    }
+    auto change = MINIOS_LAB_FS_CORE_EXEC_LIMIT;
+    if (syscall(SYS_prlimit64, 0, RLIMIT_CORE, &change, &change) ||
+        (change.rlim_cur != RLIM_INFINITY || change.rlim_max != RLIM_INFINITY)) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_CORE_LIMITS_CAPACITY]{};
+    char row[MINIOS_LAB_FS_CORE_LIMITS_ROW_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    decltype(LabCloneArgs::flags) values[MINIOS_LAB_FS_CORE_LIMITS_COUNT]{};
+    if (!read_status_text(MINIOS_LAB_FS_CORE_LIMITS_PATH, text, sizeof(text), length) ||
+        !status_line(text, MINIOS_LAB_FS_CORE_LIMITS_LABEL, row, sizeof(row))) {
+        return false;
+    }
+    if (!parse_leading_numbers(row, values, MINIOS_LAB_FS_CORE_LIMITS_COUNT) ||
+        (values[0] != MINIOS_LAB_FS_CORE_SOFT_BYTES || values[1] != MINIOS_LAB_FS_CORE_LIMIT_BYTES)) {
+        return false;
+    }
+    const auto nested = fork();
+    if (!nested) {
+        rlimit inherited{};
+        if (getrlimit(RLIMIT_CORE, &inherited) ||
+            memcmp(&inherited, &MINIOS_LAB_FS_CORE_EXEC_LIMIT, sizeof(inherited))) {
+            _exit(1);
+        }
+        if (!set_effective_capabilities(0)) {
+            _exit(1);
+        }
+        _exit(setrlimit(RLIMIT_CORE, &change) == -1 && errno == EPERM ? 0 : 1);
+    }
+    if (nested < 0 || !waited_child_ok(nested)) {
+        return false;
+    }
+    const rlimit zero{0, MINIOS_LAB_FS_CORE_LIMIT_BYTES};
+    if (syscall(SYS_prlimit64, 0, RLIMIT_CORE, &zero, 1) != -1 || errno != EFAULT) {
+        return false;
+    }
+    return !getrlimit(RLIMIT_CORE, &change) && !change.rlim_cur;
+}
+
+bool bounded_core_file(const char* path) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat meta{};
+    LabCoreElfHeader header{};
+    const auto loaded = !fstat(fd, &meta) && read_file_at(fd, 0, &header, sizeof(header));
+    if (!loaded || header.type != MINIOS_LAB_FS_ELF_ET_CORE) {
+        close(fd);
+        return false;
+    }
+    auto valid = header.phnum != 0;
+    if (running_minios()) {
+        const auto length = static_cast<decltype(header.phoff)>(meta.st_size);
+        valid = valid && length <= MINIOS_LAB_FS_CORE_SOFT_BYTES;
+        for (auto i = 0U; valid && i < header.phnum; ++i) {
+            LabCorePhdr phdr{};
+            valid = read_file_at(fd, header.phoff + i * sizeof(phdr), &phdr, sizeof(phdr));
+            valid = valid && (phdr.offset <= length && phdr.filesz <= length - phdr.offset);
+        }
+    }
+    close(fd);
+    return valid;
+}
+
+bool core_limit_signal(bool enabled) {
+    constexpr char MINIOS_LAB_FS_CORE_LIMIT_PATTERN[] = "/tmp/abi/bounded-core.%c\n";
+    constexpr char MINIOS_LAB_FS_CORE_LIMIT_FILE[] = "/tmp/abi/bounded-core.8192";
+    constexpr char MINIOS_LAB_FS_CORE_ZERO_FILE[] = "/tmp/abi/bounded-core.0";
+    const auto* const path = enabled ? MINIOS_LAB_FS_CORE_LIMIT_FILE : MINIOS_LAB_FS_CORE_ZERO_FILE;
+    (void)unlink(path);
+    if (!write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_LIMIT_PATTERN)) {
+        return false;
+    }
+    const auto child = fork();
+    if (!child) {
+        auto limit = MINIOS_LAB_FS_CORE_EXEC_LIMIT;
+        if (!enabled) {
+            limit.rlim_cur = 0;
+        }
+        if (setrlimit(RLIMIT_CORE, &limit)) {
+            _exit(1);
+        }
+        raise(SIGABRT);
+        _exit(1);
+    }
+    if (child < 0) {
+        return false;
+    }
+    siginfo_t event{};
+    const auto observed = syscall(SYS_waitid, P_PID, child, &event, WEXITED, nullptr);
+    const auto cause = enabled ? CLD_DUMPED : CLD_KILLED;
+    const auto notified = !observed && (event.si_code == cause && event.si_status == SIGABRT);
+    struct stat meta{};
+    const auto stored = enabled ? bounded_core_file(path) : stat(path, &meta) == -1 && errno == ENOENT;
+    (void)unlink(path);
+    return notified && stored;
+}
+
+bool core_limit_checks() {
+    const auto child = fork();
+    if (!child) {
+        _exit(core_limit_policy() ? 0 : 1);
+    }
+    if (child < 0 || !waited_child_ok(child)) {
+        return false;
+    }
+    return core_limit_signal(false) && core_limit_signal(true);
+}
+
 int32_t procinfo_coredump() {
     rlimit core_limit{};
     core_limit.rlim_cur = RLIM_INFINITY;
     core_limit.rlim_max = RLIM_INFINITY;
-    (void)setrlimit(RLIMIT_CORE, &core_limit);
+    if (setrlimit(RLIMIT_CORE, &core_limit)) {
+        constexpr auto MINIOS_LAB_FS_CORE_UNLIMITED_ERROR = 153;
+        return MINIOS_LAB_FS_CORE_UNLIMITED_ERROR;
+    }
     char original_pattern[256]{};
     size_t original_pattern_length = 0;
     if (!read_status_text(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern, sizeof(original_pattern),
@@ -10212,6 +10344,12 @@ int32_t procinfo_coredump() {
                           uses_pid_readback_length) ||
         strcmp(uses_pid_readback, "0\n") != 0) {
         return 6;
+    }
+    if (!core_limit_checks() || !write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, MINIOS_LAB_FS_CORE_PATTERN_LINE)) {
+        constexpr auto MINIOS_LAB_FS_CORE_BUDGET_ERROR = 154;
+        (void)write_text_to_path(MINIOS_LAB_FS_CORE_PATTERN_PATH, original_pattern);
+        (void)write_text_to_path(MINIOS_LAB_FS_CORE_USES_PID_PATH, original_uses_pid);
+        return MINIOS_LAB_FS_CORE_BUDGET_ERROR;
     }
     unlink(MINIOS_LAB_FS_CORE_NT_FILE_PATH);
     const auto mapping_file = open(MINIOS_LAB_FS_CORE_NT_FILE_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -10449,6 +10587,10 @@ int32_t procinfo_coredump() {
                 } else {
                     if (!child) {
                         close(pipe_fds[0]);
+                        const rlimit disabled{0, RLIM_INFINITY};
+                        if (setrlimit(RLIMIT_CORE, &disabled)) {
+                            _exit(1);
+                        }
                         procinfo_coredump_child(pipe_fds[1], 0, 0, 0, 0);
                     }
                     close(pipe_fds[1]);
@@ -10625,6 +10767,10 @@ int32_t procinfo_coredump() {
 }
 
 int32_t corehelper(int32_t argc, char** argv) {
+    rlimit limit{};
+    if (getrlimit(RLIMIT_CORE, &limit) || (limit.rlim_cur != 1 || limit.rlim_max != 1)) {
+        return 1;
+    }
     if (argc < MINIOS_LAB_FS_CORE_PIPE_ARG_COUNT) {
         return 1;
     }

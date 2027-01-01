@@ -430,6 +430,7 @@ constexpr u64 MINIOS_PROC_LINUX_MSYNC_ASYNC_FLAG = 1;
 constexpr u64 MINIOS_PROC_LINUX_MSYNC_INVALIDATE_FLAG = 2;
 constexpr i64 MINIOS_PROC_LINUX_ENODEV_CODE = -19;
 
+constexpr u64 MINIOS_PROC_LINUX_CORE_RESOURCE = 4;
 constexpr u64 MINIOS_PROC_LINUX_NOFILE_RESOURCE = 7;
 constexpr u64 MINIOS_PROC_LINUX_MEMLOCK_RESOURCE = 8;
 constexpr u64 MINIOS_PROC_LINUX_OPEN_MASK = MINIOS_PROC_LINUX_ACCESS_MASK | fs::MINIOS_FS_OPEN_CREATE_MASK |
@@ -3278,7 +3279,7 @@ i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::Clone
     if ((flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0) {
         const auto can_setfcap = (cred.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
         namespaces.user_ns = userns::create(cred.user_ns, cred.euid, cred.egid, can_setfcap,
-                                            task.process->memory_lock_limits().soft_bytes);
+                                            task.process->resource_limits().memlock.soft_bytes);
         if (!namespaces.user_ns) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
@@ -4515,7 +4516,7 @@ i64 waitid_call(i32 which, i32 id, vaddr_t dst, u64 options, vaddr_t usage) {
 
 // Linux commits a valid change before reporting a fault in the old-limit
 // output. Copy the request first so aliased input and output are safe.
-i64 update_memlock(sched::Task& task, vaddr_t input, vaddr_t output) {
+i64 update_byte_limit(sched::Task& task, u64 resource, vaddr_t input, vaddr_t output) {
     auto& process = *task.process;
     Limit requested{};
     if (input && !copy_from_user(&requested, input, sizeof(requested))) {
@@ -4526,14 +4527,15 @@ i64 update_memlock(sched::Task& task, vaddr_t input, vaddr_t output) {
     }
     Limit old{};
     {
-        sync::IrqLockGuard guard(process.memlock_lock);
-        old = {process.memlock.soft_bytes, process.memlock.hard_bytes};
+        sync::IrqLockGuard guard(process.limits_lock);
+        auto& pair = resource == MINIOS_PROC_LINUX_CORE_RESOURCE ? process.limits.core : process.limits.memlock;
+        old = {pair.soft_bytes, pair.hard_bytes};
         if (input) {
             if (requested.hard > old.hard &&
                 !userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
                 return MINIOS_PROC_LINUX_EPERM_CODE;
             }
-            process.memlock = {requested.soft, requested.hard};
+            pair = {requested.soft, requested.hard};
         }
     }
     if (output && !copy_to_user(output, &old, sizeof(old))) {
@@ -4545,11 +4547,14 @@ i64 update_memlock(sched::Task& task, vaddr_t input, vaddr_t output) {
 // NOFILE keeps the file table's fixed hard limit and commit order.
 // 新旧指针可以相同。先复制并校验请求，再复制旧值，最后提交，失败时保留原上限。
 i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_t output) {
-    if (pid != 0 && pid != task.visible_pid()) {
+    const auto own = pid == 0 || pid == task.visible_pid();
+    if (!own && pid != task.group_leader().visible_pid()) {
         return MINIOS_PROC_LINUX_ESRCH_CODE;
     }
-    if (resource == MINIOS_PROC_LINUX_MEMLOCK_RESOURCE && task.process) {
-        return update_memlock(task, input, output);
+    const auto byte_limit =
+        resource == MINIOS_PROC_LINUX_MEMLOCK_RESOURCE || resource == MINIOS_PROC_LINUX_CORE_RESOURCE;
+    if (byte_limit && task.process) {
+        return update_byte_limit(task, resource, input, output);
     }
     if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;

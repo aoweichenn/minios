@@ -141,7 +141,8 @@ __attribute__((noinline)) bool load_helper(mm::MmStruct& space, const HelperImag
 
 }  // namespace
 
-bool spawn(const char* const* argv, usize argc, fs::File* stdin_file, u32 session_keyring_serial, u32& helper_pid) {
+bool spawn(const char* const* argv, usize argc, fs::File* stdin_file, u32 session_keyring_serial, u32& helper_pid,
+           bool core_pipe) {
     if (!argv || argc == 0) {
         return false;
     }
@@ -174,7 +175,7 @@ bool spawn(const char* const* argv, usize argc, fs::File* stdin_file, u32 sessio
         return false;
     }
     auto* const task = sched::spawn_user_task("usermode-helper", space.get(), loaded.entry_pc, sp, argv, argc,
-                                              stdin_file, session_keyring_serial);
+                                              stdin_file, session_keyring_serial, core_pipe);
     if (!task) {
         return false;
     }

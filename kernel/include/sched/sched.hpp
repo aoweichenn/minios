@@ -38,9 +38,10 @@ void fail_next_kthread_stack();
                                    u64 weight = MINIOS_SCHED_TASK_NICE0_WEIGHT);
 
 // 成功后用户任务接管地址空间并继承当前命名空间。资源不足或超出组配额时返回空，调用方仍持有 mm。
+// Core pipe helpers receive the recursive-dump sentinel before publication.
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp,
                       const char* const* cmdline = nullptr, usize cmdline_count = 0, fs::File* stdin_file = nullptr,
-                      u32 session_keyring_serial = 0);
+                      u32 session_keyring_serial = 0, bool core_pipe = false);
 
 // clone3 set_tid 请求：values[0] 为最深层目标 PID 命名空间，依次向祖先命名空间排列。
 // The array remains caller-owned and valid through fork. Under the registry,

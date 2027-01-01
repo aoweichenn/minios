@@ -1270,7 +1270,7 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
 }
 
 Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vaddr_t user_sp, const char* const* cmdline,
-                      usize cmdline_count, fs::File* stdin_file, u32 session_keyring_serial) {
+                      usize cmdline_count, fs::File* stdin_file, u32 session_keyring_serial, bool core_pipe) {
     auto* task = new Task();
     if (!task) {
         return nullptr;
@@ -1323,6 +1323,9 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
             return nullptr;
         }
         task->process->owner = task;
+        if (core_pipe) {
+            task->process->limits.core = {1, 1};
+        }
         if (stdin_file) {
             (void)task->fd_table->close(0);
             fs::file_get(stdin_file);
@@ -1624,7 +1627,7 @@ i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, boo
                 process.request_key_default_keyring = parent->request_key_default_keyring;
                 process.dumpable.store(parent->dumpable.load());
                 process.coredump_filter.store(parent->coredump_filter.load());
-                process.memlock = parent->memory_lock_limits();
+                process.limits = parent->resource_limits();
                 if (!new_pid_namespace) {
                     process.child_pid_ns = parent->child_pid_ns;
                     proc::container::get_pid_ns(process.child_pid_ns);
@@ -1799,7 +1802,7 @@ i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
         const auto& cred = parent->credentials;
         const auto can_setfcap = (cred.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
         namespace_created = proc::userns::create(cred.user_ns, cred.euid, cred.egid, can_setfcap,
-                                                 parent->process->memory_lock_limits().soft_bytes);
+                                                 parent->process->resource_limits().memlock.soft_bytes);
         if (!namespace_created) {
             detail::reap_child(child);
             return MINIOS_SCHED_FORK_RETRY_ERROR;

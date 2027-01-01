@@ -23,6 +23,8 @@ constexpr usize MINIOS_PROC_COREDUMP_PATTERN_BYTES = 128;
 // （`@@` 实现 Linux coredump_req/coredump_ack 协议与 REQACK/错误 mark，支持 KERNEL/USERSPACE/
 // REJECT/WAIT/MEMORY_TYPES）；Linux 进程 core 没有独立 VM/VMA note 类型，VMA 元数据由 PT_LOAD、
 // NT_FILE 与 NT_AUXV 表示。
+// Ordinary files also obey the soft RLIMIT_CORE sampled for %c. Pipe and
+// socket streams use the kernel budget; limit 1 suppresses pipe recursion.
 void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame);
 
 // /proc/sys/kernel/core_pattern 与 core_uses_pid 的进程级配置。写入需调用者自行检查

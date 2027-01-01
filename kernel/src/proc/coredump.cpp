@@ -25,6 +25,7 @@ namespace {
 
 constexpr i64 MINIOS_PROC_COREDUMP_EINVAL_CODE = -22;
 constexpr usize MINIOS_PROC_COREDUMP_PAGE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES;
+constexpr char MINIOS_PROC_COREDUMP_LIMIT_PLACEHOLDER = 'c';
 constexpr usize MINIOS_PROC_COREDUMP_SEGMENT_LIMIT = 128;
 constexpr usize MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES = 16ULL * 1024ULL * 1024ULL;
 constexpr usize MINIOS_PROC_COREDUMP_NOTE_LIMIT_BYTES = 4096;
@@ -400,6 +401,7 @@ bool valid_pattern(const char* text, usize length) {
         }
         ++i;
         switch (text[i]) {
+            case MINIOS_PROC_COREDUMP_LIMIT_PLACEHOLDER:
             case '%':
             case 'p':
             case 'P':
@@ -452,10 +454,13 @@ bool append_number(char* out, usize capacity, usize& used, u64 value) {
     return true;
 }
 
-bool append_core_placeholder(sched::Task& task, char code, u32 signal, char* out, usize capacity, usize& used,
-                             bool& pid_seen) {
+bool append_core_placeholder(sched::Task& task, char code, u32 signal, u64 core_limit, char* out, usize capacity,
+                             usize& used, bool& pid_seen) {
     const auto* const process = task.process;
     switch (code) {
+        case MINIOS_PROC_COREDUMP_LIMIT_PLACEHOLDER: {
+            return append_number(out, capacity, used, core_limit);
+        }
         case '%': {
             return append_text(out, capacity, used, "%");
         }
@@ -520,7 +525,7 @@ bool append_core_char(char* out, usize capacity, usize& used, char value) {
     return true;
 }
 
-bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
+bool build_core_path(sched::Task& task, u32 signal, u64 core_limit, char* out, usize capacity) {
     char pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES]{};
     bool uses_pid = false;
     {
@@ -561,7 +566,7 @@ bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
             continue;
         }
         ++i;
-        if (!append_core_placeholder(task, pattern[i], signal, out, capacity, used, pid_in_pattern)) {
+        if (!append_core_placeholder(task, pattern[i], signal, core_limit, out, capacity, used, pid_in_pattern)) {
             return false;
         }
     }
@@ -573,7 +578,7 @@ bool build_core_path(sched::Task& task, u32 signal, char* out, usize capacity) {
     return used != 0;
 }
 
-bool build_pipe_command(sched::Task& task, u32 signal, char* out, usize capacity, usize& argc) {
+bool build_pipe_command(sched::Task& task, u32 signal, u64 core_limit, char* out, usize capacity, usize& argc) {
     char pattern[MINIOS_PROC_COREDUMP_PATTERN_BYTES]{};
     {
         sync::IrqLockGuard guard(g_coredump_config_lock);
@@ -613,7 +618,7 @@ bool build_pipe_command(sched::Task& task, u32 signal, char* out, usize capacity
             continue;
         }
         ++i;
-        if (!append_core_placeholder(task, pattern[i], signal, out, capacity, used, pid_seen)) {
+        if (!append_core_placeholder(task, pattern[i], signal, core_limit, out, capacity, used, pid_seen)) {
             return false;
         }
     }
@@ -945,40 +950,38 @@ bool write_zeros(fs::File* file, usize bytes, const u8* zero_page) {
     return true;
 }
 
-bool layout_segments(CoreSegment* segments, usize initial_count, usize note_len, usize& out_count,
-                     u64& out_note_offset) {
-    usize phnum = 1 + initial_count;
-    for (;;) {
-        const auto note_offset = MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES + phnum * MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES;
-        auto cursor = align_up(note_offset + note_len, MINIOS_PROC_COREDUMP_PAGE_BYTES);
-        usize kept = 0;
-        for (usize i = 0; i < initial_count; ++i) {
-            if (cursor >= MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES) {
-                break;
-            }
-            auto file_bytes = segments[i].dump_end - segments[i].start;
-            const auto room = MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES - cursor;
-            const auto max_bytes = room & ~(MINIOS_PROC_COREDUMP_PAGE_BYTES - 1);
-            if (file_bytes > max_bytes) {
-                file_bytes = max_bytes;
-            }
-            if (!file_bytes) {
-                continue;
-            }
-            segments[kept] = segments[i];
-            segments[kept].dump_end = segments[kept].start + file_bytes;
-            segments[kept].file_offset = cursor;
-            ++kept;
-            cursor += file_bytes;
-        }
-        if (kept + 1 == phnum || kept == 0) {
-            out_count = kept;
-            out_note_offset = note_offset;
-            return true;
-        }
-        phnum = 1 + kept;
-        initial_count = kept;
+bool layout_segments(CoreSegment* segments, usize& count, usize note_len, u64 limit, u64& note_offset) {
+    // Fit the mandatory note first. Adding a PT_LOAD can push all payload
+    // across an alignment boundary, so account for its header before accepting it.
+    note_offset = MINIOS_PROC_COREDUMP_ELF_HEADER_BYTES + MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES;
+    if (note_offset + note_len > limit) {
+        return false;
     }
+    const auto page_end = limit & ~(MINIOS_PROC_COREDUMP_PAGE_BYTES - 1);
+    usize kept = 0;
+    u64 payload = 0;
+    while (kept < count) {
+        const auto next_header = note_offset + MINIOS_PROC_COREDUMP_ELF_PHDR_BYTES;
+        const auto first_page = align_up(next_header + note_len, MINIOS_PROC_COREDUMP_PAGE_BYTES);
+        if (first_page + payload >= page_end) {
+            break;
+        }
+        auto& segment = segments[kept];
+        const auto room = page_end - first_page - payload;
+        const auto bytes = segment.dump_end - segment.start;
+        const auto accepted = bytes < room ? bytes : room;
+        segment.dump_end = segment.start + accepted;
+        payload += accepted;
+        note_offset = next_header;
+        ++kept;
+    }
+    count = kept;
+    auto cursor = align_up(note_offset + note_len, MINIOS_PROC_COREDUMP_PAGE_BYTES);
+    for (usize i = 0; i < count; ++i) {
+        segments[i].file_offset = cursor;
+        cursor += segments[i].dump_end - segments[i].start;
+    }
+    return true;
 }
 
 void build_elf_headers(u8* buffer, usize note_offset, usize note_len, const CoreSegment* segments, usize count) {
@@ -1146,7 +1149,7 @@ bool spawn_core_helper(char* command, usize argc, fs::File*& write_end, u32& hel
     }
     lib::ScopedOwner<fs::File, fs::file_put> read_owner(read_end);
     lib::ScopedOwner<fs::File, fs::file_put> write_owner(pipe_write);
-    if (!proc::usermode_helper::spawn(argv, argc, read_owner.get(), 0, helper_pid)) {
+    if (!proc::usermode_helper::spawn(argv, argc, read_owner.get(), 0, helper_pid, /*core_pipe=*/true)) {
         return false;
     }
     write_end = write_owner.release();
@@ -1295,6 +1298,19 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
         pipe_mode = g_core_pattern[0] == '|';
         socket_mode = g_core_pattern[0] == '@';
     }
+    const auto core_limit = task.process->resource_limits().core.soft_bytes;
+    if (pipe_mode && core_limit == 1) {
+        return;
+    }
+    auto budget = MINIOS_PROC_COREDUMP_FILE_LIMIT_BYTES;
+    if (!pipe_mode && !socket_mode) {
+        if (core_limit < MINIOS_PROC_COREDUMP_PAGE_BYTES) {
+            return;
+        }
+        if (core_limit < budget) {
+            budget = core_limit;
+        }
+    }
     HeapBytes path(MINIOS_PROC_COREDUMP_PATTERN_EXPANDED_BYTES);
     if (!path) {
         return;
@@ -1303,14 +1319,14 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     usize helper_argc = MINIOS_PROC_COREDUMP_HELPER_ARG_NONE;
     bool socket_request = false;
     if (pipe_mode) {
-        if (!build_pipe_command(task, signal, path_text, path.size, helper_argc)) {
+        if (!build_pipe_command(task, signal, core_limit, path_text, path.size, helper_argc)) {
             return;
         }
     } else if (socket_mode) {
         if (!build_socket_path(path_text, path.size, socket_request)) {
             return;
         }
-    } else if (!build_core_path(task, signal, path_text, path.size)) {
+    } else if (!build_core_path(task, signal, core_limit, path_text, path.size)) {
         return;
     }
     lib::ScopedOwner<fs::File, fs::close> socket_owner(nullptr);
@@ -1361,7 +1377,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     usize segment_count =
         collect_segments(*task.mm, effective_filter, segments.get(), MINIOS_PROC_COREDUMP_SEGMENT_LIMIT);
     usize note_offset = 0;
-    if (!layout_segments(segments.get(), segment_count, note_len, segment_count, note_offset)) {
+    if (!layout_segments(segments.get(), segment_count, note_len, budget, note_offset)) {
         return;
     }
     const auto header_bytes = note_offset;

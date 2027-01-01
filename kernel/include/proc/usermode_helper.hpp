@@ -20,8 +20,9 @@ enum class WaitState : u8 {
 // spawn it with the caller's namespaces. argv[0] must be an absolute path. When
 // stdin_file is non-null it becomes fd 0; session_keyring_serial, when non-zero,
 // becomes the helper process's session keyring with an extra reference.
+// A core pipe helper starts with both RLIMIT_CORE bounds set to one.
 [[nodiscard]] bool spawn(const char* const* argv, usize argc, fs::File* stdin_file, u32 session_keyring_serial,
-                         u32& helper_pid);
+                         u32& helper_pid, bool core_pipe = false);
 [[nodiscard]] WaitState poll(u32 helper_pid, i32& status);
 void terminate(u32 helper_pid);
 // Reap the helper, sending SIGKILL and waiting once the bounded timeout expires.

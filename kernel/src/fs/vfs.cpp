@@ -121,7 +121,7 @@ struct Credentials {
     u32 fsuid;
     u32 fsgid;
     u32 umask;
-    const sched::Process* process;
+    const sched::Credentials* identity;
 };
 
 Credentials current_credentials() {
@@ -130,19 +130,19 @@ Credentials current_credentials() {
         return {0, 0, MINIOS_FS_PERMISSION_UMASK_DEFAULT, nullptr};
     }
     const auto& process = *task->process;
-    return {process.fsuid, process.fsgid, process.fs ? process.fs->umask : MINIOS_FS_PERMISSION_UMASK_DEFAULT,
-            &process};
+    return {task->credentials.fsuid, task->credentials.fsgid,
+            process.fs ? process.fs->umask : MINIOS_FS_PERMISSION_UMASK_DEFAULT, &task->credentials};
 }
 
 bool group_matches(const Credentials& credentials, u32 gid) {
     if (gid == credentials.fsgid) {
         return true;
     }
-    if (!credentials.process) {
+    if (!credentials.identity) {
         return false;
     }
-    for (u32 i = 0; i < credentials.process->group_count; ++i) {
-        if (credentials.process->groups[i] == gid) {
+    for (u32 i = 0; i < credentials.identity->group_count; ++i) {
+        if (credentials.identity->groups[i] == gid) {
             return true;
         }
     }
@@ -150,13 +150,13 @@ bool group_matches(const Credentials& credentials, u32 gid) {
 }
 
 bool capability_allowed(const Credentials& credentials, u64 capability, const Inode& inode) {
-    if (!credentials.process) {
+    if (!credentials.identity) {
         return true;
     }
-    if ((credentials.process->cap_effective & capability) == 0) {
+    if ((credentials.identity->cap_effective & capability) == 0) {
         return false;
     }
-    const auto* const ns = credentials.process->user_ns;
+    const auto* const ns = credentials.identity->user_ns;
     if (!ns) {
         return true;
     }
@@ -373,7 +373,7 @@ bool clone_posix_acl(const detail::PosixAcl& source, detail::PosixAcl& target) {
 }
 
 const proc::userns::UserNamespace* credentials_user_namespace(const Credentials& credentials) {
-    return credentials.process ? credentials.process->user_ns : nullptr;
+    return credentials.identity ? credentials.identity->user_ns : nullptr;
 }
 
 const proc::userns::UserNamespace* inode_user_namespace(const Inode& inode) {
@@ -465,8 +465,8 @@ i64 prepare_file_capabilities_for_storage(const Inode& inode, const Credentials&
     const auto* const caller_ns = credentials_user_namespace(credentials);
     if (capabilities.revision == MINIOS_FS_FILECAP_REVISION_2) {
         const auto allowed =
-            !credentials.process ||
-            proc::userns::capable(*credentials.process, fs_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP);
+            !credentials.identity ||
+            proc::userns::capable(*credentials.identity, fs_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP);
         if (allowed) {
             return encode_file_capabilities(capabilities, MINIOS_FS_FILECAP_REVISION_2, 0, out, capacity, length)
                        ? 0
@@ -3030,7 +3030,7 @@ bool can_manage_mounts(sched::Task* task, proc::MountNamespace* mount_namespace)
         return false;
     }
     const auto* const owner = mount_namespace ? mount_namespace->user_ns : nullptr;
-    return proc::userns::capable(*task->process, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    return proc::userns::capable(task->credentials, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
 }
 
 void register_mount_table_locked(MountTable* table) {
@@ -5083,7 +5083,7 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
         if (!task || !task->process) {
             return MINIOS_FS_ERROR_PERMISSION_CODE;
         }
-        if (!proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        if (!proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
             return MINIOS_FS_ERROR_PERMISSION_CODE;
         }
     }
@@ -5099,7 +5099,7 @@ FileError mount_new_tmpfs(const char* target, const char* fs_type, u64 flags, co
         return resolved;
     }
     auto* const current_task = sched::current();
-    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
+    auto* const owner = current_task && current_task->process ? current_task->credentials.user_ns : nullptr;
     auto* const sb = create_tmpfs(owner, &config);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;
@@ -5213,7 +5213,7 @@ FileError mount_new_overlay(const char* target, u64 flags, const char* data) {
         return MINIOS_FS_ERROR_BUSY_CODE;
     }
     auto* const current_task = sched::current();
-    auto* const owner = current_task && current_task->process ? current_task->process->user_ns : nullptr;
+    auto* const owner = current_task && current_task->process ? current_task->credentials.user_ns : nullptr;
     OverlayCreateOptions create_options{};
     create_options.userxattr = options->userxattr;
     create_options.metacopy = options->metacopy;
@@ -5302,12 +5302,12 @@ FileError mount_new_cgroupfs(const char* target, u64 flags, const char* data) {
     auto* const cgroup_ns = proc::container::task_cgroup_namespace(task);
     const auto* const cgroup_owner = cgroup_ns ? cgroup_ns->user_ns : nullptr;
     const auto allowed_mount =
-        proc::userns::capable(*task->process, cgroup_owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(task->credentials, cgroup_owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!allowed_mount) {
         return MINIOS_FS_ERROR_PERMISSION_CODE;
     }
     auto* const view_root = cgroup_ns && cgroup_ns->root ? cgroup_ns->root : proc::container::root_cgroup();
-    auto* const owner = task->process->user_ns;
+    auto* const owner = task->credentials.user_ns;
     auto* const sb = create_cgroupfs(view_root, owner);
     if (!sb) {
         return MINIOS_FS_ERROR_MEMORY_CODE;

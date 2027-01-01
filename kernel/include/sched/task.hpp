@@ -7,6 +7,7 @@
 #include <mm/page.hpp>
 #include <proc/io_control.hpp>
 #include <proc/seccomp.hpp>
+#include <sched/credentials.hpp>
 #include <sync/spinlock.hpp>
 
 namespace sync {
@@ -257,7 +258,11 @@ struct Task {
     lib::Atomic<i32> group_exit{MINIOS_SCHED_GROUP_RUNNING_STATUS};
     Task& group_leader() { return this->leader ? *this->leader : *this; }
     Process* process = nullptr;  // 仅 Linux 任务。线程共享，进程最终被收割时释放。
-    bool reap_ready = false;     // 在任务表锁内，切离最后一个成员的栈后才发布。
+    // Registry precedes this lock. Do not fault, sleep or nest locks of
+    // different tasks while publishing or inspecting credentials.
+    mutable sync::IrqSpinLock credential_lock{};
+    Credentials credentials{};
+    bool reap_ready = false;  // 在任务表锁内，切离最后一个成员的栈后才发布。
     lib::Atomic<bool> exec_canceled{false};
     ThreadSignals* signals = nullptr;  // 仅 Linux 线程拥有，离开最后一次上下文切换后归还。
     lib::Atomic<bool> interrupted{false};
@@ -324,7 +329,7 @@ struct Task {
     AllocationFault page_fault;
 #endif
     i32 oom_score_adj = 0;                 // Linux /proc/<pid>/oom_score_adj (-1000..+1000)
-    u32 pdeath_signal = 0;                 // PR_SET_PDEATHSIG; 父进程最后线程退出时投递
+    lib::Atomic<u32> pdeath_signal{0};     // Cleared on credential changes; sampled on parent-thread exit.
     bool no_new_privs = false;             // PR_SET_NO_NEW_PRIVS; fork 继承，exec 禁用提权
     proc::seccomp::ThreadState seccomp{};  // 每线程独立的 seccomp 模式与过滤链头引用
 

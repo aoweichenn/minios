@@ -17,7 +17,6 @@ namespace sched {
 constexpr u32 MINIOS_PROC_CRED_UMASK_DEFAULT = 0022U;
 constexpr u64 MINIOS_PROC_COREDUMP_FILTER_DEFAULT = 0x33ULL;
 constexpr u64 MINIOS_PROC_COREDUMP_FILTER_MASK = 0x1FFULL;
-constexpr u32 MINIOS_PROC_CRED_GROUP_LIMIT = 64;
 constexpr usize MINIOS_PROC_EXEC_CMDLINE_BYTES = abi::MINIOS_ABI_EXEC_ARGUMENT_BYTES;
 constexpr u64 MINIOS_SCHED_CAPABILITY_BIT_CHOWN = 1ULL << 0;
 constexpr u64 MINIOS_SCHED_CAPABILITY_DAC_OVERRIDE = 1ULL << 1;
@@ -36,7 +35,6 @@ constexpr u64 MINIOS_SCHED_CAPABILITY_FS_MASK =
     MINIOS_SCHED_CAPABILITY_DAC_READ_SEARCH | MINIOS_SCHED_CAPABILITY_BIT_FOWNER | MINIOS_SCHED_CAPABILITY_BIT_FSETID |
     MINIOS_SCHED_CAPABILITY_BIT_MAC_OVERRIDE;
 constexpr u64 MINIOS_SCHED_CAPABILITY_FULL_CAPABILITY_INDEX = 40;
-constexpr u64 MINIOS_SCHED_CAPABILITY_FULL_MASK = (1ULL << 41) - 1;
 constexpr u64 MINIOS_SCHED_SECUREBITS_NOROOT_MASK = 1ULL << 0;
 constexpr u64 MINIOS_SCHED_SECUREBITS_NOROOT_MASK_LOCKED = 1ULL << 1;
 constexpr u64 MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK = 1ULL << 2;
@@ -242,7 +240,7 @@ struct Process {
     bool adopted = false;
     bool executed = false;
     bool leader_done = false;
-    bool dumpable = true;
+    lib::Atomic<bool> dumpable{true};
     lib::Atomic<u32> dumped_signal{0};  // Published after a complete kernel core stream.
     bool child_subreaper = false;
     u64 coredump_filter = MINIOS_PROC_COREDUMP_FILTER_DEFAULT;
@@ -268,28 +266,7 @@ struct Process {
     u32 request_key_default_keyring = 0;
     lib::Atomic<u32> pending_session_keyring_serial{0};
     lib::Atomic<u64> yama_ptracer_id{0};
-    u32 uid = 0;
-    u32 euid = 0;
-    u32 suid = 0;
-    u32 fsuid = 0;
-    u32 gid = 0;
-    u32 egid = 0;
-    u32 sgid = 0;
-    u32 fsgid = 0;
-    u32 groups[MINIOS_PROC_CRED_GROUP_LIMIT]{};
-    u32 group_count = 0;
-    // Serializes UID and capability updates with signal authorization and
-    // const snapshots. Task registry precedes this lock; never copy user
-    // memory or enter the scheduler while holding it.
-    mutable sync::IrqSpinLock capability_lock{};
-    u64 cap_inheritable = 0;
-    u64 cap_permitted = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    u64 cap_effective = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    u64 cap_bounding = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    u64 cap_ambient = 0;
-    u64 securebits = 0;
-    proc::userns::UserNamespace* user_ns = nullptr;  // 空指针表示初始用户命名空间。
-    proc::PidNamespace* child_pid_ns = nullptr;      // 下一次 fork 使用的 PID 命名空间（含根命名空间哨兵）。
+    proc::PidNamespace* child_pid_ns = nullptr;  // 下一次 fork 使用的 PID 命名空间（含根命名空间哨兵）。
     u32 tty_index = MINIOS_PROC_TTY_NONE_INDEX;
     u32 tty_generation = 0;
     char exe_path[abi::MINIOS_ABI_FILE_PATH_BYTES] = "/";
@@ -353,6 +330,11 @@ struct ProcessTimes {
 // Active Linux caller. Snapshot thread-group and reaped-child times during
 // one registry traversal. O(group size), no allocation or blocking.
 [[nodiscard]] ProcessTimes current_times();
+
+// Active single-threaded Linux caller. Consume the prepared namespace
+// reference and reset capability sets under registry and credential locks.
+// No allocation. Releasing the old reference can walk its ancestor chain.
+void install_user_namespace(proc::userns::UserNamespace* target);
 
 // Active Linux caller. Scan under the registry and optionally sleep until
 // an event or signal. O(tasks) per scan, no allocation. Only a positive PID

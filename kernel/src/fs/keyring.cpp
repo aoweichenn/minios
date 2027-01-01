@@ -371,15 +371,15 @@ bool caller_privileged(const sched::Task* task) {
     if (!task || !task->process) {
         return false;
     }
-    return proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    return proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
 }
 
-bool caller_in_group(const sched::Process& process, u32 gid) {
-    if (process.fsgid == gid) {
+bool caller_in_group(const sched::Credentials& cred, u32 gid) {
+    if (cred.fsgid == gid) {
         return true;
     }
-    for (u32 i = 0; i < process.group_count; ++i) {
-        if (process.groups[i] == gid) {
+    for (u32 i = 0; i < cred.group_count; ++i) {
+        if (cred.groups[i] == gid) {
             return true;
         }
     }
@@ -394,11 +394,11 @@ u32 caller_permission_bits_locked(const KeyObject& object, const sched::Task* ta
         task->request_key_auth_serial == object.serial) {
         return (object.perm >> 24) & MINIOS_FS_KEYRING_PERMISSION_BITS;
     }
-    const auto& process = *task->process;
-    if (process.fsuid == object.uid) {
+    const auto& cred = task->credentials;
+    if (cred.fsuid == object.uid) {
         return (object.perm >> MINIOS_FS_KEYRING_PERMISSION_USER_SHIFT) & MINIOS_FS_KEYRING_PERMISSION_BITS;
     }
-    if (caller_in_group(process, object.gid)) {
+    if (caller_in_group(cred, object.gid)) {
         return (object.perm >> MINIOS_FS_KEYRING_PERMISSION_GROUP_SHIFT) & MINIOS_FS_KEYRING_PERMISSION_BITS;
     }
     return object.perm & MINIOS_FS_KEYRING_PERMISSION_BITS;
@@ -586,7 +586,7 @@ i64 create_special_ring_locked(sched::Task* task, i64 id, bool create, char* des
         }
         usize index = 0;
         const auto serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, MINIOS_FS_KEYRING_DESC_PROCESS,
-                                                 nullptr, 0, process.fsuid, process.fsgid, index);
+                                                 nullptr, 0, task->credentials.fsuid, task->credentials.fsgid, index);
         if (serial < 0) {
             return serial;
         }
@@ -603,7 +603,7 @@ i64 create_special_ring_locked(sched::Task* task, i64 id, bool create, char* des
         }
         usize index = 0;
         const auto serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, MINIOS_FS_KEYRING_DESC_SESSION,
-                                                 nullptr, 0, process.fsuid, process.fsgid, index);
+                                                 nullptr, 0, task->credentials.fsuid, task->credentials.fsgid, index);
         if (serial < 0) {
             return serial;
         }
@@ -612,7 +612,7 @@ i64 create_special_ring_locked(sched::Task* task, i64 id, bool create, char* des
         return serial;
     }
     if (id == MINIOS_FS_KEYRING_SPEC_USER || id == MINIOS_FS_KEYRING_SPEC_USER_SESSION) {
-        const auto uid = process.fsuid;
+        const auto uid = task->credentials.fsuid;
         UserKeyringRecord* record = find_or_create_user_record_locked(uid, create);
         if (!record) {
             if (!create) {
@@ -633,7 +633,7 @@ i64 create_special_ring_locked(sched::Task* task, i64 id, bool create, char* des
         append_uid_desc(local_desc, prefix, uid);
         usize index = 0;
         const auto serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, local_desc, nullptr, 0, uid,
-                                                 process.fsgid, index);
+                                                 task->credentials.fsgid, index);
         if (serial < 0) {
             return serial;
         }
@@ -824,7 +824,7 @@ u32 special_ring_serial_locked(sched::Task& task, i64 id) {
     if (id != MINIOS_FS_KEYRING_SPEC_USER && id != MINIOS_FS_KEYRING_SPEC_USER_SESSION) {
         return 0;
     }
-    auto* const record = find_or_create_user_record_locked(task.process->fsuid, false);
+    auto* const record = find_or_create_user_record_locked(task.credentials.fsuid, false);
     if (!record) {
         return 0;
     }
@@ -1152,8 +1152,8 @@ i64 keyring_add_key(sched::Task& task, const char* type, const char* description
             return MINIOS_FS_KEYRING_ERR_ENOSPC;
         }
     }
-    const auto uid = task.process ? task.process->fsuid : 0;
-    const auto gid = task.process ? task.process->fsgid : 0;
+    const auto uid = task.process ? task.credentials.fsuid : 0;
+    const auto gid = task.process ? task.credentials.fsgid : 0;
     usize new_index = 0;
     const auto created = create_object_locked(kind, description, payload, payload_size, uid, gid, new_index);
     if (created < 0) {
@@ -1202,8 +1202,8 @@ i64 keyring_join_session(sched::Task& task, const char* name) {
     }
     if (serial < 0) {
         const auto* const description = name && name_length ? name : MINIOS_FS_KEYRING_DESC_SESSION;
-        serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, description, nullptr, 0, process.fsuid,
-                                      process.fsgid, ring_index);
+        serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, description, nullptr, 0,
+                                      task.credentials.fsuid, task.credentials.fsgid, ring_index);
         if (serial < 0) {
             return serial;
         }
@@ -1245,28 +1245,23 @@ i64 keyring_get_security(sched::Task& task, i64 key_id) {
     return 1;
 }
 
-i64 keyring_session_to_parent(sched::Task& task) {
-    if (!task.process) {
-        return MINIOS_FS_KEYRING_ERR_EPERM;
-    }
-    auto& process = *task.process;
-    auto* const parent = process.parent;
-    if (!parent || !parent->owner) {
-        return MINIOS_FS_KEYRING_ERR_EPERM;
-    }
+namespace {
+i64 transfer_session_locked(sched::Task& task, sched::Process* parent) {
     if (parent->owner->pid <= 1) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
     if (parent->owner->workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
-    if (process.euid != parent->euid || process.egid != parent->egid) {
+    const auto& recipient = parent->owner->credentials;
+    sync::IrqLockGuard identity(parent->owner->credential_lock);
+    if (task.credentials.euid != recipient.euid || task.credentials.egid != recipient.egid) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
-    if (process.uid != process.euid || process.gid != process.egid) {
+    if (task.credentials.uid != task.credentials.euid || task.credentials.gid != task.credentials.egid) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
-    if (parent->uid != parent->euid || parent->gid != parent->egid) {
+    if (recipient.uid != recipient.euid || recipient.gid != recipient.egid) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
     sync::IrqLockGuard guard(g_keyring_lock);
@@ -1291,7 +1286,7 @@ i64 keyring_session_to_parent(sched::Task& task) {
     if (!has_permission_locked(ring, &task, MINIOS_FS_KEYRING_PERMISSION_LINK)) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
-    if (ring.uid != process.euid) {
+    if (ring.uid != task.credentials.euid) {
         return MINIOS_FS_KEYRING_ERR_EPERM;
     }
     const auto parent_serial = parent->session_keyring_serial;
@@ -1303,7 +1298,7 @@ i64 keyring_session_to_parent(sched::Task& task) {
         if (!find_slot_locked(parent_serial, parent_index)) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
-        if (g_keyring_objects[parent_index].uid != process.euid) {
+        if (g_keyring_objects[parent_index].uid != task.credentials.euid) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
     }
@@ -1321,6 +1316,29 @@ i64 keyring_session_to_parent(sched::Task& task) {
     ++g_keyring_objects[ring_index].refs;
     parent->pending_session_keyring_serial.store(session_serial, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return 0;
+}
+}  // namespace
+
+i64 keyring_session_to_parent(sched::Task& task) {
+    if (!task.process) {
+        return MINIOS_FS_KEYRING_ERR_EPERM;
+    }
+    // Pin the actual parent across authorization and publication, even if
+    // another CPU is about to reparent this task.
+    struct Transfer {
+        sched::Task& child;
+        i64 result = MINIOS_FS_KEYRING_ERR_EPERM;
+    } transfer{task};
+    sched::for_each_task(
+        [](sched::Task* candidate, void* raw) {
+            auto& request = *static_cast<Transfer*>(raw);
+            auto* const parent = request.child.process->parent;
+            if (parent && candidate == parent->owner) {
+                request.result = transfer_session_locked(request.child, parent);
+            }
+        },
+        &transfer);
+    return transfer.result;
 }
 
 void keyring_apply_pending_session(sched::Process& process) {
@@ -1529,8 +1547,8 @@ i64 keyring_request_key(sched::Task& task, const char* type, const char* descrip
             if (destination_result < 0) {
                 return destination_result;
             }
-            const auto uid = task.process ? task.process->fsuid : 0;
-            const auto gid = task.process ? task.process->fsgid : 0;
+            const auto uid = task.process ? task.credentials.fsuid : 0;
+            const auto gid = task.process ? task.credentials.fsgid : 0;
             const auto created_target = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_USER, description, nullptr,
                                                              0, uid, gid, target_index);
             if (created_target < 0) {
@@ -1613,8 +1631,8 @@ i64 keyring_request_key(sched::Task& task, const char* type, const char* descrip
     char thread_text[MINIOS_FS_KEYRING_REQUEST_KEY_NUM_BYTES]{};
     char process_text[MINIOS_FS_KEYRING_REQUEST_KEY_NUM_BYTES]{};
     char session_text[MINIOS_FS_KEYRING_REQUEST_KEY_NUM_BYTES]{};
-    const auto uid = task.process ? task.process->fsuid : 0;
-    const auto gid = task.process ? task.process->fsgid : 0;
+    const auto uid = task.process ? task.credentials.fsuid : 0;
+    const auto gid = task.process ? task.credentials.fsgid : 0;
     format_u32_decimal(target_serial, key_text, sizeof(key_text));
     format_u32_decimal(uid, uid_text, sizeof(uid_text));
     format_u32_decimal(gid, gid_text, sizeof(gid_text));
@@ -2104,13 +2122,13 @@ i64 keyring_chown(sched::Task& task, i64 key_id, i64 uid, i64 gid) {
         if (!task.process) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
-        if (task.process->fsuid != object.uid) {
+        if (task.credentials.fsuid != object.uid) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
         if (uid != -1 && uid != static_cast<i64>(object.uid)) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
-        if (gid != -1 && !caller_in_group(*task.process, static_cast<u32>(gid))) {
+        if (gid != -1 && !caller_in_group(task.credentials, static_cast<u32>(gid))) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
     }
@@ -2297,12 +2315,12 @@ i64 keyring_get_persistent(sched::Task& task, u32 uid, i64 destination_ring) {
     if (!task.process) {
         return MINIOS_FS_KEYRING_ERR_ENOKEY;
     }
-    const auto& process = *task.process;
+    const auto& cred = task.credentials;
     auto target_uid = uid;
     if (uid == UINT32_MAX) {
-        target_uid = process.uid;
-    } else if (uid != process.uid && uid != process.euid) {
-        if (!proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SETUID)) {
+        target_uid = cred.uid;
+    } else if (uid != cred.uid && uid != cred.euid) {
+        if (!proc::userns::capable(cred, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SETUID)) {
             return MINIOS_FS_KEYRING_ERR_EPERM;
         }
     }
@@ -2355,7 +2373,7 @@ i64 keyring_get_persistent(sched::Task& task, u32 uid, i64 destination_ring) {
         char description[MINIOS_FS_KEYRING_USER_DESC_BYTES]{};
         append_uid_desc(description, MINIOS_FS_KEYRING_DESC_PERSISTENT_PREFIX, target_uid);
         serial = create_object_locked(KeyKind::MINIOS_FS_KEYRING_KIND_RING, description, nullptr, 0, target_uid,
-                                      process.fsgid, persistent_index);
+                                      cred.fsgid, persistent_index);
         if (serial < 0) {
             return serial;
         }

@@ -1315,12 +1315,12 @@ Superblock* create_tmpfs(proc::userns::UserNamespace* owner, const TmpfsMountCon
     if (config && config->has_uid) {
         root_ino->uid = config->uid;
     } else if (task && task->process) {
-        root_ino->uid = task->process->fsuid;
+        root_ino->uid = task->credentials.fsuid;
     }
     if (config && config->has_gid) {
         root_ino->gid = config->gid;
     } else if (task && task->process) {
-        root_ino->gid = task->process->fsgid;
+        root_ino->gid = task->credentials.fsgid;
     }
     if (owner) {
         proc::userns::get(owner);

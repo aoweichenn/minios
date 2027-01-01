@@ -1868,8 +1868,8 @@ Inode* make_cgroup_dir(Superblock* sb, proc::Cgroup* group) {
     inode->init_lists();
     auto* const task = sched::current();
     if (task && task->process) {
-        inode->uid = task->process->fsuid;
-        inode->gid = task->process->fsgid;
+        inode->uid = task->credentials.fsuid;
+        inode->gid = task->credentials.fsgid;
     }
     return inode;
 }
@@ -1914,8 +1914,8 @@ Inode* make_cgroup_file(Superblock* sb, proc::Cgroup* group, CgroupFileKind kind
     inode->init_lists();
     auto* const task = sched::current();
     if (task && task->process) {
-        inode->uid = task->process->fsuid;
-        inode->gid = task->process->fsgid;
+        inode->uid = task->credentials.fsuid;
+        inode->gid = task->credentials.fsgid;
     }
     return inode;
 }
@@ -2192,7 +2192,7 @@ bool cgroupfs_can_manage(File* file) {
         return false;
     }
     const auto* const owner = file->inode->sb ? file->inode->sb->user_ns : nullptr;
-    return proc::userns::capable(*task->process, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    return proc::userns::capable(task->credentials, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
 }
 
 i64 events_open(File* file) {
@@ -2397,7 +2397,7 @@ i64 pressure_open(File* file) {
     const auto* const task = sched::current();
     if (task && task->process) {
         state->privileged =
-            proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+            proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
     }
     file->priv = static_cast<CgroupFileState*>(state);
     return 0;
@@ -2701,7 +2701,7 @@ i64 update_partition(proc::Cgroup& group, const char* text, usize length, u64 ep
             return static_cast<i64>(MINIOS_FS_ERROR_PERMISSION_CODE);
         }
         const auto privileged =
-            proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+            proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         return proc::container::cpuset_set_partition(group, entry.mode, privileged, epoch);
     }
     return static_cast<i64>(MINIOS_FS_ERROR_INVALID_CODE);

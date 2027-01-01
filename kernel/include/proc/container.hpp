@@ -16,7 +16,7 @@ struct MountTable;
 }  // namespace fs
 namespace sched {
 struct Task;
-struct Process;
+struct Credentials;
 }  // namespace sched
 namespace proc {
 struct IpcNamespace;
@@ -524,7 +524,7 @@ i64 realtime_clock_offset_ns();
 u64 realtime_clock_generation();
 u64 realtime_clock_ns();
 void set_realtime_clock_ns(u64 clock_ns);
-i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Process& writer, const char* text, usize length);
+i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Credentials& writer, const char* text, usize length);
 // 借用宿主镜像，创建独立 OverlayFS 和 tmpfs 上层。失败返回空。
 // 子任务继承同一个视图。最后一次 put 前须关闭所有句柄，退出清理与缓存和文件数成正比。
 MountNamespace* create_mnt_ns(const char* name, const char* root_path);

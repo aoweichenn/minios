@@ -891,7 +891,7 @@ bool current_has_net_admin() {
     if (!task->process) {
         return false;
     }
-    return proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
+    return proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
 }
 
 i64 set_option(fs::File& file, u64 level, u64 option, vaddr_t src, u64 len) {

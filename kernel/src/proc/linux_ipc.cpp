@@ -138,20 +138,20 @@ IpcMessageQueue* find_key_locked(IpcNamespace& ns, i32 key) {
     return nullptr;
 }
 
-bool group_contains(const sched::Process& process, u32 gid) {
-    if (process.egid == gid) {
+bool group_contains(const sched::Credentials& cred, u32 gid) {
+    if (cred.egid == gid) {
         return true;
     }
-    for (u32 i = 0; i < process.group_count; ++i) {
-        if (process.groups[i] == gid) {
+    for (u32 i = 0; i < cred.group_count; ++i) {
+        if (cred.groups[i] == gid) {
             return true;
         }
     }
     return false;
 }
 
-bool ipc_allowed(const IpcNamespace& ns, const IpcMessageQueue& queue, const sched::Process& process, u32 need) {
-    return ipc_access_allowed(process, ns.user_ns, {queue.uid, queue.cuid, queue.gid, queue.cgid, queue.mode}, need);
+bool ipc_allowed(const IpcNamespace& ns, const IpcMessageQueue& queue, const sched::Credentials& cred, u32 need) {
+    return ipc_access_allowed(cred, ns.user_ns, {queue.uid, queue.cuid, queue.gid, queue.cgid, queue.mode}, need);
 }
 
 bool queue_has_space(const IpcMessageQueue& queue, usize length) {
@@ -166,7 +166,7 @@ bool queue_has_space(const IpcMessageQueue& queue, usize length) {
     return queue.cbytes <= queue.qbytes - length;
 }
 
-IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const sched::Process& process) {
+IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const sched::Credentials& cred) {
     for (auto& queue : ns.queues) {
         if (queue.used) {
             continue;
@@ -175,10 +175,10 @@ IpcMessageQueue* create_queue_locked(IpcNamespace& ns, i32 key, u32 mode, const 
         queue.used = true;
         queue.key = key;
         queue.id = ns.next_msg_id++;
-        queue.uid = process.euid;
-        queue.gid = process.egid;
-        queue.cuid = process.euid;
-        queue.cgid = process.egid;
+        queue.uid = cred.euid;
+        queue.gid = cred.egid;
+        queue.cuid = cred.euid;
+        queue.cgid = cred.egid;
         queue.mode = mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
         queue.ctime = ipc::realtime_seconds();
         queue.qbytes = MINIOS_PROC_IPC_MSG_QUEUE_BYTES;
@@ -278,7 +278,7 @@ bool has_matching_message_locked(IpcNamespace& ns, i32 msqid, i64 type, i32 flag
 
 void fill_status(const IpcMessageQueue& queue, const sched::Task& viewer, LinuxMsgQueueDs& status) {
     const IpcAccess access{queue.uid, queue.cuid, queue.gid, queue.cgid, queue.mode};
-    status.msg_perm = ipc_status_permissions(*viewer.process, queue.key, access);
+    status.msg_perm = ipc_status_permissions(viewer.credentials, queue.key, access);
     status.msg_stime = static_cast<i64>(queue.stime);
     status.msg_rtime = static_cast<i64>(queue.rtime);
     status.msg_ctime = static_cast<i64>(queue.ctime);
@@ -291,7 +291,7 @@ void fill_status(const IpcMessageQueue& queue, const sched::Task& viewer, LinuxM
 
 }  // namespace
 
-bool LinuxIpcPerm::map_owner(const sched::Process& caller, u32& owner_uid, u32& owner_gid) const {
+bool LinuxIpcPerm::map_owner(const sched::Credentials& caller, u32& owner_uid, u32& owner_gid) const {
     using enum userns::MapKind;
     u32 mapped_uid = 0;
     u32 mapped_gid = 0;
@@ -307,7 +307,7 @@ bool LinuxIpcPerm::map_owner(const sched::Process& caller, u32& owner_uid, u32& 
     return true;
 }
 
-LinuxIpcPerm ipc_status_permissions(const sched::Process& caller, i32 key, IpcAccess access) {
+LinuxIpcPerm ipc_status_permissions(const sched::Credentials& caller, i32 key, IpcAccess access) {
     using enum userns::MapKind;
     const auto* const ns = caller.user_ns;
     return {.key = key,
@@ -318,7 +318,7 @@ LinuxIpcPerm ipc_status_permissions(const sched::Process& caller, i32 key, IpcAc
             .mode = access.mode};
 }
 
-bool ipc_access_allowed(const sched::Process& process, const userns::UserNamespace* owner, IpcAccess access,
+bool ipc_access_allowed(const sched::Credentials& cred, const userns::UserNamespace* owner, IpcAccess access,
                         u32 requested) {
     constexpr u32 MINIOS_PROC_IPC_ACCESS_OWNER_SHIFT = 6;
     constexpr u32 MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT = 3;
@@ -327,22 +327,22 @@ bool ipc_access_allowed(const sched::Process& process, const userns::UserNamespa
                        (requested >> MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT)) &
                       MINIOS_PROC_IPC_ACCESS_CLASS_MASK;
     auto granted = access.mode;
-    if (process.euid == access.uid || process.euid == access.cuid) {
+    if (cred.euid == access.uid || cred.euid == access.cuid) {
         granted >>= MINIOS_PROC_IPC_ACCESS_OWNER_SHIFT;
-    } else if (group_contains(process, access.gid) || group_contains(process, access.cgid)) {
+    } else if (group_contains(cred, access.gid) || group_contains(cred, access.cgid)) {
         granted >>= MINIOS_PROC_IPC_ACCESS_GROUP_SHIFT;
     }
     if ((granted & need) == need) {
         return true;
     }
-    return userns::capable(process, owner, userns::MINIOS_PROC_USERNS_CAP_IPC_OWNER);
+    return userns::capable(cred, owner, userns::MINIOS_PROC_USERNS_CAP_IPC_OWNER);
 }
 
 i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
     const auto create = (flags & MINIOS_PROC_LINUX_IPC_CREATE_FLAG) != 0;
     const auto exclusive = (flags & MINIOS_PROC_LINUX_IPC_EXCL_FLAG) != 0;
@@ -353,7 +353,7 @@ i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
             if (create && exclusive) {
                 return MINIOS_PROC_LINUX_IPC_EEXIST_CODE;
             }
-            if (!ipc_allowed(*ns, *existing, process, mode)) {
+            if (!ipc_allowed(*ns, *existing, cred, mode)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
             return static_cast<i64>(existing->id);
@@ -362,7 +362,7 @@ i64 ipc_msgget(sched::Task& task, i32 key, i32 flags) {
             return MINIOS_PROC_LINUX_IPC_ENOENT_CODE;
         }
     }
-    auto* const created = create_queue_locked(*ns, key, mode, process);
+    auto* const created = create_queue_locked(*ns, key, mode, cred);
     if (!created) {
         return MINIOS_PROC_LINUX_IPC_ENOSPC_CODE;
     }
@@ -393,7 +393,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
     }
     pending.length = size;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     bool waited = false;
     for (;;) {
         bool full = false;
@@ -403,7 +403,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
             if (!queue) {
                 return waited ? MINIOS_PROC_LINUX_IPC_EIDRM_CODE : MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
             }
-            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
+            if (!ipc_allowed(*ns, *queue, cred, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
             if (queue_has_space(*queue, size)) {
@@ -432,7 +432,7 @@ i64 ipc_msgsnd(sched::Task& task, i32 msqid, vaddr_t message, usize size, i32 fl
             if (!queue) {
                 return true;
             }
-            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
+            if (!ipc_allowed(*ns, *queue, cred, MINIOS_PROC_LINUX_IPC_WRITE_PERMISSION)) {
                 return true;
             }
             return queue_has_space(*queue, size);
@@ -467,7 +467,7 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
         }
     }
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     bool waited = false;
     for (;;) {
         auto copy_length = MINIOS_PROC_LINUX_IPC_ENOMSG_CODE;
@@ -477,7 +477,7 @@ i64 ipc_msgrcv(sched::Task& task, i32 msqid, vaddr_t message, usize size, i64 ty
             if (!queue) {
                 return waited ? MINIOS_PROC_LINUX_IPC_EIDRM_CODE : MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
             }
-            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+            if (!ipc_allowed(*ns, *queue, cred, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
             usize index = 0;
@@ -522,7 +522,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
     }
     const auto normalized = command & ~MINIOS_PROC_LINUX_IPC_64_FLAG;
     auto* const ns = task.ipc_ns ? task.ipc_ns : proc::ipc::root();
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (normalized == MINIOS_PROC_LINUX_IPC_INFO_COMMAND || normalized == MINIOS_PROC_LINUX_IPC_MSG_INFO_COMMAND) {
         LinuxMsgInfo info{};
         i64 result = 0;
@@ -554,7 +554,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!queue) {
                 return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
             }
-            if (!any && !ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+            if (!any && !ipc_allowed(*ns, *queue, cred, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
             fill_status(*queue, task, status);
@@ -576,7 +576,7 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
             if (!queue) {
                 return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
             }
-            if (!ipc_allowed(*ns, *queue, process, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
+            if (!ipc_allowed(*ns, *queue, cred, MINIOS_PROC_LINUX_IPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_IPC_EACCES_CODE;
             }
             fill_status(*queue, task, status);
@@ -602,12 +602,12 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         if (!queue) {
             return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
         }
-        const auto owner = process.euid == queue->uid || process.euid == queue->cuid;
-        const auto admin = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto owner = cred.euid == queue->uid || cred.euid == queue->cuid;
+        const auto admin = proc::userns::capable(cred, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!owner && !admin) {
             return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
         }
-        if (!requested.msg_perm.map_owner(process, queue->uid, queue->gid)) {
+        if (!requested.msg_perm.map_owner(cred, queue->uid, queue->gid)) {
             return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
         }
         queue->mode = requested.msg_perm.mode & MINIOS_PROC_LINUX_IPC_MODE_MASK;
@@ -622,8 +622,8 @@ i64 ipc_msgctl(sched::Task& task, i32 msqid, i32 command, vaddr_t buffer) {
         if (!queue) {
             return MINIOS_PROC_LINUX_IPC_EINVAL_CODE;
         }
-        const auto owner = process.euid == queue->uid || process.euid == queue->cuid;
-        const auto admin = proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto owner = cred.euid == queue->uid || cred.euid == queue->cuid;
+        const auto admin = proc::userns::capable(cred, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!owner && !admin) {
             return MINIOS_PROC_LINUX_IPC_EPERM_CODE;
         }

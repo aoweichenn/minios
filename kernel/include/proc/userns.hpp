@@ -4,7 +4,7 @@
 #include <lib/types.hpp>
 
 namespace sched {
-struct Process;
+struct Credentials;
 }
 
 namespace proc::userns {
@@ -74,12 +74,13 @@ usize format_id_map(const UserNamespace* ns, MapKind kind, char* out, usize capa
 usize format_setgroups(const UserNamespace* ns, char* out, usize capacity);
 
 // 写入映射，成功返回 0，失败返回负 errno。映射只能成功写入一次。
-i64 write_uid_map(UserNamespace* target, const sched::Process& writer, const char* text, usize length);
-i64 write_gid_map(UserNamespace* target, const sched::Process& writer, const char* text, usize length);
-i64 write_setgroups(UserNamespace* target, const sched::Process& writer, const char* text, usize length);
+i64 write_uid_map(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length);
+i64 write_gid_map(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length);
+i64 write_setgroups(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length);
 
-// 当前进程凭据是否在 target 所代表的命名空间内拥有 capability。
-bool capable(const sched::Process& process, const UserNamespace* target, u64 capability);
+// Borrow the calling thread's credentials or a locked peer's credentials.
+// O(namespace depth), no allocation or locking.
+bool capable(const sched::Credentials& cred, const UserNamespace* target, u64 capability);
 bool setgroups_allowed(const UserNamespace* ns);
 // ancestor 为空表示初始用户命名空间，它是所有命名空间的祖先。
 bool in_userns(const UserNamespace* ancestor, const UserNamespace* descendant);

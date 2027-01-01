@@ -53,6 +53,18 @@ ProcessTimes current_times() {
     return {group.user_ticks, group.system_ticks, children.user_ticks, children.system_ticks};
 }
 
+void install_user_namespace(proc::userns::UserNamespace* target) {
+    auto& task = *current();
+    proc::userns::UserNamespace* previous = nullptr;
+    {
+        detail::Registry registry;
+        sync::IrqLockGuard guard(task.credential_lock);
+        previous = task.credentials.user_ns;
+        task.credentials.enter_namespace(target);
+    }
+    proc::userns::put(previous);
+}
+
 ResourceUsage Process::resource_usage_locked() const {
     auto usage = this->retired_usage;
     if (this->owner) {
@@ -424,9 +436,29 @@ void snapshot_wait_usage(const Task& task, ResourceUsage* usage) {
     usage->add(task.process->children_usage);
 }
 
+u32 real_uid(const Task& task) {
+    sync::IrqLockGuard guard(task.credential_lock);
+    return task.credentials.uid;
+}
+
+// The registry protects both membership and the owner TID recorded at
+// fork/attach. Never substitute a peer's credentials for a missing TID.
+const Task* member_locked(const Process& process, u32 tid) {
+    if (process.owner && process.owner->pid == tid) {
+        return process.owner;
+    }
+    for (auto* node = process.members.next; node != &process.members; node = node->next) {
+        const auto* const task = lib::container_of(node, &Task::member_link);
+        if (task->pid == tid) {
+            return task;
+        }
+    }
+    return nullptr;
+}
+
 i64 report_wait(const Process& parent, const Task& task, const WaitOptions& options, WaitEvent& event) {
-    const auto uid = task.ptrace_worker_zombie ? task.ptrace_zombie_uid : task.process->uid;
-    event.uid = proc::userns::from_kernel_or_overflow(parent.user_ns, uid,
+    const auto uid = task.ptrace_worker_zombie ? task.ptrace_zombie_uid : real_uid(task);
+    event.uid = proc::userns::from_kernel_or_overflow(current()->credentials.user_ns, uid,
                                                       proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
     snapshot_wait_usage(task, options.usage);
     return task.ptrace_worker_zombie ? task.ptrace_zombie_pid : pid_in_parent_namespace(parent, task);
@@ -535,7 +567,10 @@ Delivery ptrace_injected_delivery(Task& task, Process& process, u32 signal) {
     auto delivery = default_delivery(process, signal);
     if (task.ptrace_tracer && task.ptrace_tracer->owner) {
         delivery.sender = proc::container::pid_in_namespace(*task.ptrace_tracer->owner, task.pid_ns);
-        delivery.sender_uid = task.ptrace_tracer->uid;
+        const auto* const sender = member_locked(*task.ptrace_tracer, task.ptrace_wait_tid);
+        if (sender) {
+            delivery.sender_uid = real_uid(*sender);
+        }
     }
     return delivery;
 }
@@ -586,7 +621,7 @@ void synthesize_ptrace_siginfo(Task& task, u32 stop_signal, u32 event) {
         info.number = static_cast<i32>(stop_signal);
         info.code = static_cast<i32>(stop_signal | (event << 8));
         if (task.process) {
-            info.payload[0] = static_cast<u64>(task.visible_pid()) | (static_cast<u64>(task.process->uid) << 32);
+            info.payload[0] = static_cast<u64>(task.visible_pid()) | (static_cast<u64>(real_uid(task)) << 32);
         }
         task.ptrace_siginfo_valid = true;
         return;
@@ -594,7 +629,7 @@ void synthesize_ptrace_siginfo(Task& task, u32 stop_signal, u32 event) {
     info.number = static_cast<i32>(MINIOS_SCHED_SIGNAL_TRAP_NUMBER);
     info.code = static_cast<i32>(stop_signal | (event << 8));
     if (task.process) {
-        info.payload[0] = static_cast<u64>(task.visible_pid()) | (static_cast<u64>(task.process->uid) << 32);
+        info.payload[0] = static_cast<u64>(task.visible_pid()) | (static_cast<u64>(real_uid(task)) << 32);
     }
     task.ptrace_siginfo_valid = true;
 }
@@ -1008,7 +1043,7 @@ void notify_child_event_locked(Process& receiver, const Task& task, WaitEvent ev
     }
     const auto& child = *task.process;
     const auto pid = pid_in_parent_namespace(receiver, task);
-    const auto uid = proc::userns::from_kernel_or_overflow(receiver.user_ns, child.uid,
+    const auto uid = proc::userns::from_kernel_or_overflow(receiver.owner->credentials.user_ns, real_uid(task),
                                                            proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
     SignalRecord record{number, static_cast<i32>(event.cause), pid, uid};
     record.custom_payload = true;
@@ -1212,20 +1247,19 @@ struct SignalSender {
 };
 
 SignalSender signal_sender(Task& caller) {
-    const auto& process = *caller.process;
-    sync::IrqLockGuard guard(process.capability_lock);
-    return {caller, process.uid, process.euid,
-            (process.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_KILL) != 0};
+    const auto& cred = caller.credentials;
+    return {caller, cred.uid, cred.euid, (cred.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_KILL) != 0};
 }
 
-bool may_signal(const SignalSender& from, const Process& target, u32 number) {
-    const auto& source = *from.task.process;
-    if (&source == &target) {
+bool may_signal(const SignalSender& from, const Task& recipient, u32 number) {
+    if (from.task.process == recipient.process) {
         return true;
     }
-    if (number == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER && source.sid == target.sid) {
+    if (number == MINIOS_SCHED_SIGNAL_CONTINUE_NUMBER && from.task.process->sid == recipient.process->sid) {
         return true;
     }
+    const auto& source = from.task.credentials;
+    const auto& target = recipient.credentials;
     if (from.uid == target.uid || from.uid == target.suid) {
         return true;
     }
@@ -1252,7 +1286,7 @@ void project_signal_sender(const SignalSender& from, const Task& target, SignalR
                            const SignalInfo* supplied) {
     constexpr u32 MINIOS_SCHED_SIGNAL_UID_SHIFT = 32;
     constexpr auto MINIOS_SCHED_SIGNAL_UID_KIND = proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND;
-    const auto* const ns = target.process->user_ns;
+    const auto* const ns = target.credentials.user_ns;
     const auto pid = proc::container::pid_in_namespace(from.task.group_leader(), target.pid_ns);
     record.sender_pid = pid;
     record.sender_uid = proc::userns::from_kernel_or_overflow(ns, from.uid, MINIOS_SCHED_SIGNAL_UID_KIND);
@@ -1266,7 +1300,7 @@ void project_signal_sender(const SignalSender& from, const Task& target, SignalR
     if (record.code != MINIOS_SCHED_SIGNAL_QUEUE_CODE) {
         return;
     }
-    const auto* const sender_ns = from.task.process->user_ns;
+    const auto* const sender_ns = from.task.credentials.user_ns;
     const auto sender_pid = pid ? static_cast<u32>(supplied->payload[0]) : 0;
     auto sender_uid = static_cast<u32>(supplied->payload[0] >> MINIOS_SCHED_SIGNAL_UID_SHIFT);
     if (sender_ns != ns) {
@@ -1283,8 +1317,8 @@ i64 post_user_signal(const SignalSender& sender, Task& task, u32 number, bool di
     record.number = number;
     record.code = directed ? MINIOS_SCHED_SIGNAL_TKILL_CODE : MINIOS_SCHED_SIGNAL_USER_CODE;
     {
-        sync::IrqLockGuard guard(task.process->capability_lock);
-        if (!may_signal(sender, *task.process, number)) {
+        sync::IrqLockGuard guard(task.credential_lock);
+        if (!may_signal(sender, task, number)) {
             return MINIOS_SCHED_JOB_EPERM_CODE;
         }
         if (!number || task.reap_ready) {
@@ -1424,10 +1458,10 @@ i64 ptrace_validate_options(Task& caller, u64 options) {
     if (!caller.process) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
-    if (caller.process->user_ns) {
+    if (caller.credentials.user_ns) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
-    if ((caller.process->cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN) == 0) {
+    if ((caller.credentials.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN) == 0) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
     u32 mode = 0;
@@ -1702,9 +1736,16 @@ i64 ptrace_traceme(Task& caller) {
     if (scope == proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_NO_ATTACH) {
         return MINIOS_SCHED_PTRACE_EPERM_CODE;
     }
-    if (scope == proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY &&
-        !proc::userns::capable(*parent, caller.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE)) {
-        return MINIOS_SCHED_PTRACE_EPERM_CODE;
+    if (scope == proc::ptrace::MINIOS_PROC_PTRACE_YAMA_SCOPE_CAPABILITY) {
+        const auto* const thread = member_locked(*parent, caller.process->parent_tid);
+        if (!thread) {
+            return MINIOS_SCHED_PTRACE_EPERM_CODE;
+        }
+        sync::IrqLockGuard guard(thread->credential_lock);
+        if (!proc::userns::capable(thread->credentials, caller.credentials.user_ns,
+                                   proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE)) {
+            return MINIOS_SCHED_PTRACE_EPERM_CODE;
+        }
     }
     caller.ptrace_tracer = parent;
     caller.ptrace_wait_tid = caller.process->parent_tid;
@@ -3246,18 +3287,21 @@ bool ptrace_may_access(const sched::Task& caller, const sched::Task& target, boo
     if (&caller_process == &target_process) {
         return true;
     }
-    const auto caller_uid = fs_creds ? caller_process.fsuid : caller_process.uid;
-    const auto caller_gid = fs_creds ? caller_process.fsgid : caller_process.gid;
-    const bool ids_match = caller_uid == target_process.uid && caller_uid == target_process.euid &&
-                           caller_uid == target_process.suid && caller_gid == target_process.gid &&
-                           caller_gid == target_process.egid && caller_gid == target_process.sgid;
-    const bool capable =
-        proc::userns::capable(caller_process, target_process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE);
-    if (!ids_match && !capable) {
-        return false;
-    }
-    if (!target_process.dumpable && !capable) {
-        return false;
+    const auto caller_uid = fs_creds ? caller.credentials.fsuid : caller.credentials.uid;
+    const auto caller_gid = fs_creds ? caller.credentials.fsgid : caller.credentials.gid;
+    auto capable = false;
+    {
+        sync::IrqLockGuard guard(target.credential_lock);
+        const auto& cred = target.credentials;
+        const auto uid_matches = caller_uid == cred.uid && (caller_uid == cred.euid && caller_uid == cred.suid);
+        const auto gid_matches = caller_gid == cred.gid && (caller_gid == cred.egid && caller_gid == cred.sgid);
+        capable =
+            proc::userns::capable(caller.credentials, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_PTRACE);
+        const auto ids_match = uid_matches && gid_matches;
+        const auto accessible = ids_match && target_process.dumpable.load();
+        if (!accessible && !capable) {
+            return false;
+        }
     }
     if (!attach) {
         return true;

@@ -77,7 +77,7 @@ bool charge_lock_accounts(const userns::UserNamespace* leaf, u32 real_uid, u64 b
 }
 }  // namespace
 
-bool IpcShmSegment::lock_memory(const sched::Process& caller, u64 limit_bytes) {
+bool IpcShmSegment::lock_memory(const sched::Credentials& caller, u64 limit_bytes) {
     auto& inode = *this->file->inode;
     if (inode.shm_locked) {
         return true;

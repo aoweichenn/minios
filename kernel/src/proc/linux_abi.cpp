@@ -515,14 +515,12 @@ struct Stat {
 };
 static_assert(sizeof(Stat) == 128 && offsetof(Stat, size) == 48);
 
-u32 namespace_uid(const sched::Process& process, u32 global_id) {
-    return userns::from_kernel_or_overflow(process.user_ns, global_id,
-                                           userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+u32 namespace_uid(const sched::Credentials& cred, u32 global_id) {
+    return userns::from_kernel_or_overflow(cred.user_ns, global_id, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
 }
 
-u32 namespace_gid(const sched::Process& process, u32 global_id) {
-    return userns::from_kernel_or_overflow(process.user_ns, global_id,
-                                           userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
+u32 namespace_gid(const sched::Credentials& cred, u32 global_id) {
+    return userns::from_kernel_or_overflow(cred.user_ns, global_id, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
 }
 
 u32 stat_uid(const fs::Inode& inode) {
@@ -530,7 +528,7 @@ u32 stat_uid(const fs::Inode& inode) {
     if (!task || !task->process) {
         return inode.uid;
     }
-    return namespace_uid(*task->process, inode.uid);
+    return namespace_uid(task->credentials, inode.uid);
 }
 
 u32 stat_gid(const fs::Inode& inode) {
@@ -538,30 +536,30 @@ u32 stat_gid(const fs::Inode& inode) {
     if (!task || !task->process) {
         return inode.gid;
     }
-    return namespace_gid(*task->process, inode.gid);
+    return namespace_gid(task->credentials, inode.gid);
 }
 
-bool map_uid_input(const sched::Process& process, u32 inside, u32& global) {
-    return userns::to_kernel(process.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, global);
+bool map_uid_input(const sched::Credentials& cred, u32 inside, u32& global) {
+    return userns::to_kernel(cred.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, global);
 }
 
-bool map_gid_input(const sched::Process& process, u32 inside, u32& global) {
-    return userns::to_kernel(process.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, global);
+bool map_gid_input(const sched::Credentials& cred, u32 inside, u32& global) {
+    return userns::to_kernel(cred.user_ns, inside, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, global);
 }
 
-i64 map_chown_ids(const sched::Process& process, u64 uid_arg, u64 gid_arg, u32 current_uid, u32 current_gid, u32& uid,
+i64 map_chown_ids(const sched::Credentials& cred, u64 uid_arg, u64 gid_arg, u32 current_uid, u32 current_gid, u32& uid,
                   u32& gid) {
     uid = current_uid;
     gid = current_gid;
     const auto uid_in = static_cast<u32>(uid_arg);
     const auto gid_in = static_cast<u32>(gid_arg);
     if (uid_in != UINT32_MAX) {
-        if (!map_uid_input(process, uid_in, uid)) {
+        if (!map_uid_input(cred, uid_in, uid)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
     if (gid_in != UINT32_MAX) {
-        if (!map_gid_input(process, gid_in, gid)) {
+        if (!map_gid_input(cred, gid_in, gid)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
@@ -634,14 +632,17 @@ void collect_affinity(sched::Task* task, void* raw) {
         return;
     }
     lookup.result = MINIOS_PROC_LINUX_EPERM_CODE;
-    const auto* const caller = lookup.caller.process;
-    const auto* const target = task->process;
-    if (!caller || !target) {
+    if (!lookup.caller.process || !task->process) {
         return;
     }
-    const auto owner = caller->euid == target->uid || caller->euid == target->euid;
-    if (!owner && !userns::capable(*caller, target->user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_NICE)) {
-        return;
+    {
+        sync::IrqLockGuard guard(task->credential_lock);
+        const auto& caller = lookup.caller.credentials;
+        const auto& target = task->credentials;
+        const auto owner = caller.euid == target.uid || caller.euid == target.euid;
+        if (!owner && !userns::capable(caller, target.user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_NICE)) {
+            return;
+        }
     }
     lookup.result = container::set_task_cpus(*task, lookup.mask) ? 0 : MINIOS_PROC_LINUX_EINVAL_CODE;
 }
@@ -1079,7 +1080,7 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     if (!task.process) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     LinuxSockFprog program{};
     if (!copy_from_user(&program, address, sizeof(program))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -1087,8 +1088,7 @@ i64 install_seccomp_filter(sched::Task& task, u64 flags, vaddr_t address) {
     if (!program.len || program.len > proc::seccomp::MINIOS_PROC_SECCOMP_MAX_INSNS) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto allowed =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+    const auto allowed = proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!task.no_new_privs && !allowed) {
         return MINIOS_PROC_LINUX_EACCES_CODE;
     }
@@ -1335,13 +1335,13 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return mdwe_control(*task.mm, option, arg2);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_DUMPABLE) {
-        return process.dumpable ? 1 : 0;
+        return process.dumpable.load() ? 1 : 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_DUMPABLE) {
         if (arg2 > 1) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        process.dumpable = arg2 != 0;
+        process.dumpable.store(arg2 != 0);
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_CHILD_SUBREAPER) {
@@ -1384,7 +1384,8 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return thp_control(task.mm, option, arg2, arg3);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_IO_FLUSHER) {
-        const auto allowed = proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+        const auto allowed =
+            proc::userns::capable(task.credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
         if (!allowed || arg3) {
             return allowed ? MINIOS_PROC_LINUX_EINVAL_CODE : MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -1395,7 +1396,8 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_IO_FLUSHER) {
-        const auto allowed = proc::userns::capable(process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
+        const auto allowed =
+            proc::userns::capable(task.credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -1436,11 +1438,11 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         if (arg2 > sched::MINIOS_SCHED_SIGNAL_NUMBER_LIMIT) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        task.pdeath_signal = static_cast<u32>(arg2);
+        task.pdeath_signal.store(static_cast<u32>(arg2));
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_PDEATHSIG) {
-        u32 signal = task.pdeath_signal;
+        const auto signal = task.pdeath_signal.load();
         return copy_to_user(arg2, &signal, sizeof(signal)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_NAME) {
@@ -1467,50 +1469,50 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         memcpy(name, task.name, copied);
         return copy_to_user(arg2, name, sizeof(name)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    sync::IrqLockGuard capabilities(process.capability_lock);
+    sync::IrqLockGuard capabilities(task.credential_lock);
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS) {
-        return (process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) != 0;
+        return (task.credentials.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) != 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS) {
         if (arg2 > 1) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        if (process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK_LOCKED) {
+        if (task.credentials.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK_LOCKED) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         if (arg2) {
-            process.securebits |= sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+            task.credentials.securebits |= sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
         } else {
-            process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+            task.credentials.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
         }
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS) {
-        return static_cast<i64>(process.securebits);
+        return static_cast<i64>(task.credentials.securebits);
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS) {
-        const auto lock_change =
-            ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK) >> 1) & (process.securebits ^ arg2);
+        const auto lock_change = ((task.credentials.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK) >> 1) &
+                                 (task.credentials.securebits ^ arg2);
         if (lock_change != 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK & ~arg2) != 0) {
+        if ((task.credentials.securebits & sched::MINIOS_SCHED_SECUREBITS_LOCK_MASK & ~arg2) != 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         if ((arg2 & ~sched::MINIOS_SCHED_SECUREBITS_ALL_MASK) != 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if ((process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
+        if ((task.credentials.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        process.securebits = arg2;
+        task.credentials.securebits = arg2;
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_CAPBSET_READ) {
         if (arg3 || !valid_ambient_capability(arg2)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        return (process.cap_bounding & (1ULL << arg2)) != 0;
+        return (task.credentials.cap_bounding & (1ULL << arg2)) != 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_CAPBSET_DROP) {
         if (arg3) {
@@ -1519,10 +1521,10 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         if (!valid_ambient_capability(arg2)) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        if ((process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
+        if ((task.credentials.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) == 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        process.cap_bounding &= ~(1ULL << arg2);
+        task.credentials.cap_bounding &= ~(1ULL << arg2);
         return 0;
     }
     if (option != MINIOS_PROC_LINUX_PRCTL_CAP_AMBIENT) {
@@ -1532,7 +1534,7 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
         if (arg3) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
-        process.cap_ambient = 0;
+        task.credentials.cap_ambient = 0;
         return 0;
     }
     if (!valid_ambient_capability(arg3)) {
@@ -1540,22 +1542,22 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
     }
     const auto mask = 1ULL << arg3;
     if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_IS_SET) {
-        return (process.cap_ambient & mask) != 0;
+        return (task.credentials.cap_ambient & mask) != 0;
     }
     if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_RAISE) {
         const auto ambient_blocked =
-            (process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_CAP_AMBIENT_RAISE_MASK) != 0;
-        if (ambient_blocked || (process.cap_permitted & mask) == 0) {
+            (task.credentials.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_CAP_AMBIENT_RAISE_MASK) != 0;
+        if (ambient_blocked || (task.credentials.cap_permitted & mask) == 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if ((process.cap_inheritable & mask) == 0) {
+        if ((task.credentials.cap_inheritable & mask) == 0) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        process.cap_ambient |= mask;
+        task.credentials.cap_ambient |= mask;
         return 0;
     }
     if (arg2 == MINIOS_PROC_LINUX_CAP_AMBIENT_LOWER) {
-        process.cap_ambient &= ~mask;
+        task.credentials.cap_ambient &= ~mask;
         return 0;
     }
     return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -1647,7 +1649,7 @@ i64 open_by_handle_at_call(sched::Task& task, i32 mount_fd, u64 handle, u64 flag
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (!proc::userns::capable(*task.process, nullptr, MINIOS_PROC_LINUX_CAP_DAC_READ_SEARCH)) {
+    if (!proc::userns::capable(task.credentials, nullptr, MINIOS_PROC_LINUX_CAP_DAC_READ_SEARCH)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     fs::File* opened = nullptr;
@@ -1852,8 +1854,8 @@ i64 statx_at(sched::Task& task, i32 dirfd, vaddr_t source, u64 flags, u64 mask, 
     return copy_to_user(dst, &data, sizeof(data)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
-bool has_capability(const sched::Process& process, u64 capability);
-bool has_inode_capability(const sched::Process& process, const fs::Inode& inode, u64 capability);
+bool has_capability(const sched::Credentials& cred, u64 capability);
+bool has_inode_capability(const sched::Credentials& cred, const fs::Inode& inode, u64 capability);
 
 i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_address, u64 flags) {
     if (flags & ~MINIOS_PROC_LINUX_AT_SYMLINK_NOFOLLOW_FLAG) {
@@ -1879,8 +1881,8 @@ i64 utimensat_call(sched::Task& task, i32 dirfd, vaddr_t source, vaddr_t times_a
     if (fs::mount_readonly(*inode)) {
         return MINIOS_PROC_LINUX_EROFS_CODE;
     }
-    if (!has_inode_capability(*task.process, *inode, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
-        task.process->fsuid != inode->uid) {
+    if (!has_inode_capability(task.credentials, *inode, sched::MINIOS_SCHED_CAPABILITY_BIT_FOWNER) &&
+        task.credentials.fsuid != inode->uid) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto now = fs::current_time_ns();
@@ -2185,7 +2187,7 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
             u32 uid = 0;
             u32 gid = 0;
             const auto mapped =
-                map_chown_ids(*task.process, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
+                map_chown_ids(task.credentials, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
             if (mapped) {
                 return mapped;
             }
@@ -2211,7 +2213,7 @@ i64 chown_call(sched::Task& task, i32 dirfd, vaddr_t source, u64 uid_arg, u64 gi
     }
     u32 uid = 0;
     u32 gid = 0;
-    const auto mapped = map_chown_ids(*task.process, uid_arg, gid_arg, inode->uid, inode->gid, uid, gid);
+    const auto mapped = map_chown_ids(task.credentials, uid_arg, gid_arg, inode->uid, inode->gid, uid, gid);
     if (mapped) {
         return mapped;
     }
@@ -2228,7 +2230,7 @@ i64 fchown_call(sched::Task& task, u64 number, u64 uid_arg, u64 gid_arg) {
     }
     u32 uid = 0;
     u32 gid = 0;
-    const auto mapped = map_chown_ids(*task.process, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
+    const auto mapped = map_chown_ids(task.credentials, uid_arg, gid_arg, file->inode->uid, file->inode->gid, uid, gid);
     if (mapped) {
         return mapped;
     }
@@ -2252,66 +2254,67 @@ struct CapabilityUserData {
     u32 inheritable;
 };
 
-bool has_capability(const sched::Process& process, u64 capability) {
-    return (process.cap_effective & capability) != 0;
+bool has_capability(const sched::Credentials& cred, u64 capability) {
+    return (cred.cap_effective & capability) != 0;
 }
 
-bool has_inode_capability(const sched::Process& process, const fs::Inode& inode, u64 capability) {
-    if ((process.cap_effective & capability) == 0) {
+bool has_inode_capability(const sched::Credentials& cred, const fs::Inode& inode, u64 capability) {
+    if ((cred.cap_effective & capability) == 0) {
         return false;
     }
-    if (!process.user_ns) {
+    if (!cred.user_ns) {
         return true;
     }
     u32 mapped = 0;
-    if (!userns::from_kernel(process.user_ns, inode.uid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, mapped)) {
+    if (!userns::from_kernel(cred.user_ns, inode.uid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, mapped)) {
         return false;
     }
-    return userns::from_kernel(process.user_ns, inode.gid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped);
+    return userns::from_kernel(cred.user_ns, inode.gid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped);
 }
 
-bool credential_ids_changed(sched::Process& process, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
-    if (process.euid != old_euid) {
+bool credential_ids_changed(const sched::Credentials& cred, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
+    if (cred.euid != old_euid) {
         return true;
     }
-    if (process.egid != old_egid) {
+    if (cred.egid != old_egid) {
         return true;
     }
-    if (process.fsuid != old_fsuid) {
+    if (cred.fsuid != old_fsuid) {
         return true;
     }
-    return process.fsgid != old_fsgid;
+    return cred.fsgid != old_fsgid;
 }
 
-void reset_dumpable_on_credentials(sched::Process& process, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
-    if (credential_ids_changed(process, old_euid, old_egid, old_fsuid, old_fsgid)) {
-        process.dumpable = false;
+void reset_dumpable_on_credentials(sched::Task& task, u32 old_euid, u32 old_egid, u32 old_fsuid, u32 old_fsgid) {
+    if (credential_ids_changed(task.credentials, old_euid, old_egid, old_fsuid, old_fsgid)) {
+        task.process->dumpable.store(false);
+        task.pdeath_signal.store(0);
     }
 }
 
 // The caller publishes UID changes and capability fixups under one lock.
-void apply_uid_capability_fixup(sched::Process& process, u32 old_uid, u32 old_euid, u32 old_suid) {
-    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
+void apply_uid_capability_fixup(sched::Credentials& cred, u32 old_uid, u32 old_euid, u32 old_suid) {
+    if ((cred.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return;
     }
     u32 root_uid = 0;
-    if (!userns::to_kernel(process.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
+    if (!userns::to_kernel(cred.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
         return;
     }
     const auto old_root = old_uid == root_uid || old_euid == root_uid || old_suid == root_uid;
-    const auto new_nonroot = process.uid != root_uid && process.euid != root_uid && process.suid != root_uid;
+    const auto new_nonroot = cred.uid != root_uid && cred.euid != root_uid && cred.suid != root_uid;
     if (old_root && new_nonroot) {
-        if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) == 0) {
-            process.cap_permitted = 0;
-            process.cap_effective = 0;
+        if ((cred.securebits & sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK) == 0) {
+            cred.cap_permitted = 0;
+            cred.cap_effective = 0;
         }
-        process.cap_ambient = 0;
+        cred.cap_ambient = 0;
     }
-    if (old_euid == root_uid && process.euid != root_uid) {
-        process.cap_effective = 0;
+    if (old_euid == root_uid && cred.euid != root_uid) {
+        cred.cap_effective = 0;
     }
-    if (old_euid != root_uid && process.euid == root_uid) {
-        process.cap_effective = process.cap_permitted;
+    if (old_euid != root_uid && cred.euid == root_uid) {
+        cred.cap_effective = cred.cap_permitted;
     }
 }
 
@@ -2353,13 +2356,13 @@ void collect_capabilities(sched::Task* candidate, void* raw) {
     if (lookup.tid && container::pid_in_namespace(*candidate, lookup.caller.pid_ns) != lookup.tid) {
         return;
     }
-    const auto& process = *candidate->process;
-    sync::IrqLockGuard guard(process.capability_lock);
+    const auto& cred = candidate->credentials;
+    sync::IrqLockGuard guard(candidate->credential_lock);
     for (usize i = 0; i < MINIOS_PROC_LINUX_CAP_DATA_WORDS; ++i) {
         const auto shift = i * MINIOS_PROC_LINUX_CAP_WORD_BITS;
-        lookup.data[i].effective = static_cast<u32>(process.cap_effective >> shift);
-        lookup.data[i].permitted = static_cast<u32>(process.cap_permitted >> shift);
-        lookup.data[i].inheritable = static_cast<u32>(process.cap_inheritable >> shift);
+        lookup.data[i].effective = static_cast<u32>(cred.cap_effective >> shift);
+        lookup.data[i].permitted = static_cast<u32>(cred.cap_permitted >> shift);
+        lookup.data[i].inheritable = static_cast<u32>(cred.cap_inheritable >> shift);
     }
     lookup.found = true;
 }
@@ -2433,11 +2436,11 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     effective &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     permitted &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     inheritable &= sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    auto& process = *task.process;
-    sync::IrqLockGuard guard(process.capability_lock);
-    const auto old_permitted = process.cap_permitted;
-    const auto old_inheritable = process.cap_inheritable;
-    const auto setpcap_allowed = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) != 0;
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
+    const auto old_permitted = cred.cap_permitted;
+    const auto old_inheritable = cred.cap_inheritable;
+    const auto setpcap_allowed = (cred.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETPCAP) != 0;
     if (effective & ~permitted) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -2447,89 +2450,90 @@ i64 capset_call(sched::Task& task, vaddr_t header_address, vaddr_t data_address)
     if (!setpcap_allowed && (inheritable & ~(old_inheritable | old_permitted)) != 0) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (inheritable & ~(old_inheritable | process.cap_bounding)) {
+    if (inheritable & ~(old_inheritable | cred.cap_bounding)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    process.cap_effective = effective;
-    process.cap_permitted = permitted;
-    process.cap_inheritable = inheritable;
-    process.cap_ambient &= permitted & inheritable;
+    cred.cap_effective = effective;
+    cred.cap_permitted = permitted;
+    cred.cap_inheritable = inheritable;
+    cred.cap_ambient &= permitted & inheritable;
     return 0;
 }
 
-bool map_optional_uid(const sched::Process& process, u32 inside, u32& global) {
+bool map_optional_uid(const sched::Credentials& cred, u32 inside, u32& global) {
     if (inside == UINT32_MAX) {
         global = UINT32_MAX;
         return true;
     }
-    return map_uid_input(process, inside, global);
+    return map_uid_input(cred, inside, global);
 }
 
-bool map_optional_gid(const sched::Process& process, u32 inside, u32& global) {
+bool map_optional_gid(const sched::Credentials& cred, u32 inside, u32& global) {
     if (inside == UINT32_MAX) {
         global = UINT32_MAX;
         return true;
     }
-    return map_gid_input(process, inside, global);
+    return map_gid_input(cred, inside, global);
 }
 
 i64 set_uid_call(sched::Task& task, u32 inside_id) {
-    auto& process = *task.process;
-    sync::IrqLockGuard guard(process.capability_lock);
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 id = 0;
-    if (!map_uid_input(process, inside_id, id)) {
+    if (!map_uid_input(cred, inside_id, id)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_uid = process.uid;
-    const auto old_euid = process.euid;
-    const auto old_suid = process.suid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
-        const auto valid_uid = id == process.uid || id == process.euid || id == process.suid;
+    const auto old_uid = cred.uid;
+    const auto old_euid = cred.euid;
+    const auto old_suid = cred.suid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
+        const auto valid_uid = id == cred.uid || id == cred.euid || id == cred.suid;
         if (!valid_uid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        process.euid = id;
-        process.fsuid = process.euid;
-        apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
-        reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+        cred.euid = id;
+        cred.fsuid = cred.euid;
+        apply_uid_capability_fixup(cred, old_uid, old_euid, old_suid);
+        reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
         return 0;
     }
-    process.uid = id;
-    process.euid = id;
-    process.suid = id;
-    process.fsuid = process.euid;
-    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.uid = id;
+    cred.euid = id;
+    cred.suid = id;
+    cred.fsuid = cred.euid;
+    apply_uid_capability_fixup(cred, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
 i64 set_gid_call(sched::Task& task, u32 inside_id) {
-    auto& process = *task.process;
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 id = 0;
-    if (!map_gid_input(process, inside_id, id)) {
+    if (!map_gid_input(cred, inside_id, id)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_euid = process.euid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
-        if (id != process.gid && id != process.egid) {
+    const auto old_euid = cred.euid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
+        if (id != cred.gid && id != cred.egid) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        process.egid = id;
-        process.fsgid = process.egid;
-        reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+        cred.egid = id;
+        cred.fsgid = cred.egid;
+        reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
         return 0;
     }
-    process.gid = id;
-    process.egid = id;
-    process.sgid = id;
-    process.fsgid = process.egid;
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.gid = id;
+    cred.egid = id;
+    cred.sgid = id;
+    cred.fsgid = cred.egid;
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -2538,164 +2542,166 @@ bool valid_id(u32 id, u32 a, u32 b, u32 c) {
 }
 
 i64 setreuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid) {
-    auto& process = *task.process;
-    sync::IrqLockGuard guard(process.capability_lock);
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 ruid = 0;
     u32 euid = 0;
-    if (!map_optional_uid(process, inside_ruid, ruid)) {
+    if (!map_optional_uid(cred, inside_ruid, ruid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_uid(process, inside_euid, euid)) {
+    if (!map_optional_uid(cred, inside_euid, euid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_uid = process.uid;
-    const auto old_euid = process.euid;
-    const auto old_suid = process.suid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
-        if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
+    const auto old_uid = cred.uid;
+    const auto old_euid = cred.euid;
+    const auto old_suid = cred.suid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
+        if (ruid != UINT32_MAX && !valid_id(ruid, cred.uid, cred.euid, cred.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (euid != UINT32_MAX && !valid_id(euid, process.uid, process.euid, process.suid)) {
+        if (euid != UINT32_MAX && !valid_id(euid, cred.uid, cred.euid, cred.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
     if (ruid != UINT32_MAX) {
-        process.uid = ruid;
+        cred.uid = ruid;
     }
     if (euid != UINT32_MAX) {
-        process.euid = euid;
-        process.suid = euid;
+        cred.euid = euid;
+        cred.suid = euid;
     }
-    process.fsuid = process.euid;
-    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.fsuid = cred.euid;
+    apply_uid_capability_fixup(cred, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
 i64 setregid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid) {
-    auto& process = *task.process;
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 rgid = 0;
     u32 egid = 0;
-    if (!map_optional_gid(process, inside_rgid, rgid)) {
+    if (!map_optional_gid(cred, inside_rgid, rgid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_gid(process, inside_egid, egid)) {
+    if (!map_optional_gid(cred, inside_egid, egid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_euid = process.euid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
-        if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
+    const auto old_euid = cred.euid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
+        if (rgid != UINT32_MAX && !valid_id(rgid, cred.gid, cred.egid, cred.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (egid != UINT32_MAX && !valid_id(egid, process.gid, process.egid, process.sgid)) {
+        if (egid != UINT32_MAX && !valid_id(egid, cred.gid, cred.egid, cred.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
     if (rgid != UINT32_MAX) {
-        process.gid = rgid;
+        cred.gid = rgid;
     }
     if (egid != UINT32_MAX) {
-        process.egid = egid;
-        process.sgid = egid;
+        cred.egid = egid;
+        cred.sgid = egid;
     }
-    process.fsgid = process.egid;
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.fsgid = cred.egid;
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
 i64 setresuid_call(sched::Task& task, u32 inside_ruid, u32 inside_euid, u32 inside_suid) {
-    auto& process = *task.process;
-    sync::IrqLockGuard guard(process.capability_lock);
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 ruid = 0;
     u32 euid = 0;
     u32 suid = 0;
-    if (!map_optional_uid(process, inside_ruid, ruid)) {
+    if (!map_optional_uid(cred, inside_ruid, ruid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_uid(process, inside_euid, euid)) {
+    if (!map_optional_uid(cred, inside_euid, euid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_uid(process, inside_suid, suid)) {
+    if (!map_optional_uid(cred, inside_suid, suid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_uid = process.uid;
-    const auto old_euid = process.euid;
-    const auto old_suid = process.suid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
-        if (ruid != UINT32_MAX && !valid_id(ruid, process.uid, process.euid, process.suid)) {
+    const auto old_uid = cred.uid;
+    const auto old_euid = cred.euid;
+    const auto old_suid = cred.suid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID)) {
+        if (ruid != UINT32_MAX && !valid_id(ruid, cred.uid, cred.euid, cred.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (euid != UINT32_MAX && !valid_id(euid, process.uid, process.euid, process.suid)) {
+        if (euid != UINT32_MAX && !valid_id(euid, cred.uid, cred.euid, cred.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (suid != UINT32_MAX && !valid_id(suid, process.uid, process.euid, process.suid)) {
+        if (suid != UINT32_MAX && !valid_id(suid, cred.uid, cred.euid, cred.suid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
     if (ruid != UINT32_MAX) {
-        process.uid = ruid;
+        cred.uid = ruid;
     }
     if (euid != UINT32_MAX) {
-        process.euid = euid;
+        cred.euid = euid;
     }
     if (suid != UINT32_MAX) {
-        process.suid = suid;
+        cred.suid = suid;
     }
-    process.fsuid = process.euid;
-    apply_uid_capability_fixup(process, old_uid, old_euid, old_suid);
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.fsuid = cred.euid;
+    apply_uid_capability_fixup(cred, old_uid, old_euid, old_suid);
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
 i64 setresgid_call(sched::Task& task, u32 inside_rgid, u32 inside_egid, u32 inside_sgid) {
-    auto& process = *task.process;
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
     u32 rgid = 0;
     u32 egid = 0;
     u32 sgid = 0;
-    if (!map_optional_gid(process, inside_rgid, rgid)) {
+    if (!map_optional_gid(cred, inside_rgid, rgid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_gid(process, inside_egid, egid)) {
+    if (!map_optional_gid(cred, inside_egid, egid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!map_optional_gid(process, inside_sgid, sgid)) {
+    if (!map_optional_gid(cred, inside_sgid, sgid)) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto old_euid = process.euid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
-        if (rgid != UINT32_MAX && !valid_id(rgid, process.gid, process.egid, process.sgid)) {
+    const auto old_euid = cred.euid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
+        if (rgid != UINT32_MAX && !valid_id(rgid, cred.gid, cred.egid, cred.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (egid != UINT32_MAX && !valid_id(egid, process.gid, process.egid, process.sgid)) {
+        if (egid != UINT32_MAX && !valid_id(egid, cred.gid, cred.egid, cred.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (sgid != UINT32_MAX && !valid_id(sgid, process.gid, process.egid, process.sgid)) {
+        if (sgid != UINT32_MAX && !valid_id(sgid, cred.gid, cred.egid, cred.sgid)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
     if (rgid != UINT32_MAX) {
-        process.gid = rgid;
+        cred.gid = rgid;
     }
     if (egid != UINT32_MAX) {
-        process.egid = egid;
+        cred.egid = egid;
     }
     if (sgid != UINT32_MAX) {
-        process.sgid = sgid;
+        cred.sgid = sgid;
     }
-    process.fsgid = process.egid;
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.fsgid = cred.egid;
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return 0;
 }
 
@@ -2703,35 +2709,35 @@ i64 setfsuid_call(sched::Task& task, u32 inside_id) {
     if (!task.process) {
         return 0;
     }
-    auto& process = *task.process;
-    sync::IrqLockGuard guard(process.capability_lock);
-    const auto old_euid = process.euid;
-    const auto old_egid = process.egid;
-    const auto old_fsgid = process.fsgid;
-    const auto old_fsuid = process.fsuid;
-    const auto result = namespace_uid(process, old_fsuid);
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
+    const auto old_euid = cred.euid;
+    const auto old_egid = cred.egid;
+    const auto old_fsgid = cred.fsgid;
+    const auto old_fsuid = cred.fsuid;
+    const auto result = namespace_uid(cred, old_fsuid);
     u32 id = 0;
-    if (!map_uid_input(process, inside_id, id)) {
+    if (!map_uid_input(cred, inside_id, id)) {
         return result;
     }
-    const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID) != 0;
-    const auto allowed = id == process.uid || id == process.euid || id == process.suid || id == old_fsuid || capability;
+    const auto capability = (cred.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETUID) != 0;
+    const auto allowed = id == cred.uid || id == cred.euid || id == cred.suid || id == old_fsuid || capability;
     if (!allowed || id == old_fsuid) {
         return result;
     }
-    process.fsuid = id;
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
-    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
+    cred.fsuid = id;
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
+    if ((cred.securebits & sched::MINIOS_SCHED_SECUREBITS_NO_SETUID_FIXUP_MASK) != 0) {
         return result;
     }
     u32 root_uid = 0;
-    if (!userns::to_kernel(process.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
+    if (!userns::to_kernel(cred.user_ns, 0, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid)) {
         return result;
     }
     if (old_fsuid == root_uid && id != root_uid) {
-        process.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
+        cred.cap_effective &= ~sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     } else if (old_fsuid != root_uid && id == root_uid) {
-        process.cap_effective |= process.cap_permitted & sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
+        cred.cap_effective |= cred.cap_permitted & sched::MINIOS_SCHED_CAPABILITY_FS_MASK;
     }
     return result;
 }
@@ -2740,54 +2746,55 @@ i64 setfsgid_call(sched::Task& task, u32 inside_id) {
     if (!task.process) {
         return 0;
     }
-    auto& process = *task.process;
-    const auto old_euid = process.euid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    const auto result = namespace_gid(process, old_fsgid);
+    auto& cred = task.credentials;
+    sync::IrqLockGuard guard(task.credential_lock);
+    const auto old_euid = cred.euid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    const auto result = namespace_gid(cred, old_fsgid);
     u32 id = 0;
-    if (!map_gid_input(process, inside_id, id)) {
+    if (!map_gid_input(cred, inside_id, id)) {
         return result;
     }
-    const auto capability = (process.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID) != 0;
-    const auto allowed = id == process.gid || id == process.egid || id == process.sgid || id == old_fsgid || capability;
+    const auto capability = (cred.cap_effective & sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID) != 0;
+    const auto allowed = id == cred.gid || id == cred.egid || id == cred.sgid || id == old_fsgid || capability;
     if (!allowed || id == old_fsgid) {
         return result;
     }
-    process.fsgid = id;
-    reset_dumpable_on_credentials(process, old_euid, old_egid, old_fsuid, old_fsgid);
+    cred.fsgid = id;
+    reset_dumpable_on_credentials(task, old_euid, old_egid, old_fsuid, old_fsgid);
     return result;
 }
 
 i64 getgroups_call(sched::Task& task, u64 size, vaddr_t list) {
-    const auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (size == 0) {
-        return process.group_count;
+        return cred.group_count;
     }
-    if (size < process.group_count) {
+    if (size < cred.group_count) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (list == 0) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
-    if (process.group_count == 0) {
+    if (cred.group_count == 0) {
         return 0;
     }
     u32 mapped[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
-    for (u32 i = 0; i < process.group_count; ++i) {
-        mapped[i] = namespace_gid(process, process.groups[i]);
+    for (u32 i = 0; i < cred.group_count; ++i) {
+        mapped[i] = namespace_gid(cred, cred.groups[i]);
     }
-    const auto bytes = process.group_count * sizeof(u32);
-    return copy_to_user(list, mapped, bytes) ? static_cast<i64>(process.group_count) : MINIOS_PROC_LINUX_EFAULT_CODE;
+    const auto bytes = cred.group_count * sizeof(u32);
+    return copy_to_user(list, mapped, bytes) ? static_cast<i64>(cred.group_count) : MINIOS_PROC_LINUX_EFAULT_CODE;
 }
 
 i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
-    auto& process = *task.process;
-    if (!has_capability(process, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
+    auto& cred = task.credentials;
+    if (!has_capability(cred, sched::MINIOS_SCHED_CAPABILITY_BIT_SETGID)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (!userns::setgroups_allowed(process.user_ns)) {
+    if (!userns::setgroups_allowed(cred.user_ns)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     if (size > sched::MINIOS_PROC_CRED_GROUP_LIMIT) {
@@ -2804,19 +2811,19 @@ i64 setgroups_call(sched::Task& task, u64 size, vaddr_t list) {
     }
     u32 global_groups[sched::MINIOS_PROC_CRED_GROUP_LIMIT]{};
     for (u64 i = 0; i < size; ++i) {
-        if (!map_gid_input(process, inside_groups[i], global_groups[i])) {
+        if (!map_gid_input(cred, inside_groups[i], global_groups[i])) {
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
     }
-    memcpy(process.groups, global_groups, size * sizeof(u32));
-    process.group_count = static_cast<u32>(size);
+    sync::IrqLockGuard guard(task.credential_lock);
+    memcpy(cred.groups, global_groups, size * sizeof(u32));
+    cred.group_count = static_cast<u32>(size);
     return 0;
 }
 
 i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
-    const auto& process = *task.process;
-    const u32 values[3]{namespace_uid(process, process.uid), namespace_uid(process, process.euid),
-                        namespace_uid(process, process.suid)};
+    const auto& cred = task.credentials;
+    const u32 values[3]{namespace_uid(cred, cred.uid), namespace_uid(cred, cred.euid), namespace_uid(cred, cred.suid)};
     if (!copy_to_user(r, &values[0], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
@@ -2830,9 +2837,8 @@ i64 getresuid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
 }
 
 i64 getresgid_call(sched::Task& task, vaddr_t r, vaddr_t e, vaddr_t s) {
-    const auto& process = *task.process;
-    const u32 values[3]{namespace_gid(process, process.gid), namespace_gid(process, process.egid),
-                        namespace_gid(process, process.sgid)};
+    const auto& cred = task.credentials;
+    const u32 values[3]{namespace_gid(cred, cred.gid), namespace_gid(cred, cred.egid), namespace_gid(cred, cred.sgid)};
     if (!copy_to_user(r, &values[0], sizeof(u32))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
     }
@@ -2917,9 +2923,9 @@ i64 set_uts_name_call(sched::Task& task, vaddr_t address, u64 length, bool domai
     if (!task.process) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     auto* const ns = task.uts_ns ? task.uts_ns : proc::container::root_uts_namespace();
-    if (!proc::userns::capable(process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+    if (!proc::userns::capable(cred, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     if (length > MINIOS_PROC_CONTAINER_UTS_NAME_CHARS) {
@@ -2940,35 +2946,19 @@ i64 set_uts_name_call(sched::Task& task, vaddr_t address, u64 length, bool domai
     return 0;
 }
 
-void install_user_namespace(sched::Process& process, userns::UserNamespace* target) {
-    userns::UserNamespace* previous = nullptr;
-    {
-        sync::IrqLockGuard guard(process.capability_lock);
-        previous = process.user_ns;
-        process.user_ns = target;
-        process.securebits = 0;
-        process.cap_inheritable = 0;
-        process.cap_permitted = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-        process.cap_effective = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-        process.cap_ambient = 0;
-        process.cap_bounding = sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    }
-    userns::put(previous);
-}
-
 i64 setns_user_namespace(sched::Task& task, proc::userns::UserNamespace* target) {
-    auto& process = *task.process;
-    if (target == process.user_ns) {
+    const auto& cred = task.credentials;
+    if (target == cred.user_ns) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!proc::userns::capable(process, target, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+    if (!proc::userns::capable(cred, target, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     proc::userns::get(target);
-    install_user_namespace(process, target);
+    sched::install_user_namespace(target);
     return 0;
 }
 
@@ -2976,17 +2966,17 @@ i64 setns_mount_namespace(sched::Task& task, proc::MountNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_chroot =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_CHROOT);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_CHROOT);
     if (!current_chroot) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3005,17 +2995,17 @@ i64 setns_uts_namespace(sched::Task& task, proc::UtsNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_admin =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!current_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3034,17 +3024,17 @@ i64 setns_ipc_namespace(sched::Task& task, proc::IpcNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_admin =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!current_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3063,17 +3053,17 @@ i64 setns_net_namespace(sched::Task& task, proc::NetworkNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_admin =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!current_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3092,17 +3082,17 @@ i64 setns_time_namespace(sched::Task& task, proc::TimeNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_admin =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!current_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3125,17 +3115,17 @@ i64 setns_cgroup_namespace(sched::Task& task, proc::CgroupNamespace* target) {
     if (!target) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if (task.group_leader().workers.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 0) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
     const auto target_admin =
-        proc::userns::capable(process, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, target->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!target_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto current_admin =
-        proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
     if (!current_admin) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
@@ -3169,7 +3159,8 @@ i64 setns_pid_namespace(sched::Task& task, proc::PidNamespace* target) {
     if (cursor != active) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    if (!proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+    if (!proc::userns::capable(task.credentials, task.credentials.user_ns,
+                               proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     proc::container::get_pid_ns(target);
@@ -3290,22 +3281,19 @@ i64 setns_call(sched::Task& task, i32 fd, u64 nstype) {
     return MINIOS_PROC_LINUX_EINVAL_CODE;
 }
 
-i64 validate_namespace_creation(const sched::Process& process, u64 flags) {
+i64 validate_namespace_creation(const sched::Credentials& cred, u64 flags) {
     const auto create_user = (flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0;
-    if (create_user && process.user_ns) {
+    if (create_user && cred.user_ns) {
         u32 mapped = 0;
-        if (!userns::from_kernel(process.user_ns, process.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND,
-                                 mapped)) {
+        if (!userns::from_kernel(cred.user_ns, cred.euid, userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, mapped)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
-        if (!userns::from_kernel(process.user_ns, process.egid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND,
-                                 mapped)) {
+        if (!userns::from_kernel(cred.user_ns, cred.egid, userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, mapped)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
     }
     if ((flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0 && !create_user) {
-        const auto allowed =
-            proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto allowed = proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -3315,8 +3303,7 @@ i64 validate_namespace_creation(const sched::Process& process, u64 flags) {
         MINIOS_PROC_LINUX_CLONE_NEWNET_FLAG | MINIOS_PROC_LINUX_CLONE_NEWTIME_FLAG |
         MINIOS_PROC_LINUX_CLONE_NEWCGROUP_FLAG;
     if (!create_user && (flags & MINIOS_PROC_LINUX_OTHER_NAMESPACE_MASK) != 0) {
-        const auto allowed =
-            proc::userns::capable(process, process.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto allowed = proc::userns::capable(cred, cred.user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
@@ -3325,16 +3312,16 @@ i64 validate_namespace_creation(const sched::Process& process, u64 flags) {
 }
 
 i64 create_clone_namespaces(sched::Task& task, u64 flags, proc::container::CloneNamespaces& namespaces) {
-    auto& process = *task.process;
+    const auto& cred = task.credentials;
     if ((flags & MINIOS_PROC_LINUX_CLONE_NEWUSER_FLAG) != 0) {
-        const auto can_setfcap = (process.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
-        namespaces.user_ns = userns::create(process.user_ns, process.euid, process.egid, can_setfcap,
-                                            process.memory_lock_limits().soft_bytes);
+        const auto can_setfcap = (cred.cap_effective & userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
+        namespaces.user_ns = userns::create(cred.user_ns, cred.euid, cred.egid, can_setfcap,
+                                            task.process->memory_lock_limits().soft_bytes);
         if (!namespaces.user_ns) {
             return MINIOS_PROC_LINUX_ENOMEM_CODE;
         }
     }
-    auto* const owner = namespaces.user_ns ? namespaces.user_ns : process.user_ns;
+    auto* const owner = namespaces.user_ns ? namespaces.user_ns : cred.user_ns;
     if ((flags & MINIOS_PROC_LINUX_CLONE_NEWPID_FLAG) != 0) {
         auto* const active = task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
         namespaces.pid_ns = proc::container::create_pid_ns("pid", active);
@@ -3482,7 +3469,7 @@ i64 validate_set_tid_request(sched::Task& task, const SetTidArray& request, cons
     if (!task.process || !target_ns) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
-    if (!userns::capable(*task.process, task.process->user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+    if (!userns::capable(task.credentials, task.credentials.user_ns, userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto target_level = target_ns->level;
@@ -3725,7 +3712,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
             return MINIOS_PROC_LINUX_EINVAL_CODE;
         }
         const auto* const owner = loaded->inode && loaded->inode->sb ? loaded->inode->sb->user_ns : nullptr;
-        if (!proc::userns::capable(*task.process, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
+        if (!proc::userns::capable(task.credentials, owner, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN)) {
             return MINIOS_PROC_LINUX_EPERM_CODE;
         }
         cgroup_file.reset(loaded.release());
@@ -3739,8 +3726,7 @@ i64 clone3_call(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t address
     }
     const sched::PidRequest pid_request{requested_tids.values, requested_tids.count};
     const sched::PidRequest* const request = requested_tids.count != 0 ? &pid_request : nullptr;
-    auto& process = *task.process;
-    const auto validation = validate_namespace_creation(process, namespace_flags);
+    const auto validation = validate_namespace_creation(task.credentials, namespace_flags);
     if (validation) {
         return validation;
     }
@@ -3804,7 +3790,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
     if (shared_vm_flags != 0 && mm_shared) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
     }
-    const auto validation = validate_namespace_creation(process, flags);
+    const auto validation = validate_namespace_creation(task.credentials, flags);
     if (validation) {
         return validation;
     }
@@ -3867,7 +3853,7 @@ i64 unshare_call(sched::Task& task, u64 flags) {
         process.handlers = replacement;
     }
     if (namespaces.user_ns) {
-        install_user_namespace(process, namespaces.user_ns);
+        sched::install_user_namespace(namespaces.user_ns);
         namespaces.user_ns = nullptr;
     }
     if (namespaces.pid_ns) {
@@ -3924,7 +3910,7 @@ i64 mmap_hugetlb(sched::Task& task, u64 address, u64 length, u64 prot, u64 flags
     if (flags & ~MINIOS_PROC_LINUX_HUGETLB_ALLOWED_FLAGS) {
         return MINIOS_PROC_LINUX_EOPNOTSUPP_CODE;
     }
-    if (!file && !userns::capable(*task.process, nullptr, userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK)) {
+    if (!file && !userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_IPC_LOCK)) {
         return MINIOS_PROC_LINUX_EPERM_CODE;
     }
     const auto reserve = !(flags & MINIOS_PROC_LINUX_MAP_NORESERVE_FLAG);
@@ -4652,7 +4638,8 @@ i64 waitid_call(i32 which, i32 id, vaddr_t dst, u64 options, vaddr_t usage) {
 
 // Linux commits a valid change before reporting a fault in the old-limit
 // output. Copy the request first so aliased input and output are safe.
-i64 update_memlock(sched::Process& process, vaddr_t input, vaddr_t output) {
+i64 update_memlock(sched::Task& task, vaddr_t input, vaddr_t output) {
+    auto& process = *task.process;
     Limit requested{};
     if (input && !copy_from_user(&requested, input, sizeof(requested))) {
         return MINIOS_PROC_LINUX_EFAULT_CODE;
@@ -4666,7 +4653,7 @@ i64 update_memlock(sched::Process& process, vaddr_t input, vaddr_t output) {
         old = {process.memlock.soft_bytes, process.memlock.hard_bytes};
         if (input) {
             if (requested.hard > old.hard &&
-                !userns::capable(process, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
+                !userns::capable(task.credentials, nullptr, userns::MINIOS_PROC_USERNS_CAP_SYS_RESOURCE)) {
                 return MINIOS_PROC_LINUX_EPERM_CODE;
             }
             process.memlock = {requested.soft, requested.hard};
@@ -4685,7 +4672,7 @@ i64 update_limit(sched::Task& task, u64 pid, u64 resource, vaddr_t input, vaddr_
         return MINIOS_PROC_LINUX_ESRCH_CODE;
     }
     if (resource == MINIOS_PROC_LINUX_MEMLOCK_RESOURCE && task.process) {
-        return update_memlock(*task.process, input, output);
+        return update_memlock(task, input, output);
     }
     if (resource != MINIOS_PROC_LINUX_NOFILE_RESOURCE) {
         return MINIOS_PROC_LINUX_EINVAL_CODE;
@@ -5012,8 +4999,8 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
         if (!task.process) {
             return MINIOS_PROC_LINUX_EACCES_CODE;
         }
-        const auto allowed =
-            proc::userns::capable(*task.process, task.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto allowed = proc::userns::capable(task.credentials, task.credentials.user_ns,
+                                                   proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EACCES_CODE;
         }
@@ -5043,8 +5030,8 @@ i64 ptrace_call(sched::Task& task, u64 request, u64 pid_arg, u64 address, u64 da
         if (!task.process) {
             return MINIOS_PROC_LINUX_EACCES_CODE;
         }
-        const auto allowed =
-            proc::userns::capable(*task.process, task.process->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
+        const auto allowed = proc::userns::capable(task.credentials, task.credentials.user_ns,
+                                                   proc::userns::MINIOS_PROC_USERNS_CAP_SYS_ADMIN);
         if (!allowed) {
             return MINIOS_PROC_LINUX_EACCES_CODE;
         }
@@ -6040,8 +6027,7 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
                 if (namespace_flags == 0) {
                     return sched::fork_current_task(&frame, false, nullptr, nullptr, event, options);
                 }
-                auto& process = *task->process;
-                const auto validation = validate_namespace_creation(process, namespace_flags);
+                const auto validation = validate_namespace_creation(task->credentials, namespace_flags);
                 if (validation) {
                     return validation;
                 }
@@ -6185,16 +6171,16 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
             return umask_call(*task, a);
         }
         case MINIOS_PROC_LINUX_GETUID_NUMBER: {
-            return task->process ? namespace_uid(*task->process, task->process->uid) : 0;
+            return task->process ? namespace_uid(task->credentials, task->credentials.uid) : 0;
         }
         case MINIOS_PROC_LINUX_GETEUID_NUMBER: {
-            return task->process ? namespace_uid(*task->process, task->process->euid) : 0;
+            return task->process ? namespace_uid(task->credentials, task->credentials.euid) : 0;
         }
         case MINIOS_PROC_LINUX_GETGID_NUMBER: {
-            return task->process ? namespace_gid(*task->process, task->process->gid) : 0;
+            return task->process ? namespace_gid(task->credentials, task->credentials.gid) : 0;
         }
         case MINIOS_PROC_LINUX_GETEGID_NUMBER: {
-            return task->process ? namespace_gid(*task->process, task->process->egid) : 0;
+            return task->process ? namespace_gid(task->credentials, task->credentials.egid) : 0;
         }
         case MINIOS_PROC_LINUX_BRK_NUMBER: {
             return static_cast<i64>(mm::mm_brk(task->mm, a));

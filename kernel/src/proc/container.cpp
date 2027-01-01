@@ -1093,7 +1093,7 @@ bool time_offset_against_base(i64 offset, u64 base) {
 }
 }  // namespace
 
-i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Process& writer, const char* text, usize length) {
+i64 write_time_namespace_offsets(TimeNamespace* ns, const sched::Credentials& writer, const char* text, usize length) {
     if (!ns || ns == &g_root_time_ns) {
         return MINIOS_PROC_CONTAINER_TIME_EACCES_CODE;
     }
@@ -1216,7 +1216,7 @@ MountNamespace* create_mnt_ns(const char* name, const char* root_path) {
         return nullptr;
     }
     const auto* const task = sched::current();
-    auto* const owner = task && task->process ? task->process->user_ns : nullptr;
+    auto* const owner = task && task->process ? task->credentials.user_ns : nullptr;
     ns->upper = fs::create_tmpfs(owner);
     if (!ns->upper) {
         delete backing;

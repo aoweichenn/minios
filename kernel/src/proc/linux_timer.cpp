@@ -936,7 +936,8 @@ i64 clock_settime_call(sched::Task& task, u64 clock_id, u64 request) {
     if (!task.process) {
         return MINIOS_PROC_TIMER_ERR_EPERM;
     }
-    const auto allowed = proc::userns::capable(*task.process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_TIME);
+    const auto allowed =
+        proc::userns::capable(task.credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_SYS_TIME);
     if (!allowed) {
         return MINIOS_PROC_TIMER_ERR_EPERM;
     }

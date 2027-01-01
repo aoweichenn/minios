@@ -8,6 +8,7 @@ struct UserNamespace;
 
 namespace sched {
 struct Task;
+struct Credentials;
 struct Process;
 }  // namespace sched
 
@@ -35,19 +36,19 @@ struct LinuxIpcPerm {
 
     // Caller holds the namespace lock and has authorized IPC_SET. Map both
     // IDs or leave both kernel IDs untouched. No allocation or blocking.
-    [[nodiscard]] bool map_owner(const sched::Process& caller, u32& owner_uid, u32& owner_gid) const;
+    [[nodiscard]] bool map_owner(const sched::Credentials& caller, u32& owner_uid, u32& owner_gid) const;
 };
 constexpr usize MINIOS_PROC_IPC_PERM_ABI_BYTES = 48;
 static_assert(sizeof(LinuxIpcPerm) == MINIOS_PROC_IPC_PERM_ABI_BYTES);
 
 // Project all four kernel IDs into the reader's user namespace. Unmapped
 // values use the overflow ID. Borrowed inputs, bounded by the map extent limit.
-[[nodiscard]] LinuxIpcPerm ipc_status_permissions(const sched::Process& caller, i32 key, IpcAccess access);
+[[nodiscard]] LinuxIpcPerm ipc_status_permissions(const sched::Credentials& caller, i32 key, IpcAccess access);
 
 // The caller holds the IPC namespace lock and borrows the credentials
 // and namespace for this call. Fold requested mode classes into one
 // access mask. No allocation or blocking, bounded by the group list.
-[[nodiscard]] bool ipc_access_allowed(const sched::Process& process, const proc::userns::UserNamespace* owner,
+[[nodiscard]] bool ipc_access_allowed(const sched::Credentials& cred, const proc::userns::UserNamespace* owner,
                                       IpcAccess access, u32 requested);
 
 [[nodiscard]] i64 ipc_msgget(sched::Task& task, i32 key, i32 flags);

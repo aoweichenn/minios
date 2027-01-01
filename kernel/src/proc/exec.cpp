@@ -302,7 +302,7 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
             const auto* const fs_ns = file->inode->sb ? file->inode->sb->user_ns : nullptr;
             const auto* const current_task = sched::current();
             const auto* const process = current_task ? current_task->process : nullptr;
-            const auto* const current_ns = process ? process->user_ns : nullptr;
+            const auto* const current_ns = process ? current_task->credentials.user_ns : nullptr;
             bool allowed = proc::userns::in_userns(fs_ns, current_ns);
             if (allowed) {
                 const auto raw_root =
@@ -343,16 +343,17 @@ i64 read_file_bytes(const char* path, FileBytes& out, fs::detail::FileCapabiliti
     return 0;
 }
 
-bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& identity,
+bool apply_exec_capabilities(sched::Task& task, const ExecFileIdentity& identity,
                              const fs::detail::FileCapabilities& capabilities, bool no_new_privs) {
-    sync::IrqLockGuard guard(process.capability_lock);
-    const auto old_uid = process.uid;
-    const auto old_euid = process.euid;
-    const auto old_gid = process.gid;
-    const auto old_egid = process.egid;
-    const auto old_fsuid = process.fsuid;
-    const auto old_fsgid = process.fsgid;
-    const auto old_permitted = process.cap_permitted;
+    sync::IrqLockGuard guard(task.credential_lock);
+    auto& cred = task.credentials;
+    const auto old_uid = cred.uid;
+    const auto old_euid = cred.euid;
+    const auto old_gid = cred.gid;
+    const auto old_egid = cred.egid;
+    const auto old_fsuid = cred.fsuid;
+    const auto old_fsgid = cred.fsgid;
+    const auto old_permitted = cred.cap_permitted;
     const bool setuid =
         !no_new_privs && !identity.nosuid && (identity.mode & fs::MINIOS_FS_PERMISSION_SETUID_MASK) != 0;
     constexpr u32 MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK = fs::MINIOS_FS_PERMISSION_EXECUTE_MASK
@@ -362,29 +363,29 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
         (identity.mode & (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK)) ==
             (fs::MINIOS_FS_PERMISSION_SETGID_MASK | MINIOS_PROC_EXEC_GROUP_EXECUTE_MASK);
     if (setuid) {
-        process.euid = identity.uid;
+        cred.euid = identity.uid;
     }
     if (setgid) {
-        process.egid = identity.gid;
+        cred.egid = identity.gid;
     }
     const bool has_fcap = capabilities.present && !identity.nosuid && identity.file_caps_allowed;
     auto effective = has_fcap && capabilities.effective;
     auto permitted = 0ULL;
     if (has_fcap) {
-        const auto file_permitted = capabilities.permitted & process.cap_bounding;
-        const auto inherited = process.cap_inheritable & capabilities.inheritable;
+        const auto file_permitted = capabilities.permitted & cred.cap_bounding;
+        const auto inherited = cred.cap_inheritable & capabilities.inheritable;
         permitted = file_permitted | inherited;
     }
-    if ((process.securebits & sched::MINIOS_SCHED_SECUREBITS_NOROOT_MASK) == 0) {
+    if ((cred.securebits & sched::MINIOS_SCHED_SECUREBITS_NOROOT_MASK) == 0) {
         u32 root_uid = 0;
-        const auto has_root = proc::userns::to_kernel(process.user_ns, 0,
-                                                      proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid);
-        const auto new_effective_root = has_root && process.euid == root_uid;
-        const auto new_real_root = has_root && process.uid == root_uid;
+        const auto has_root =
+            proc::userns::to_kernel(cred.user_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, root_uid);
+        const auto new_effective_root = has_root && cred.euid == root_uid;
+        const auto new_real_root = has_root && cred.uid == root_uid;
         const auto setuid_root = has_fcap && (!has_root || old_uid != root_uid) && new_effective_root;
         if (!setuid_root) {
             if (new_effective_root || new_real_root) {
-                permitted = process.cap_bounding | process.cap_inheritable;
+                permitted = cred.cap_bounding | cred.cap_inheritable;
             }
             if (new_effective_root) {
                 effective = true;
@@ -395,29 +396,29 @@ bool apply_exec_capabilities(sched::Process& process, const ExecFileIdentity& id
     if (no_new_privs && (permitted & ~old_permitted) != 0) {
         permitted &= old_permitted;
     }
-    const auto id_changed = process.euid != old_euid || process.egid != old_egid;
+    const auto id_changed = cred.euid != old_euid || cred.egid != old_egid;
     if (has_fcap || id_changed) {
-        process.cap_ambient = 0;
+        cred.cap_ambient = 0;
     }
-    permitted |= process.cap_ambient;
-    process.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
-    process.cap_effective = (effective ? permitted : process.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    permitted |= cred.cap_ambient;
+    cred.cap_permitted = permitted & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
+    cred.cap_effective = (effective ? permitted : cred.cap_ambient) & sched::MINIOS_SCHED_CAPABILITY_FULL_MASK;
     u32 exec_root_uid = 0;
-    const auto exec_has_root = proc::userns::to_kernel(
-        process.user_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, exec_root_uid);
-    const bool gained_or_effective = effective || (process.cap_permitted & ~process.cap_ambient) != 0;
-    const bool secureexec = id_changed || process.euid != old_uid || process.egid != old_gid ||
-                            ((!exec_has_root || process.uid != exec_root_uid) && gained_or_effective);
-    const bool credentials_changed = process.euid != old_euid || process.egid != old_egid ||
-                                     process.fsuid != old_fsuid || process.fsgid != old_fsgid;
-    const bool caps_gained = (process.cap_permitted & ~old_permitted) != 0;
-    const bool real_ids_match = process.euid == process.uid && process.egid == process.gid;
-    process.suid = process.euid;
-    process.sgid = process.egid;
-    process.fsuid = process.euid;
-    process.fsgid = process.egid;
-    process.dumpable = !credentials_changed && !caps_gained && real_ids_match;
-    process.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
+    const auto exec_has_root =
+        proc::userns::to_kernel(cred.user_ns, 0, proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, exec_root_uid);
+    const bool gained_or_effective = effective || (cred.cap_permitted & ~cred.cap_ambient) != 0;
+    const bool secureexec = id_changed || cred.euid != old_uid || cred.egid != old_gid ||
+                            ((!exec_has_root || cred.uid != exec_root_uid) && gained_or_effective);
+    const bool credentials_changed =
+        cred.euid != old_euid || cred.egid != old_egid || cred.fsuid != old_fsuid || cred.fsgid != old_fsgid;
+    const bool caps_gained = (cred.cap_permitted & ~old_permitted) != 0;
+    const bool real_ids_match = cred.euid == cred.uid && cred.egid == cred.gid;
+    cred.suid = cred.euid;
+    cred.sgid = cred.egid;
+    cred.fsuid = cred.euid;
+    cred.fsgid = cred.egid;
+    task.process->dumpable.store(!credentials_changed && !caps_gained && real_ids_match);
+    cred.securebits &= ~sched::MINIOS_SCHED_SECUREBITS_KEEP_CAPS_MASK;
     return secureexec;
 }
 
@@ -607,9 +608,9 @@ public:
         if (task.mm->linux_abi) {
             if (task.process) {
                 const auto secureexec =
-                    apply_exec_capabilities(*task.process, this->identity_, this->capabilities_, task.no_new_privs);
+                    apply_exec_capabilities(task, this->identity_, this->capabilities_, task.no_new_privs);
                 if (secureexec) {
-                    task.pdeath_signal = 0;
+                    task.pdeath_signal.store(0);
                 }
                 sched::set_cmdline(*task.process, args.values, args.argc);
                 memset(task.process->exe_path, 0, sizeof(task.process->exe_path));

@@ -474,10 +474,10 @@ bool append_core_placeholder(sched::Task& task, char code, u32 signal, char* out
             return append_number(out, capacity, used, task.pid);
         }
         case 'u': {
-            return append_number(out, capacity, used, process ? process->uid : 0);
+            return append_number(out, capacity, used, process ? task.credentials.uid : 0);
         }
         case 'g': {
-            return append_number(out, capacity, used, process ? process->gid : 0);
+            return append_number(out, capacity, used, process ? task.credentials.gid : 0);
         }
         case 's': {
             return append_number(out, capacity, used, signal);
@@ -807,8 +807,8 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     info.sname = info.state;
     info.nice = 0;
     info.flag = 0;
-    info.uid = process->uid;
-    info.gid = process->gid;
+    info.uid = task.credentials.uid;
+    info.gid = task.credentials.gid;
     info.pid = status.pid;
     info.ppid = status.ppid;
     info.pgrp = status.pgrp;
@@ -1285,7 +1285,7 @@ void dump(sched::Task& task, u32 signal, const arch::trap::TrapFrame* frame) {
     if (!task.process || !task.mm) {
         return;
     }
-    if (!task.process->dumpable || !signal_has_core_dump(signal)) {
+    if (!task.process->dumpable.load() || !signal_has_core_dump(signal)) {
         return;
     }
     DumpIrqGuard irq_guard(*task.process);

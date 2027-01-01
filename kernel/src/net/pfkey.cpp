@@ -451,7 +451,7 @@ bool current_has_net_admin() {
     if (!task->process) {
         return false;
     }
-    return proc::userns::capable(*task->process, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
+    return proc::userns::capable(task->credentials, nullptr, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN);
 }
 
 bool enqueue_message(PfkeySocket& socket, const u8* data, usize length) {

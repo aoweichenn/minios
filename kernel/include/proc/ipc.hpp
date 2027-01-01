@@ -113,7 +113,7 @@ struct IpcShmSegment {
     // After authorization, under owner->lock. Charge the real UID and all
     // ancestor users in a bounded table. No allocation; failure preserves
     // existing usage. Unlock returns the original charge regardless of caller.
-    [[nodiscard]] bool lock_memory(const sched::Process& caller, u64 limit_bytes);
+    [[nodiscard]] bool lock_memory(const sched::Credentials& caller, u64 limit_bytes);
     void unlock_memory();
     // No allocation or I/O. Scans the segment's bounded tmpfs offsets.
     [[nodiscard]] usize resident_pages() const;

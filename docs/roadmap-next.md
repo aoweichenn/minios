@@ -88,7 +88,7 @@ ESP 已接入 [RFC 3686 AES-CTR](next-progress.md#esp-的-aes-ctr)、[RFC 4106 A
 
 [IPC 状态时间与相对等待](next-progress.md#ipc-状态时间与相对等待)已区分实时时钟和单调时钟，并处理超长等待，待统一验证。
 
-`capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)，待统一验证。逐线程独立凭证仍待实现。
+`capget` 和 `capset` 已补版本探测及[按可见线程号读取能力集合](next-progress.md#按可见线程号读取能力集合)。[逐线程独立凭证](next-progress.md#逐线程独立凭证)已接入身份更新、授权、继承和进程视图，待统一验证。
 
 `PR_SET_THP_DISABLE` 已接入[匿名透明大页缺页策略](next-progress.md#匿名透明大页缺页策略)，并补充 `/proc` 状态、共享地址空间和额度不足回退用例，待统一验证。
 

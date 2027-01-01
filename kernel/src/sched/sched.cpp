@@ -147,6 +147,8 @@ Task* try_steal_task(u32 self_cpu, bool occupied) {
 // 仅用于不拥有地址空间和文件表的线程。调用者已经摘除任务或尚未发布。
 void release_thread_resources(Task* task) {
     fs::keyring_release_thread(*task);
+    proc::userns::put(task->credentials.user_ns);
+    task->credentials.user_ns = nullptr;
     delete task->signals;
     task->signals = nullptr;
     proc::seccomp::put(task->seccomp.filter);
@@ -217,9 +219,10 @@ void transfer_children_locked(Task& exiting, Task& replacement) {
             continue;
         }
         child.parent_tid = replacement.pid;
-        if (child.owner->pdeath_signal && !child.owner->reap_ready) {
+        const auto signal = child.owner->pdeath_signal.load();
+        if (signal && !child.owner->reap_ready) {
             const auto sender = proc::container::pid_in_namespace(*parent.owner, child.owner->pid_ns);
-            queue_signal_locked(child, child.owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender, parent.uid);
+            queue_signal_locked(child, signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender, exiting.credentials.uid);
         }
     }
     detail::notify_change_locked(parent);
@@ -255,9 +258,10 @@ void adopt_locked(Process& parent, lib::ListHead& retired) {
             child->adopted = true;
             continue;
         }
-        if (child->owner && child->owner->pdeath_signal) {
-            queue_signal_locked(*child, child->owner->pdeath_signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid,
-                                parent.uid);
+        const auto signal = child->owner ? child->owner->pdeath_signal.load() : 0;
+        if (signal) {
+            queue_signal_locked(*child, signal, MINIOS_SCHED_SIGNAL_USER_CODE, sender_pid,
+                                parent.owner->credentials.uid);
         }
         if (reaper && reaper != &parent) {
             reparent_child_locked(*child, *reaper);
@@ -509,7 +513,7 @@ void finish_exit(Task* prev, Task* leader) {
                                               ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
                                               : prev->visible_pid();
                 if (prev->process) {
-                    prev->ptrace_zombie_uid = prev->process->uid;
+                    prev->ptrace_zombie_uid = prev->credentials.uid;
                     prev->ptrace_zombie_global_pgid = prev->process->pgid.global();
                     prev->ptrace_zombie_pgid =
                         prev->process->pgid.visible(tracer->owner ? tracer->owner->pid_ns : nullptr);
@@ -1159,7 +1163,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
                 delete task;
                 return nullptr;
             }
-            task->process->dumpable = false;
+            task->process->dumpable.store(false);
         }
         set_cmdline(*task->process, cmdline, cmdline_count);
         if (cmdline_count && cmdline) {
@@ -1403,6 +1407,14 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
                     return MINIOS_SCHED_FORK_OUTPUT_ERROR;
                 }
             }
+            // No failures below this point. Copy the calling thread's
+            // credentials, including when a worker creates a new process.
+            child->credentials = parent_task->credentials;
+            if (new_user_ns) {
+                child->credentials.enter_namespace(new_user_ns);
+            } else {
+                proc::userns::get(child->credentials.user_ns);
+            }
             if (child->leader) {
                 child->leader->active_members.fetch_add(1);
                 child->leader->workers.fetch_add(1);
@@ -1420,10 +1432,6 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
                 parent->job_link.push_back(&process.job_link);
                 process.pgid = parent->pgid;
                 process.sid = parent->sid;
-                process.gid = parent->gid;
-                process.egid = parent->egid;
-                process.sgid = parent->sgid;
-                process.fsgid = parent->fsgid;
                 if (options.share_fs) {
                     get_fs_context(parent->fs);
                     put_fs_context(process.fs);
@@ -1432,23 +1440,8 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
                     process.fs->umask = parent->fs->umask;
                     memcpy(process.fs->cwd, parent->fs->cwd, sizeof(process.fs->cwd));
                 }
-                process.group_count = parent->group_count;
-                memcpy(process.groups, parent->groups, sizeof(process.groups));
-                {
-                    sync::IrqLockGuard capabilities(parent->capability_lock);
-                    process.uid = parent->uid;
-                    process.euid = parent->euid;
-                    process.suid = parent->suid;
-                    process.fsuid = parent->fsuid;
-                    process.cap_inheritable = parent->cap_inheritable;
-                    process.cap_permitted = parent->cap_permitted;
-                    process.cap_effective = parent->cap_effective;
-                    process.cap_bounding = parent->cap_bounding;
-                    process.cap_ambient = parent->cap_ambient;
-                    process.securebits = parent->securebits;
-                }
                 process.request_key_default_keyring = parent->request_key_default_keyring;
-                process.dumpable = parent->dumpable;
+                process.dumpable.store(parent->dumpable.load());
                 process.coredump_filter = parent->coredump_filter;
                 process.memlock = parent->memory_lock_limits();
                 if (!new_pid_namespace) {
@@ -1456,20 +1449,6 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
                     proc::container::get_pid_ns(process.child_pid_ns);
                 }
                 memcpy(process.saved_auxv, parent->saved_auxv, sizeof(process.saved_auxv));
-                if (new_user_ns) {
-                    process.user_ns = new_user_ns;
-                    process.cap_inheritable = 0;
-                    process.cap_permitted = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-                    process.cap_effective = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-                    process.cap_bounding = MINIOS_SCHED_CAPABILITY_FULL_MASK;
-                    process.cap_ambient = 0;
-                    process.securebits = 0;
-                } else {
-                    process.user_ns = parent->user_ns;
-                    if (process.user_ns) {
-                        proc::userns::get(process.user_ns);
-                    }
-                }
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));
@@ -1663,10 +1642,10 @@ i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
             detail::reap_child(child);
             return MINIOS_SCHED_FORK_RETRY_ERROR;
         }
-        auto& process = *parent->process;
-        const auto can_setfcap = (process.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
-        namespace_created = proc::userns::create(process.user_ns, process.euid, process.egid, can_setfcap,
-                                                 process.memory_lock_limits().soft_bytes);
+        const auto& cred = parent->credentials;
+        const auto can_setfcap = (cred.cap_effective & proc::userns::MINIOS_PROC_USERNS_CAP_SETFCAP) != 0;
+        namespace_created = proc::userns::create(cred.user_ns, cred.euid, cred.egid, can_setfcap,
+                                                 parent->process->memory_lock_limits().soft_bytes);
         if (!namespace_created) {
             detail::reap_child(child);
             return MINIOS_SCHED_FORK_RETRY_ERROR;
@@ -2268,8 +2247,8 @@ void detail::reap_child(Task* target) {
     delete target->signals;
     proc::seccomp::put(target->seccomp.filter);
     target->seccomp.filter = nullptr;
+    proc::userns::put(target->credentials.user_ns);
     if (target->process) {
-        proc::userns::put(target->process->user_ns);
         proc::container::put_pid_ns(target->process->child_pid_ns);
     }
     delete target->process;

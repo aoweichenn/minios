@@ -1297,6 +1297,8 @@ int32_t timestamps() {
     unlink(MINIOS_LAB_FS_TIME_PATH);
     return report("timestamps-ok\n");
 }
+bool thread_credential_checks(const LabCapData* baseline);
+
 int32_t capabilities() {
     constexpr char MINIOS_LAB_FS_CAP_PATH[] = "/tmp/abi/fs-capabilities";
     constexpr uint32_t MINIOS_LAB_FS_CAP_OWNER = 1000;
@@ -1320,6 +1322,10 @@ int32_t capabilities() {
     if (!signal_capability_checks(caps[0].effective)) {
         constexpr auto MINIOS_LAB_FS_CAP_SIGNAL_FAILURE = 27;
         return MINIOS_LAB_FS_CAP_SIGNAL_FAILURE;
+    }
+    if (!thread_credential_checks(caps)) {
+        constexpr auto MINIOS_LAB_FS_CAP_THREAD_FAILURE = 28;
+        return MINIOS_LAB_FS_CAP_THREAD_FAILURE;
     }
     unlink(MINIOS_LAB_FS_CAP_PATH);
     auto fd = open(MINIOS_LAB_FS_CAP_PATH, O_CREAT | O_RDWR | O_TRUNC, 0600);
@@ -16538,6 +16544,158 @@ bool read_tid_status(int32_t tid, char* buffer, size_t capacity, size_t& length)
     }
     memcpy(path + used, MINIOS_LAB_FS_SECCOMP_STATUS_SUFFIX, suffix_length + 1);
     return read_status_text(path, buffer, capacity, length);
+}
+
+constexpr uid_t MINIOS_LAB_FS_THREAD_CRED_UID = 1201;
+constexpr gid_t MINIOS_LAB_FS_THREAD_CRED_GID = 1202;
+constexpr gid_t MINIOS_LAB_FS_THREAD_CRED_GROUP = 1203;
+constexpr char MINIOS_LAB_FS_THREAD_CRED_PATH[] = "/tmp/abi/thread-credentials";
+constexpr auto MINIOS_LAB_FS_THREAD_CRED_BOUND_INDEX = 10;
+
+bool worker_credentials() {
+    if (getuid() != MINIOS_LAB_FS_THREAD_CRED_UID || geteuid() != MINIOS_LAB_FS_THREAD_CRED_UID) {
+        return false;
+    }
+    if (getgid() != MINIOS_LAB_FS_THREAD_CRED_GID || getegid() != MINIOS_LAB_FS_THREAD_CRED_GID) {
+        return false;
+    }
+    gid_t group = 0;
+    if (syscall(SYS_getgroups, 1, &group) != 1 || group != MINIOS_LAB_FS_THREAD_CRED_GROUP) {
+        return false;
+    }
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 1 ||
+        prctl(PR_CAPBSET_READ, MINIOS_LAB_FS_THREAD_CRED_BOUND_INDEX, 0, 0, 0)) {
+        return false;
+    }
+    LabCapData caps[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (!get_capabilities(caps) || caps[0].effective != MINIOS_LAB_FS_CAP_CHOWN) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_THREAD_CRED_PATH, O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+        return false;
+    }
+    return errno == EACCES;
+}
+
+bool change_worker_credentials() {
+    // Use raw calls: libc's POSIX setters can propagate changes to peers.
+    if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) || prctl(PR_CAPBSET_DROP, MINIOS_LAB_FS_THREAD_CRED_BOUND_INDEX, 0, 0, 0)) {
+        return false;
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGUSR1, 0, 0, 0) || syscall(SYS_setgroups, 1, &MINIOS_LAB_FS_THREAD_CRED_GROUP)) {
+        return false;
+    }
+    const auto gid = MINIOS_LAB_FS_THREAD_CRED_GID;
+    const auto uid = MINIOS_LAB_FS_THREAD_CRED_UID;
+    if (syscall(SYS_setresgid, gid, gid, gid) || syscall(SYS_setresuid, uid, uid, uid)) {
+        return false;
+    }
+    auto signal = -1;
+    if (prctl(PR_GET_PDEATHSIG, &signal, 0, 0, 0) || signal) {
+        return false;
+    }
+    if (!set_effective_capabilities(MINIOS_LAB_FS_CAP_CHOWN) || !worker_credentials()) {
+        return false;
+    }
+    const auto child = static_cast<pid_t>(syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0));
+    if (!child) {
+        _exit(worker_credentials() ? 0 : 1);
+    }
+    return child > 0 && waited_child_ok(child);
+}
+
+struct CredentialPeer {
+    pid_t tid = 0;
+    bool done = false;
+};
+
+void* run_credential_peer(void* raw) {
+    auto& peer = *static_cast<CredentialPeer*>(raw);
+    const auto tid = change_worker_credentials() ? static_cast<pid_t>(syscall(SYS_gettid)) : -1;
+    __atomic_store_n(&peer.tid, tid, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&peer.done, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    return nullptr;
+}
+
+bool observe_peer_credentials(pid_t tid, const LabCapData* baseline) {
+    constexpr auto MINIOS_LAB_FS_THREAD_CRED_STATUS_BYTES = 4096;
+    constexpr auto MINIOS_LAB_FS_THREAD_CRED_FIELD_BYTES = 96;
+    constexpr auto MINIOS_LAB_FS_THREAD_CRED_ID_FIELDS = 4;
+    constexpr char MINIOS_LAB_FS_THREAD_CRED_UID_KEY[] = "Uid:";
+    constexpr char MINIOS_LAB_FS_THREAD_CRED_GID_KEY[] = "Gid:";
+    constexpr char MINIOS_LAB_FS_THREAD_CRED_GROUPS_KEY[] = "Groups:";
+    LabCapHeader header{MINIOS_LAB_FS_CAP_VERSION, tid};
+    LabCapData data[MINIOS_LAB_FS_CAP_DATA_WORDS]{};
+    if (syscall(SYS_capget, &header, data) || data[0].effective != MINIOS_LAB_FS_CAP_CHOWN) {
+        return false;
+    }
+    if (data[0].permitted != baseline[0].permitted || data[1].effective) {
+        return false;
+    }
+    if (!get_capabilities(data) || memcmp(data, baseline, sizeof(data))) {
+        return false;
+    }
+    if (getuid() || getgid()) {
+        return false;
+    }
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) ||
+        prctl(PR_CAPBSET_READ, MINIOS_LAB_FS_THREAD_CRED_BOUND_INDEX, 0, 0, 0) != 1) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_THREAD_CRED_STATUS_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_tid_status(tid, text, sizeof(text), length)) {
+        return false;
+    }
+    const auto matches = [&](const char* key, auto expected, decltype(length) count) {
+        char field[MINIOS_LAB_FS_THREAD_CRED_FIELD_BYTES]{};
+        decltype(UINT64_C(0)) values[MINIOS_LAB_FS_THREAD_CRED_ID_FIELDS]{};
+        if (!status_line(text, key, field, sizeof(field)) || !parse_decimal_fields(field, values, count)) {
+            return false;
+        }
+        for (auto i = decltype(length){0}; i < count; ++i) {
+            if (values[i] != expected) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto fields = MINIOS_LAB_FS_THREAD_CRED_ID_FIELDS;
+    if (!matches(MINIOS_LAB_FS_THREAD_CRED_UID_KEY, MINIOS_LAB_FS_THREAD_CRED_UID, fields) ||
+        !matches(MINIOS_LAB_FS_THREAD_CRED_GID_KEY, MINIOS_LAB_FS_THREAD_CRED_GID, fields)) {
+        return false;
+    }
+    return matches(MINIOS_LAB_FS_THREAD_CRED_GROUPS_KEY, MINIOS_LAB_FS_THREAD_CRED_GROUP, 1);
+}
+
+bool thread_credential_checks(const LabCapData* baseline) {
+    const auto helper = fork();
+    if (helper) {
+        const auto passed = helper > 0 && waited_child_ok(helper);
+        (void)unlink(MINIOS_LAB_FS_THREAD_CRED_PATH);
+        return passed;
+    }
+    const auto fd = open(MINIOS_LAB_FS_THREAD_CRED_PATH, O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
+    if (fd < 0 || close(fd)) {
+        _exit(1);
+    }
+    CredentialPeer peer{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, run_credential_peer, &peer)) {
+        _exit(1);
+    }
+    pid_t tid = 0;
+    while (!(tid = __atomic_load_n(&peer.tid, __ATOMIC_ACQUIRE))) {
+        sched_yield();
+    }
+    const auto observed = tid > 0 && observe_peer_credentials(tid, baseline);
+    __atomic_store_n(&peer.done, true, __ATOMIC_RELEASE);
+    const auto joined = !pthread_join(worker, nullptr);
+    _exit(observed && joined ? 0 : 1);
 }
 
 struct LabSeccompThreadState {

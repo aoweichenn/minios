@@ -1,7 +1,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/string.hpp>
 #include <proc/userns.hpp>
-#include <sched/process.hpp>
+#include <sched/credentials.hpp>
 #include <sync/spinlock.hpp>
 
 namespace proc::userns {
@@ -191,7 +191,7 @@ bool writer_maps_root(const IdMap& map) {
     return false;
 }
 
-bool single_own_mapping(const UserNamespace* target, const sched::Process& writer, MapKind kind, const IdMap& map) {
+bool single_own_mapping(const UserNamespace* target, const sched::Credentials& writer, MapKind kind, const IdMap& map) {
     if (map.count.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER) != 1) {
         return false;
     }
@@ -222,7 +222,7 @@ bool single_own_mapping(const UserNamespace* target, const sched::Process& write
     return mapped == writer.egid;
 }
 
-i64 write_map(UserNamespace* target, const sched::Process& writer, MapKind kind, const char* text, usize length) {
+i64 write_map(UserNamespace* target, const sched::Credentials& writer, MapKind kind, const char* text, usize length) {
     if (is_root(target)) {
         return MINIOS_PROC_USERNS_EPERM_CODE;
     }
@@ -430,15 +430,15 @@ bool setgroups_allowed(const UserNamespace* ns) {
     return ns->setgroups_allowed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER);
 }
 
-i64 write_uid_map(UserNamespace* target, const sched::Process& writer, const char* text, usize length) {
+i64 write_uid_map(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length) {
     return write_map(target, writer, MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND, text, length);
 }
 
-i64 write_gid_map(UserNamespace* target, const sched::Process& writer, const char* text, usize length) {
+i64 write_gid_map(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length) {
     return write_map(target, writer, MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND, text, length);
 }
 
-i64 write_setgroups(UserNamespace* target, const sched::Process& writer, const char* text, usize length) {
+i64 write_setgroups(UserNamespace* target, const sched::Credentials& writer, const char* text, usize length) {
     if (is_root(target)) {
         return MINIOS_PROC_USERNS_EPERM_CODE;
     }
@@ -498,20 +498,20 @@ bool in_userns(const UserNamespace* ancestor, const UserNamespace* descendant) {
     return false;
 }
 
-bool capable(const sched::Process& process, const UserNamespace* target, u64 capability) {
-    const auto* const current_ns = process.user_ns;
+bool capable(const sched::Credentials& cred, const UserNamespace* target, u64 capability) {
+    const auto* const current_ns = cred.user_ns;
     if (is_root(target)) {
         if (current_ns) {
             return false;
         }
-        return (process.cap_effective & capability) != 0;
+        return (cred.cap_effective & capability) != 0;
     }
     if (!current_ns || current_ns == target) {
-        return (process.cap_effective & capability) != 0;
+        return (cred.cap_effective & capability) != 0;
     }
     for (auto* cursor = target->parent; cursor; cursor = cursor->parent) {
         if (cursor == current_ns) {
-            return (process.cap_effective & capability) != 0;
+            return (cred.cap_effective & capability) != 0;
         }
     }
     return false;

@@ -1,4 +1,5 @@
 #include <arch/csr.hpp>
+#include <arch/timer.hpp>
 #include <drivers/virtio_blk.hpp>
 #include <lib/panic.hpp>
 #include <proc/container.hpp>
@@ -41,7 +42,7 @@ Cgroup* prepare_ticket(Ticket& request) {
     return owner;
 }
 
-void* enter_device(u64 block, bool flush) {
+void* enter_device(u64 block, bool flush, u64& queued_us) {
     Ticket request{};
     request.block = block;
     request.barrier = flush;
@@ -52,18 +53,19 @@ void* enter_device(u64 block, bool flush) {
     }
     {
         sync::SpinLockGuard guard(g_dispatch_lock);
-        g_dispatch.submit(request);
+        g_dispatch.submit(request, arch::timer::microseconds());
     }
     while (!request.granted.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         arch::cpu_relax();
     }
+    queued_us = request.queued_us;
     return owner;
 }
 
 void leave_device(void* cookie) {
     {
         sync::SpinLockGuard guard(g_dispatch_lock);
-        g_dispatch.complete();
+        g_dispatch.complete(arch::timer::microseconds());
     }
     destroy_cgroup(static_cast<Cgroup*>(cookie));
 }

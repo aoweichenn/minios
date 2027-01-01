@@ -103,10 +103,10 @@ lib::Atomic<const DispatchHooks*> g_dispatch_hooks{nullptr};
 
 class DispatchGuard {
 public:
-    DispatchGuard(u64 block, bool flush)
+    DispatchGuard(u64 block, bool flush, Completion& sample)
             : hooks_(g_dispatch_hooks.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
         if (this->hooks_) {
-            this->cookie_ = this->hooks_->enter(block, flush);
+            this->cookie_ = this->hooks_->enter(block, flush, sample.queued_us);
         }
     }
     ~DispatchGuard() {
@@ -130,7 +130,8 @@ struct DeviceWait {
     Completion sample{};
     ~DeviceWait() {
         this->sample.elapsed_us = this->cycles / arch::timer::MINIOS_ARCH_TIMER_TIMEBASE_PER_MICROSECOND;
-        if (this->sample.elapsed_us || this->sample.operations) {
+        const auto waited = this->sample.elapsed_us || this->sample.queued_us;
+        if (waited || this->sample.operations) {
             if (const auto observer = g_completion_observer.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
                 observer(this->sample);
             }
@@ -747,7 +748,7 @@ bool read_block(u64 block_no, void* buf) {
         return false;
     }
     DeviceWait wait;
-    const DispatchGuard admission(block_no, false);
+    const DispatchGuard admission(block_no, false, wait.sample);
     sync::IrqLockGuard g(g_blk_lock);
     if (g_reorder_cache && cache_find_locked(block_no, buf)) {
         return true;
@@ -780,7 +781,7 @@ bool write_block(u64 block_no, const void* buf) {
         return false;
     }
     DeviceWait wait;
-    const DispatchGuard admission(block_no, false);
+    const DispatchGuard admission(block_no, false, wait.sample);
     sync::IrqLockGuard g(g_blk_lock);
 
     if (g_crashed) {
@@ -806,7 +807,7 @@ bool write_block(u64 block_no, const void* buf) {
 
 bool flush() {
     DeviceWait wait;
-    const DispatchGuard admission(0, true);
+    const DispatchGuard admission(0, true, wait.sample);
     sync::IrqLockGuard guard(g_blk_lock);
     if (g_crashed) {
         return false;

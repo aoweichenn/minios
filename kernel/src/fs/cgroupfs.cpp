@@ -84,6 +84,7 @@ enum class CgroupFileKind : u8 {
     MINIOS_FS_CGROUPFS_CPUSET_EFFECTIVE_EXCLUSIVE_KIND = 61,
     MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND = 62,
     MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND = 63,
+    MINIOS_FS_CGROUPFS_IO_LATENCY_KIND = 64,
 };
 
 constexpr usize MINIOS_FS_CGROUPFS_SNAPSHOT_BYTES = 4096;
@@ -348,6 +349,10 @@ bool cgroup_file_kind_from_name(const char* name, CgroupFileKind& kind) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND;
         return true;
     }
+    if (strcmp(name, "io.latency") == 0) {
+        kind = CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND;
+        return true;
+    }
     if (strcmp(name, "cgroup.pressure") == 0) {
         kind = CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND;
         return true;
@@ -478,6 +483,7 @@ bool cgroup_kind_controller_bit(CgroupFileKind kind, u32& bit) {
             return true;
         }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_STAT_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
             bit = proc::MINIOS_PROC_CONTAINER_CGROUP_CONTROL_IO_BIT;
@@ -535,6 +541,7 @@ bool cgroup_kind_root_hidden(CgroupFileKind kind) {
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_PARTITION_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_CPUS_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_CPUSET_MEMS_KIND:
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND:
         case CgroupFileKind::MINIOS_FS_CGROUPFS_MEMORY_MAX_KIND:
@@ -663,6 +670,9 @@ bool cgroup_file_is_writable(CgroupFileKind kind) {
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND ||
         kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_WEIGHT_KIND) {
+        return true;
+    }
+    if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND) {
         return true;
     }
     if (kind == CgroupFileKind::MINIOS_FS_CGROUPFS_PRESSURE_KIND) {
@@ -855,9 +865,16 @@ void render_cpuset(const arch::CpuMask& mask, CgroupOutput& out) {
 
 void render_io_stat(proc::Cgroup& group, CgroupOutput& out) {
     proc::IoUsage usage{};
+    u64 window_us = 0;
+    u64 average_us = 0;
     {
         sync::IrqLockGuard guard(group.lock);
         usage = group.io_usage;
+        const auto& latency = group.io_share.latency;
+        if (latency.target_us()) {
+            window_us = latency.window_us();
+            average_us = latency.average_us();
+        }
     }
     if (!usage.reads && !usage.writes) {
         return;
@@ -871,7 +888,24 @@ void render_io_stat(proc::Cgroup& group, CgroupOutput& out) {
     out.append_u64(usage.reads);
     out.append_text(" wios=");
     out.append_u64(usage.writes);
-    out.append_text(" dbytes=0 dios=0\n");
+    out.append_text(" dbytes=0 dios=0");
+    if (window_us) {
+        out.append_text(" depth=1 avg_lat=");
+        out.append_u64(average_us);
+        out.append_text(" win=");
+        out.append_u64(window_us);
+    }
+    out.append_char('\n');
+}
+
+void render_io_latency(const proc::Cgroup& group, CgroupOutput& out) {
+    const auto target = group.io_share.latency.target_us();
+    if (target) {
+        out.append_text(MINIOS_FS_CGROUPFS_IO_DEVICE_TEXT);
+        out.append_text(" target=");
+        out.append_u64(target);
+        out.append_char('\n');
+    }
 }
 
 void render_io_weight(const proc::Cgroup& group, CgroupOutput& out) {
@@ -1438,6 +1472,10 @@ void render_cgroup_snapshot(CgroupFileKind kind, proc::Cgroup* group, CgroupOutp
             render_io_weight(*group, out);
             break;
         }
+        case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND: {
+            render_io_latency(*group, out);
+            break;
+        }
         case CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND: {
             render_io_max(*group, out);
             break;
@@ -1873,6 +1911,7 @@ isize cgroupfs_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
                                  "io.stat",
                                  "io.max",
                                  "io.weight",
+                                 "io.latency",
                                  "cgroup.pressure",
                                  "memory.peak",
                                  "cpu.max",
@@ -2254,6 +2293,39 @@ FileError parse_io_device(const char* text, usize length, usize& pos) {
     if (!skip_cgroup_space(text, length, pos)) {
         return MINIOS_FS_ERROR_INVALID_CODE;
     }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError update_io_latency(proc::Cgroup& group, const char* text, usize length) {
+    constexpr char MINIOS_FS_CGROUPFS_LATENCY_TARGET_PREFIX[] = "target=";
+    constexpr usize MINIOS_FS_CGROUPFS_LATENCY_PREFIX_BYTES = sizeof(MINIOS_FS_CGROUPFS_LATENCY_TARGET_PREFIX) - 1;
+    constexpr usize MINIOS_FS_CGROUPFS_LATENCY_MAX_BYTES = sizeof(MINIOS_FS_CGROUPFS_IO_MAX_TEXT) - 1;
+    constexpr u64 MINIOS_FS_CGROUPFS_LATENCY_NS_PER_US = 1000;
+    usize pos = 0;
+    const auto parsed = parse_io_device(text, length, pos);
+    if (parsed != MINIOS_FS_ERROR_NONE_CODE) {
+        return parsed;
+    }
+    if (length - pos <= MINIOS_FS_CGROUPFS_LATENCY_PREFIX_BYTES ||
+        memcmp(text + pos, MINIOS_FS_CGROUPFS_LATENCY_TARGET_PREFIX, MINIOS_FS_CGROUPFS_LATENCY_PREFIX_BYTES)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    pos += MINIOS_FS_CGROUPFS_LATENCY_PREFIX_BYTES;
+    u64 target_us = 0;
+    if (length - pos >= MINIOS_FS_CGROUPFS_LATENCY_MAX_BYTES &&
+        !memcmp(text + pos, MINIOS_FS_CGROUPFS_IO_MAX_TEXT, MINIOS_FS_CGROUPFS_LATENCY_MAX_BYTES)) {
+        pos += MINIOS_FS_CGROUPFS_LATENCY_MAX_BYTES;
+    } else if (is_cgroup_space(text[pos]) || !parse_cgroup_u64(text, length, pos, target_us)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (skip_cgroup_space(text, length, pos)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    if (target_us > UINT64_MAX / MINIOS_FS_CGROUPFS_LATENCY_NS_PER_US) {
+        return MINIOS_FS_ERROR_RANGE_CODE;
+    }
+    sync::IrqLockGuard guard(group.lock);
+    group.io_share.latency.configure(target_us);
     return MINIOS_FS_ERROR_NONE_CODE;
 }
 
@@ -3001,6 +3073,11 @@ isize cgroupfs_write(File* file, const void* buf, usize length) {
         const auto result = exclusive ? proc::container::cpuset_set_exclusive(*data->group, mask)
                                       : proc::container::cpuset_configure(*data->group, memory, mask);
         if (result < 0) {
+            return static_cast<isize>(result);
+        }
+    } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_LATENCY_KIND) {
+        const auto result = update_io_latency(*data->group, text, length);
+        if (result != MINIOS_FS_ERROR_NONE_CODE) {
             return static_cast<isize>(result);
         }
     } else if (data->kind == CgroupFileKind::MINIOS_FS_CGROUPFS_IO_MAX_KIND ||

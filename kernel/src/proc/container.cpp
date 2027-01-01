@@ -392,8 +392,8 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
 
 void note_block_completion(const drivers::virtio_blk::Completion& sample) {
     if (auto* const task = sched::current()) {
-        account_task(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, sample.elapsed_us,
-                     sample.elapsed_us, &sample);
+        const auto waited_us = pressure_add_saturating(sample.queued_us, sample.elapsed_us);
+        account_task(*task, PressureResource::MINIOS_PROC_CONTAINER_PSI_IO_RESOURCE, waited_us, waited_us, &sample);
     }
 }
 
@@ -540,6 +540,7 @@ void account_task(sched::Task& task, PressureResource resource, u64 some_us, u64
         sync::IrqLockGuard guard(cursor->lock);
         if (transfer && transfer->operations) {
             cursor->io_usage.add(transfer->write, transfer->bytes, transfer->operations);
+            cursor->io_share.latency.sample(arch::timer::microseconds(), some_us / transfer->operations);
             limited = limited || cursor->io_limiter.limits().active();
         }
         if (cursor->pressure_enabled) {
@@ -2378,6 +2379,7 @@ i64 update_subtree_control(Cgroup* group, u32 enable, u32 disable) {
             child->io_default_weight = MINIOS_PROC_IO_DEFAULT_WEIGHT;
             child->io_device_weight = 0;
             child->io_share.weight.store(MINIOS_PROC_IO_DEFAULT_WEIGHT);
+            child->io_share.latency.configure(0);
         }
     }
     if (to_disable & MINIOS_PROC_CONTAINER_CGROUP_CONTROL_CPUSET_BIT) {

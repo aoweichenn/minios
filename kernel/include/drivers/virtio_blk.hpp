@@ -14,6 +14,7 @@ bool init();
 // for one synchronous call. A retry counts the transferred data only once.
 struct Completion {
     u64 elapsed_us = 0;
+    u64 queued_us = 0;  // Admission delay, separate from hardware wait.
     u64 bytes = 0;
     u64 operations = 0;
     bool write = false;
@@ -27,7 +28,7 @@ void set_completion_observer(CompletionObserver observer);
 // device lock, leave after unlock on every path. Neither hook may sleep,
 // allocate, or submit I/O. The admission cookie is owned by the hook pair.
 struct DispatchHooks {
-    void* (*enter)(u64 block, bool flush);
+    void* (*enter)(u64 block, bool flush, u64& queued_us);
     void (*leave)(void* cookie);
 };
 void set_dispatch_hooks(const DispatchHooks& hooks);

@@ -34635,6 +34635,31 @@ int32_t run_overlay_work_cleanup_checks(const char* lower) {
     return 0;
 }
 
+bool syncfs_descriptor_checks(decltype(STDIN_FILENO) fd) {
+    errno = 0;
+    if (syscall(SYS_syncfs, -1) != -1 || errno != EBADF) {
+        return false;
+    }
+    const auto duplicate = dup(fd);
+    if (duplicate < 0) {
+        return false;
+    }
+    const auto position = lseek(fd, 0, SEEK_CUR);
+    const auto synced = syscall(SYS_syncfs, duplicate);
+    const auto after = lseek(fd, 0, SEEK_CUR);
+    close(duplicate);
+    if (synced || position < 0 || after != position) {
+        return false;
+    }
+    const auto dir = open(MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_UPPER, O_RDONLY | O_DIRECTORY);
+    if (dir < 0) {
+        return false;
+    }
+    const auto flushed = syscall(SYS_syncfs, dir);
+    close(dir);
+    return !flushed;
+}
+
 int32_t run_overlay_volatile_checks(const char* lower) {
     if (!overlay_write_new_file(MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_FILE, 0644,
                                 MINIOS_LAB_FS_OVL_ADV_OPT_VOLATILE_LOWER_TEXT)) {
@@ -34664,7 +34689,7 @@ int32_t run_overlay_volatile_checks(const char* lower) {
         }
         return 6;
     }
-    if (fsync(fd) != 0) {
+    if (fsync(fd) != 0 || !syncfs_descriptor_checks(fd)) {
         close(fd);
         return 7;
     }

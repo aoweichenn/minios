@@ -342,6 +342,7 @@ constexpr u64 MINIOS_PROC_LINUX_PREAD64_NUMBER = 67;
 constexpr u64 MINIOS_PROC_LINUX_PWRITE64_NUMBER = 68;
 constexpr u64 MINIOS_PROC_LINUX_FSYNC_NUMBER = 82;
 constexpr u64 MINIOS_PROC_LINUX_FDATASYNC_NUMBER = 83;
+constexpr u64 MINIOS_PROC_LINUX_SYNCFS_NUMBER = 267;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_SETTIME_NUMBER = 112;
 constexpr u64 MINIOS_PROC_LINUX_CLOCK_GETTIME_NUMBER = 113;
 constexpr u64 MINIOS_PROC_LINUX_GETTIMEOFDAY_NUMBER = 169;
@@ -5478,6 +5479,10 @@ i64 dispatch_inner(arch::trap::TrapFrame& frame, bool trace_recheck) {
         }
         case MINIOS_PROC_LINUX_FDATASYNC_NUMBER: {
             return fsync_fd(a);
+        }
+        case MINIOS_PROC_LINUX_SYNCFS_NUMBER: {
+            const auto file = detail::lookup(a);
+            return file ? static_cast<i64>(fs::syncfs(*file)) : MINIOS_PROC_LINUX_EBADF_CODE;
         }
         case MINIOS_PROC_LINUX_PREAD64_NUMBER: {
             const auto file = detail::lookup(a);

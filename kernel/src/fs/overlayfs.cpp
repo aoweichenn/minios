@@ -1417,15 +1417,20 @@ isize ovl_file_write(File* file, const void* buf, usize bytes) {
     return result;
 }
 
+bool volatile_sync(const OverlayConfig& config) {
+    return config.upper_sb &&
+           !page_cache::superblock_writeback_error_since(*config.upper_sb, config.volatile_writeback_cursor);
+}
+
+bool volatile_sync_fs(Superblock* sb, bool) {
+    return volatile_sync(*static_cast<const OverlayConfig*>(sb->fs_priv));
+}
+
 bool ovl_sync(Inode* inode, u64& cursor) {
     sync::IrqLockGuard guard(inode->io_lock);
     auto& node = node_of(inode);
     if (node.config && node.config->options.mount_volatile) {
-        if (!node.config->upper_sb) {
-            return false;
-        }
-        return !page_cache::superblock_writeback_error_since(*node.config->upper_sb,
-                                                             node.config->volatile_writeback_cursor);
+        return volatile_sync(*node.config);
     }
     const auto* const backing = node.backing;
     if (!backing || !backing->fops) {
@@ -3033,6 +3038,9 @@ Superblock* create_overlayfs(const char* const* lower_paths, usize lower_count, 
     sb->root = root.release();
     sb->mount_release = true;
     sb->fs_priv = config.release();
+    if (options.mount_volatile) {
+        sb->sync_fs = volatile_sync_fs;
+    }
     sb->destroy_fs_priv = destroy_overlay_config;
     sb->export_ops = &MINIOS_FS_OVERLAY_EXPORT_OPS;
     if (owner) {

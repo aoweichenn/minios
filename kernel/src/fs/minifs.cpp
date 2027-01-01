@@ -964,14 +964,11 @@ bool mini_set_times(Inode* inode, u64 atime_ns, u64 mtime_ns) {
     if (committed == MINIOS_FS_MINIFS_COMMIT_PENDING) {
         page_cache::record_writeback_error(*inode);
     }
+    inode->pending_atime_ns.store(0);
     return true;
 }
 
-bool mini_set_atime(Inode* inode, u64 atime_ns) {
-    if (!inode) {
-        return false;
-    }
-    sync::IrqLockGuard guard(g_fs_lock);
+bool store_atime_locked(Inode* inode, u64 atime_ns) {
     const auto ready = recover_locked();
     if (!ready) {
         return false;
@@ -999,6 +996,23 @@ bool mini_set_atime(Inode* inode, u64 atime_ns) {
         page_cache::record_writeback_error(*inode);
     }
     return true;
+}
+
+bool flush_atime_locked(Inode& inode) {
+    const auto pending = inode.pending_atime_ns.exchange(0);
+    if (!pending || store_atime_locked(&inode, pending)) {
+        return true;
+    }
+    // Do not overwrite a newer read published during the failed commit.
+    u64 empty = 0;
+    (void)inode.pending_atime_ns.compare_exchange_strong(empty, pending);
+    page_cache::record_writeback_error(inode);
+    return false;
+}
+
+bool mini_flush_atime(Inode* inode) {
+    sync::IrqLockGuard guard(g_fs_lock);
+    return flush_atime_locked(*inode);
 }
 
 bool mini_store_xattrs(Inode* inode, const u8* data, usize length) {
@@ -1817,7 +1831,7 @@ void retry_reclaim_locked() {
     }
 }
 
-bool mini_sync(Superblock*) {
+bool mini_sync(Superblock*, bool whole_filesystem) {
     sync::IrqLockGuard guard(g_fs_lock);
     const auto ready = recover_locked();
     if (!ready) {
@@ -1834,7 +1848,18 @@ bool mini_sync(Superblock*) {
             return false;
         }
     }
-    return drivers::virtio_blk::flush();
+    bool metadata_ok = true;
+    if (whole_filesystem) {
+        for (auto* head : g_inode_ht) {
+            for (auto* node = head; node; node = node->next) {
+                if (node->inode->pending_atime_ns.load() && !flush_atime_locked(*node->inode)) {
+                    metadata_ok = false;
+                }
+            }
+        }
+    }
+    const auto flushed = drivers::virtio_blk::flush();
+    return flushed && metadata_ok;
 }
 
 void mini_destroy_inode(Inode* inode) {
@@ -2218,7 +2243,7 @@ const InodeOps MINIOS_FS_MINIFS_INODE_OPS = {
     .replace = mini_replace,
     .set_metadata = mini_set_metadata,
     .set_times = mini_set_times,
-    .set_atime = mini_set_atime,
+    .flush_atime = mini_flush_atime,
     .store_xattrs = mini_store_xattrs,
     .destroy = mini_destroy_inode,
 };

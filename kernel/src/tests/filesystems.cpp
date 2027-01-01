@@ -1503,7 +1503,54 @@ void test_writeback_history(const char* path, void (*fail_eviction)()) {
     KASSERT(removed, "cleanup writeback fixture");
 }
 
+void test_sync_filesystem() {
+    using enum FileError;
+    constexpr char MINIOS_FS_TEST_SYNCFS_DIR[] = "/mnt";
+    constexpr char MINIOS_FS_TEST_SYNCFS_FILE[] = "/mnt/syncfs-data";
+    constexpr char MINIOS_FS_TEST_SYNCFS_OTHER[] = "/tmp/syncfs-other";
+    constexpr char MINIOS_FS_TEST_SYNCFS_MARKER[] = "z";
+    TestFile file(open(MINIOS_FS_TEST_SYNCFS_FILE, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    TestFile other(open(MINIOS_FS_TEST_SYNCFS_OTHER, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    TestFile directory(open(MINIOS_FS_TEST_SYNCFS_DIR, MINIOS_FS_OPEN_DIRECTORY_MASK));
+    KASSERT(file && other, "syncfs files");
+    KASSERT(directory, "syncfs directory");
+    // Earlier failure-injection cases may have left an unobserved error.
+    (void)syncfs(*directory);
+    KASSERT(syncfs(*directory) == MINIOS_FS_ERROR_NONE_CODE, "syncfs baseline");
+    KASSERT(write(file.get(), MINIOS_FS_TEST_SYNCFS_MARKER, 1) == 1, "syncfs dirty data");
+    KASSERT(write(other.get(), MINIOS_FS_TEST_SYNCFS_MARKER, 1) == 1, "syncfs other data");
+    auto& fault = sched::current()->heap_fault;
+    fault.remaining = 1;
+    const auto failed = syncfs(*directory);
+    fault.remaining = 0;
+    KASSERT(failed == MINIOS_FS_ERROR_MEMORY_CODE, "syncfs snapshot failure");
+    KASSERT(!page_cache::invalidate_inode(file->inode), "syncfs lost dirty page on allocation failure");
+    KASSERT(syncfs(*directory) == MINIOS_FS_ERROR_NONE_CODE, "directory syncfs");
+    KASSERT(page_cache::invalidate_inode(file->inode), "directory syncfs skipped sibling data");
+    KASSERT(!page_cache::invalidate_inode(other->inode), "syncfs crossed filesystems");
+    char byte{};
+    file->offset = 0;
+    KASSERT(read(file.get(), &byte, 1) == 1 && byte == MINIOS_FS_TEST_SYNCFS_MARKER[0], "syncfs readback");
+    KASSERT(syncfs(*directory) == MINIOS_FS_ERROR_NONE_CODE, "syncfs access time");
+    KASSERT(!file->inode->pending_atime_ns.load(), "syncfs left delayed metadata");
+    drivers::virtio_blk::fail_flush_once(1);
+    const auto barrier = syncfs(*directory);
+    drivers::virtio_blk::fail_flush_once(0);
+    KASSERT(barrier == MINIOS_FS_ERROR_IO_CODE, "syncfs ignored device barrier failure");
+    KASSERT(syncfs(*directory) == MINIOS_FS_ERROR_NONE_CODE, "syncfs barrier retry");
+    page_cache::record_writeback_error(*file->inode);
+    KASSERT(syncfs(*file) == MINIOS_FS_ERROR_IO_CODE, "syncfs missed a writeback failure");
+    KASSERT(!fsync(file.get()), "syncfs consumed an inode error");
+    KASSERT(fsync(file.get()), "fsync repeated an inode error");
+    KASSERT(syncfs(*directory) == MINIOS_FS_ERROR_IO_CODE, "syncfs error lost on another description");
+    TestFile late(open(MINIOS_FS_TEST_SYNCFS_DIR, MINIOS_FS_OPEN_DIRECTORY_MASK));
+    KASSERT(late && syncfs(*late) == MINIOS_FS_ERROR_NONE_CODE, "late syncfs observer inherited acknowledged error");
+    KASSERT(unlink(MINIOS_FS_TEST_SYNCFS_FILE), "syncfs data cleanup");
+    KASSERT(unlink(MINIOS_FS_TEST_SYNCFS_OTHER), "syncfs other cleanup");
+}
+
 void test_overlay_volatile_writeback() {
+    using enum FileError;
     constexpr char MINIOS_FS_TEST_VOL_LOWER[] = "/tmp/ovl-vol-lower";
     constexpr char MINIOS_FS_TEST_VOL_UPPER[] = "/tmp/ovl-vol-upper";
     constexpr char MINIOS_FS_TEST_VOL_WORK[] = "/tmp/ovl-vol-work";
@@ -1524,7 +1571,8 @@ void test_overlay_volatile_writeback() {
     {
         TestFile clear(open(MINIOS_FS_TEST_VOL_SYNC, MINIOS_FS_RESIZE_CREATE_FLAGS));
         KASSERT(clear, "overlay volatile sync fixture");
-        KASSERT(fsync(clear.get()), "overlay volatile sync fixture fsync");
+        (void)syncfs(*clear);
+        KASSERT(syncfs(*clear) == MINIOS_FS_ERROR_NONE_CODE, "overlay volatile sync fixture syncfs");
     }
     const char* const lower_paths[] = {MINIOS_FS_TEST_VOL_LOWER};
     OverlayCreateOptions options{};
@@ -1537,18 +1585,32 @@ void test_overlay_volatile_writeback() {
     KASSERT(work_tree, "volatile overlay work directory missing");
     TestFile overlay(open(MINIOS_FS_TEST_VOL_MERGED_FILE, MINIOS_FS_RESIZE_CREATE_FLAGS));
     KASSERT(overlay, "volatile overlay write fixture");
+    TestFile observer(open(MINIOS_FS_TEST_VOL_UPPER, MINIOS_FS_OPEN_DIRECTORY_MASK));
+    KASSERT(observer, "upper observer");
     write_fixture_text(overlay.get(), "A");
+    KASSERT(syncfs(*overlay) == MINIOS_FS_ERROR_NONE_CODE, "volatile syncfs before error");
     fail_tmpfs_eviction();
     KASSERT(!fsync(overlay.get()), "volatile fsync ignored upper writeback error");
+    KASSERT(syncfs(*overlay) == MINIOS_FS_ERROR_IO_CODE, "volatile syncfs ignored upper writeback error");
     KASSERT(page_cache::shrink_lru(0) == 1, "volatile retry did not flush dirty page");
     KASSERT(!fsync(overlay.get()), "volatile writeback error did not stick");
-    overlay.reset();
+    TestFile upper(open(MINIOS_FS_TEST_VOL_UPPER_FILE));
+    KASSERT(upper, "volatile direct upper sync fixture");
+    KASSERT(fsync(upper.get()), "new upper file inherited an old inode error");
     auto* const refused = create_overlayfs(lower_paths, 1, MINIOS_FS_TEST_VOL_UPPER, nullptr, nullptr, options,
                                            MINIOS_FS_TEST_VOL_WORK2, MINIOS_FS_TEST_VOL_MERGED2);
     KASSERT(refused == nullptr, "volatile create ignored unseen upper writeback error");
-    TestFile upper(open(MINIOS_FS_TEST_VOL_UPPER_FILE));
-    KASSERT(upper, "volatile direct upper sync fixture");
-    KASSERT(fsync(upper.get()), "direct upper sync failed to clear unseen error");
+    FdTable aliases;
+    file_get(upper.get());
+    const auto original = aliases.alloc_fd(upper.get());
+    KASSERT(original >= 0, "upper syncfs descriptor");
+    const auto duplicate = aliases.dup(original);
+    KASSERT(duplicate >= 0, "duplicate syncfs descriptor");
+    KASSERT(syncfs(*aliases.get(duplicate)) == MINIOS_FS_ERROR_IO_CODE, "unseen superblock error was not reported");
+    KASSERT(syncfs(*upper) == MINIOS_FS_ERROR_NONE_CODE, "syncfs repeated consumed error");
+    KASSERT(syncfs(*observer) == MINIOS_FS_ERROR_IO_CODE, "independent upper observer lost error");
+    KASSERT(syncfs(*overlay) == MINIOS_FS_ERROR_IO_CODE, "old volatile mount forgot upper error");
+    overlay.reset();
     auto* const retry = create_overlayfs(lower_paths, 1, MINIOS_FS_TEST_VOL_UPPER, nullptr, nullptr, options,
                                          MINIOS_FS_TEST_VOL_WORK2, MINIOS_FS_TEST_VOL_MERGED2);
     KASSERT(retry != nullptr, "volatile create after upper sync failed");
@@ -2241,6 +2303,7 @@ void check_filesystems() {
     test_writeback_history("/overlay/wb-history", fail_tmpfs_eviction);
     test_writeback_history("/mnt/wb-history", fail_minifs_eviction);
     test_writeback_group();
+    test_sync_filesystem();
     lib::kprintf("[storage] writeback error per open and shared dup: PASS\n");
     test_overlay_volatile_writeback();
     test_overlay_xino_overflow();

@@ -210,7 +210,7 @@ struct InodeOps {
     // 后端持久化可调整的访问/修改时间。失败时 VFS 保留原内存值。
     bool (*set_times)(Inode* inode, u64 atime_ns, u64 mtime_ns) = nullptr;
     // 后端只刷新访问时间，供读路径延迟写回，不修改 ctime。
-    bool (*set_atime)(Inode* inode, u64 atime_ns) = nullptr;
+    bool (*flush_atime)(Inode* inode) = nullptr;
     // 后端持久化扩展属性编码块；data 为空表示删除全部扩展属性。失败保留原值。
     bool (*store_xattrs)(Inode* inode, const u8* data, usize length) = nullptr;
     // 创建符号链接并返回对应的 inode；后端分配失败返回空。
@@ -306,14 +306,15 @@ struct Superblock {
     // VFS 发布名字时只通知依赖本挂载的视图。本挂载自己的缓存仍由 publish_name 原地更新。
     lib::Atomic<u64> name_changes{0};
     const Superblock* lower = nullptr;
-    const Superblock* upper = nullptr;
+    Superblock* upper = nullptr;
     // 多层联合视图的全部下层 superblock，用于名字发布后的目录项失效。
     const Superblock* lower_layers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
     usize lower_layer_count = 0;
     const lib::Atomic<u64>* external_version = nullptr;
     const ExportOps* export_ops = nullptr;
     [[nodiscard]] u64 lookup_version() const;
-    bool (*sync_fs)(Superblock* sb) = nullptr;
+    // Whole-filesystem sync also commits delayed metadata on other inodes.
+    bool (*sync_fs)(Superblock* sb, bool whole_filesystem) = nullptr;
     // 页缓存锁保护：超级块最新写回错误序号及是否已由上层直接同步观察。
     u64 superblock_writeback_error = 0;
     bool superblock_writeback_error_seen = true;
@@ -334,7 +335,8 @@ struct Inode {
     u64 atime_ns = 0;
     u64 mtime_ns = 0;
     u64 ctime_ns = 0;
-    bool atime_dirty = false;
+    // Zero means no delayed access time. A newer read may race a metadata commit.
+    lib::Atomic<u64> pending_atime_ns{0};
     bool anonymous = false;
     // 仅由 System V 共享内存段持有并映射的无名 tmpfs inode，用于 shmdt 识别。
     bool shm_segment = false;
@@ -442,6 +444,7 @@ struct File {
     DentryRef dentry;
     DirectorySnapshot directory;
     u64 writeback_cursor = 0;  // 独立打开分别观察，dup 和 fork 共享。发布后由页缓存锁保护。
+    u64 syncfs_cursor = 0;     // Independent of fsync, shared by dup and fork; guarded by the page cache lock.
     Inode* inode = nullptr;
     // 共享描述符的普通文件系统调用按块串行，包括用户复制失败时的偏移回退。
     sync::IrqSpinLock position_lock;
@@ -642,6 +645,10 @@ isize write(File* file, const void* buf, usize len);
 // 尝试写回并报告自打开或上次同步以来本文件的写回失败。多个历史失败合并报告一次。
 // 重试已成功仍可能返回 false。再次同步成功表明没有新的失败。调用者须持有文件引用。
 bool fsync(File* file);
+/// Synchronize the filesystem of a pinned file, including directory handles.
+/// May block. Snapshot cost O(cached pages), one pointer per pending page.
+/// Return an I/O error once per description or ENOMEM before consuming errors.
+[[nodiscard]] FileError syncfs(File& file);
 // 借用两个普通文件句柄。源从头读取，保持原偏移，目标须可写且与源不同。
 // 追加要求独占目标句柄，目标 inode 上的 VFS 写入由实现串行化。
 // 耗时及暂存空间与数据量成正比，提交前失败保留目标。SYNC_PENDING 表示已发布，只重试同步。

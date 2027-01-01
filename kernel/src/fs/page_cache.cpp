@@ -470,9 +470,68 @@ bool superblock_writeback_error_since(const Superblock& sb, u64 cursor) {
     return sb.superblock_writeback_error != cursor;
 }
 
-void acknowledge_superblock_writeback_error(Superblock& sb) {
+namespace {
+template<typename Visit>
+void visit_pending_locked(const Superblock& sb, Visit visit) {
+    for (auto* link = g_lru_list.next; link != &g_lru_list; link = link->next) {
+        auto* const page = lib::container_of(link, &CachedPage::lru_link);
+        if (page->inode->sb != &sb) {
+            continue;
+        }
+        if (page->dirty || page->writing) {
+            visit(page);
+        }
+    }
+}
+
+void release_snapshot(CachedPage** pages) {
+    delete[] pages;
+}
+}  // namespace
+
+FileError sync_superblock(Superblock& sb, u64& cursor) {
+    using enum FileError;
+    lib::ScopedOwner<CachedPage*, release_snapshot> pages(nullptr);
+    usize count = 0;
+    {
+        sync::IrqLockGuard guard(g_pc_lock);
+        usize capacity = 0;
+        visit_pending_locked(sb, [&](CachedPage*) { ++capacity; });
+        if (capacity) {
+            pages.reset(new CachedPage*[capacity]);
+            if (!pages) {
+                return MINIOS_FS_ERROR_MEMORY_CODE;
+            }
+            visit_pending_locked(sb, [&](CachedPage* page) {
+                // A final unlink may already own teardown. Never revive it.
+                if (pin_cached_inode(page->inode)) {
+                    ++page->refcount;
+                    pages.get()[count++] = page;
+                }
+            });
+        }
+    }
+    bool ok = true;
+    for (usize i = 0; i < count; ++i) {
+        auto* const page = pages.get()[i];
+        auto* const inode = page->inode;
+        // The writer lock also waits for a writeback already in progress.
+        if (!writeback_page_unlocked(page)) {
+            ok = false;
+        }
+        release_page(page);
+        inode_put_ref(inode);
+    }
+    if (sb.sync_fs && !sb.sync_fs(&sb, true)) {
+        ok = false;
+    }
     sync::IrqLockGuard guard(g_pc_lock);
-    sb.superblock_writeback_error_seen = true;
+    if (sb.superblock_writeback_error > cursor) {
+        cursor = sb.superblock_writeback_error;
+        sb.superblock_writeback_error_seen = true;
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    return ok ? MINIOS_FS_ERROR_NONE_CODE : MINIOS_FS_ERROR_IO_CODE;
 }
 
 bool sync_inode(Inode* inode) {

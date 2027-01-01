@@ -75,7 +75,10 @@ void record_writeback_error(Inode& inode);
 // 后续同步检查新错误并保持粘性；上层文件成功同步后确认错误已观察。
 [[nodiscard]] bool sample_superblock_writeback_error(const Superblock& sb, u64& cursor);
 [[nodiscard]] bool superblock_writeback_error_since(const Superblock& sb, u64 cursor);
-void acknowledge_superblock_writeback_error(Superblock& sb);
+/// Borrow a pinned superblock. Snapshot dirty and in-flight pages under
+/// the cache lock, write them and issue the final barrier outside it.
+/// Advance the caller's error cursor atomically, except on snapshot ENOMEM.
+[[nodiscard]] FileError sync_superblock(Superblock& sb, u64& cursor);
 
 // Flush all dirty pages of `inode` to backing store via
 // inode->ops->write_page()

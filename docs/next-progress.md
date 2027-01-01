@@ -345,6 +345,10 @@ UID、GID、文件系统身份、附加组、五组 capability 和 securebits �
 
 `procinfo_waitid` 用管道控制子进程退出，覆盖四种选择器、停止及继续、非阻塞 pidfd、无事件时的输出、重复查看、用量和最终收割。另在跟踪停止、转储和 PID 复用场景核对 `CLD_TRAPPED`、`CLD_DUMPED`、`CLD_KILLED` 与旧 pidfd 的 `ECHILD`。待统一验证。
 
+### 多级 PID 分配与发布
+
+`clone3.set_tid`、普通 fork、线程和内核创建的任务共用发布时的编号分配。`userns` 新增两个线程同时申请同一编号和 pidfd、`WNOWAIT` 后重试、收割后复用、`unshare(CLONE_NEWPID)` 后指定两级编号、祖先冲突回滚以及 PID 1 退出后拒绝创建的回归。MiniOS 分支在独立的子命名空间验证上限和回绕跳过占用编号。待统一验证，ABI 保持 43 项。
+
 ### pidfd 与 PID 复用
 
 `pidfd_open` 与 `clone3(CLONE_PIDFD)` 绑定到同一代 PID 对象。信号、文件复制、命名空间查询、`fdinfo` 和 epoll 沿用该绑定。非组长 exec 时保留组长 PID 的绑定，唤醒旧 TID 的观察者。`run_clone3_pidfd_checks` 检查未共享文件表的子进程看不到新 pidfd；MiniOS 分支在收割后用 `set_tid` 复用原编号，阻塞新进程并同时检查新旧描述符。待统一验证。

@@ -121,6 +121,36 @@ bool store_user_word(vaddr_t address, u32 value) {
     });
 }
 
+bool store_present_words(const UserWord* words, usize count) {
+    auto* const task = sched::current();
+    if (!task || !task->mm) {
+        return false;
+    }
+    constexpr u64 MINIOS_PROC_ACCESS_WORD_FLAGS =
+        mm::sv39::MINIOS_MM_PTE_USER_MASK | mm::sv39::MINIOS_MM_PTE_WRITE_MASK;
+    auto& space = *task->mm;
+    sync::IrqLockGuard guard(space.lock);
+    for (usize i = 0; i < count; ++i) {
+        const auto address = words[i].address;
+        if (!address) {
+            continue;
+        }
+        if (address < mm::MINIOS_MM_USER_SPACE_START || address > mm::MINIOS_MM_USER_SPACE_END - sizeof(u32)) {
+            return false;
+        }
+        if (address % alignof(u32) || !page_accessible(space, address, MINIOS_PROC_ACCESS_WORD_FLAGS)) {
+            return false;
+        }
+    }
+    UserAccessGuard access;
+    for (usize i = 0; i < count; ++i) {
+        if (words[i].address) {
+            __atomic_store_n(reinterpret_cast<u32*>(words[i].address), words[i].value, __ATOMIC_SEQ_CST);
+        }
+    }
+    return true;
+}
+
 bool copy_to_present_user(vaddr_t dst, const void* src, usize len) {
     return with_user_range(
         dst, len, true,

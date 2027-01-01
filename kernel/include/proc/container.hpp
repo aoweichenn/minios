@@ -101,7 +101,10 @@ struct PidNamespace {
     PidNamespace* parent = nullptr;
     u64 id = 0;
     u32 level = 0;
-    lib::Atomic<u32> next_pid{1};  // First task inside namespace gets PID 1!
+    // The task registry protects the cursor and lifetime after publication.
+    u32 next_pid = 1;
+    bool wrapped = false;
+    bool closed = false;
     lib::Atomic<u32> task_count{0};
 };
 
@@ -640,13 +643,15 @@ Cgroup* create_cgroup(const char* name, u64 mem_max_pages, u64 cpu_quota_ticks);
 void destroy_cgroup(Cgroup* group);
 void put_pid_ns(PidNamespace* ns);
 void put_mnt_ns(MountNamespace* ns);
-// 在发布任务前绑定，或由容器首任务在执行其他操作前绑定。每个任务独立持有三份引用。
-// 同步更新所属组，回收僵尸任务时成对释放。常数时间，无分配。
+// Bind the initial kernel task of a fresh, private child of the root PID
+// namespace. No other task may access the new namespace yet. O(1), no
+// allocation. The task holds all three references until detach.
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group);
 // Unpublished child only. With a pinned explicit target, check migration
 // policy before reserving pids and membership. Returns 0 with references
 // owned by child (release via detach), or negative errno without references.
-// No allocation. Takes the hierarchy lock before parent membership.
+// No allocation. Takes the hierarchy lock before parent membership. PID
+// numbers are assigned later, during scheduler publication.
 [[nodiscard]] i64 inherit(sched::Task& child, const sched::Task* parent, Cgroup* target = nullptr,
                           bool enforce_pids_limit = false);
 // Recheck an explicit placement under the task registry just before publication.

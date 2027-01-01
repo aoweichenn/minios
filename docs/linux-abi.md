@@ -323,6 +323,10 @@ RV64 `waitid`（95）接受 `P_ALL`、`P_PID`、`P_PGID`（0 表示调用者进�
 
 `clone` 和 `clone3` 的退出信号为 0 时只唤醒等待者。自定义信号随退出事件发送，`waitid` 成功报告的 `si_signo` 仍是 `SIGCHLD`。`/proc/<pid>/stat` 第 38 项报告退出信号，非组长线程为 -1。待统一验证。
 
+### `clone3.set_tid` 的冲突与复用（待验证）
+
+数组从子进程实际进入的 PID 命名空间开始，包含 `unshare` 或 `setns` 为后续子进程选定的空间。请求 0、达到编号上限或层数过多返回 `EINVAL`。未初始化的空间只能从 1 开始。已占用的 TID、进程组号、会话号或未收割的退出任务编号返回 `EEXIST`，失败不写出 pidfd。`WNOWAIT` 保留编号；收割后若已无进程组或会话引用即可复用。非根空间的 PID 1 退出后，继续在该空间创建子进程返回 `ENOMEM`。
+
 ### pidfd 生命周期（待验证）
 
 `clone3(CLONE_PIDFD)` 预留一个不可查找的槽位，子进程发布前取得 PID 对象，成功后向父进程安装带 `FD_CLOEXEC` 的 pidfd。独立复制的子文件表不继承这个槽位。`pidfd_open` 可打开仍未收割的僵尸进程。收割后，旧 pidfd 的 `Pid:` 和 `NSpid:` 为 `-1`，epoll 返回 `EPOLLIN | EPOLLHUP`，发送信号、复制文件和查询命名空间返回 `ESRCH`，即使编号已被其他任务使用。

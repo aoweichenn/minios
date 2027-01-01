@@ -83,7 +83,6 @@ lib::Atomic<u64> g_child_events{0};
 sync::IrqSpinLock g_sleep_lock;
 lib::ListHead g_sleep_list;
 
-lib::Atomic<u32> g_next_pid{1};
 lib::Atomic<bool> g_sched_ready{false};
 lib::Atomic<u32> g_secondaries_in_sched{0};
 
@@ -287,9 +286,10 @@ void adopt_locked(Process& parent, lib::ListHead& retired) {
 
 void terminate_pid_namespace_locked(Task& pid1_task) {
     auto* const ns = pid1_task.pid_ns;
-    if (!ns) {
+    if (!ns || !ns->level) {
         return;
     }
+    ns->closed = true;
     const auto kill_status = -static_cast<i32>(MINIOS_SCHED_SIGNAL_KILL_NUMBER);
     for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
         auto* const task = lib::container_of(link, &Task::all_link);
@@ -477,6 +477,7 @@ void put_traced_worker(Task* worker) {
     const auto previous = worker->ptrace_zombie_refs.fetch_sub(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQ_REL_ORDER);
     KASSERT(previous, "unbalanced traced worker release");
     if (previous == 1) {
+        proc::container::put_pid_ns(worker->ptrace_zombie_ns);
         PidIdentity::put(worker->pid_identity);
         delete worker;
     }
@@ -509,6 +510,8 @@ void finish_exit(Task* prev, Task* leader) {
                 prev->ptrace_zombie_refs.store(MINIOS_SCHED_PTRACE_ZOMBIE_INITIAL_REFS);
                 prev->previous_peak_rss_pages = usage.max_rss_pages;
                 prev->ptrace_worker_zombie = true;
+                prev->ptrace_zombie_ns = prev->pid_ns;
+                proc::container::get_pid_ns(prev->ptrace_zombie_ns);
                 prev->ptrace_zombie_pid = tracer->owner
                                               ? proc::container::pid_in_namespace(*prev, tracer->owner->pid_ns)
                                               : prev->visible_pid();
@@ -882,7 +885,8 @@ void init() {
 
     // Wrap the boot hart's execution context as PID 1 ("init")
     Task* init_task = &g_boot_tasks[boot_cpu];
-    init_task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);  // PID 1
+    init_task->pid = MINIOS_SCHED_JOB_INIT_PID;
+    proc::container::root_pid_namespace()->next_pid = init_task->pid + 1;
     init_task->pid_by_level[0] = init_task->pid;
     init_task->ppid = 0;
     copy_name(init_task->name, "init");
@@ -1051,6 +1055,138 @@ static paddr_t allocate_kthread_stack() {
                                          mm::KernelPageKind::MINIOS_MM_KERNEL_PAGE_STACK);
 }
 
+namespace {
+constexpr i64 MINIOS_SCHED_FORK_RETRY_ERROR = -11;
+constexpr i64 MINIOS_SCHED_FORK_MEMORY_ERROR = -12;
+constexpr i64 MINIOS_SCHED_PID_EXISTS_ERROR = -17;
+constexpr i64 MINIOS_SCHED_PID_INVALID_ERROR = -22;
+constexpr u32 MINIOS_SCHED_PID_FIRST_REUSE = MINIOS_SCHED_JOB_INIT_PID + 1;
+
+// All PID decisions, including automatic ones, are serialized by the
+// registry. A waitable exit retains its number until removal from the list.
+bool pid_busy_locked(const proc::PidNamespace& ns, u32 number) {
+    for (auto* link = g_all_tasks.next; link != &g_all_tasks; link = link->next) {
+        const auto* const task = lib::container_of(link, &Task::all_link);
+        if (proc::container::pid_in_namespace(*task, &ns) == number) {
+            return true;
+        }
+        const auto* const process = task->process;
+        if (!process || task->leader) {
+            continue;
+        }
+        if (process->pgid.visible(&ns) == number || process->sid.visible(&ns) == number) {
+            return true;
+        }
+    }
+    for (auto* link = g_ptrace_zombies.next; link != &g_ptrace_zombies; link = link->next) {
+        const auto* const task = lib::container_of(link, &Task::ptrace_zombie_link);
+        if (task->pid_by_level[ns.level] != number) {
+            continue;
+        }
+        if (!ns.level || proc::container::pid_namespace_descendant_of(task->ptrace_zombie_ns, &ns)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+u32 following_pid(u32 number) {
+    return number + 1 == MINIOS_SCHED_PID_NUMBER_LIMIT ? MINIOS_SCHED_PID_FIRST_REUSE : number + 1;
+}
+
+i64 select_pid_locked(const proc::PidNamespace& ns, u32 requested, u32& number) {
+    if (ns.closed) {
+        return MINIOS_SCHED_FORK_MEMORY_ERROR;
+    }
+    if (requested) {
+        if (requested >= MINIOS_SCHED_PID_NUMBER_LIMIT) {
+            return MINIOS_SCHED_PID_INVALID_ERROR;
+        }
+        if (ns.next_pid == MINIOS_SCHED_JOB_INIT_PID && requested != MINIOS_SCHED_JOB_INIT_PID) {
+            return MINIOS_SCHED_PID_INVALID_ERROR;
+        }
+        if (pid_busy_locked(ns, requested)) {
+            return MINIOS_SCHED_PID_EXISTS_ERROR;
+        }
+        number = requested;
+        return 0;
+    }
+    // Until the first wrap the cursor is above every number issued so far.
+    number = ns.next_pid;
+    if (ns.wrapped) {
+        while (pid_busy_locked(ns, number)) {
+            number = following_pid(number);
+            if (number == ns.next_pid) {
+                return MINIOS_SCHED_FORK_RETRY_ERROR;
+            }
+        }
+    }
+    return 0;
+}
+
+proc::PidNamespace* task_pid_namespace(const Task& task) {
+    return task.pid_ns ? task.pid_ns : proc::container::root_pid_namespace();
+}
+
+i64 select_pids_locked(Task& child, const PidRequest* request) {
+    const auto* const target = task_pid_namespace(child);
+    const auto count = request ? request->count : 0;
+    if (count > target->level + 1 || (count && !request->values)) {
+        return MINIOS_SCHED_PID_INVALID_ERROR;
+    }
+    for (const auto* ns = target; ns; ns = ns->parent) {
+        const auto index = target->level - ns->level;
+        const auto value = index < count ? request->values[index] : 0;
+        if (index < count && !value) {
+            return MINIOS_SCHED_PID_INVALID_ERROR;
+        }
+        const auto error = select_pid_locked(*ns, value, child.pid_by_level[ns->level]);
+        if (error) {
+            return error;
+        }
+    }
+    child.pid = child.pid_by_level[0];
+    child.ns_pid = child.pid_by_level[target->level];
+    return 0;
+}
+
+void commit_pids_locked(const Task& child) {
+    for (auto* ns = task_pid_namespace(child); ns; ns = ns->parent) {
+        const auto number = child.pid_by_level[ns->level];
+        if (number >= ns->next_pid || ns->wrapped) {
+            ns->next_pid = following_pid(number);
+            if (ns->next_pid < number) {
+                ns->wrapped = true;
+            }
+        }
+    }
+}
+
+bool publish_initial_task(Task& task) {
+    bool changed = false;
+    {
+        sync::IrqLockGuard guard(g_all_tasks_lock);
+        if (select_pids_locked(task, nullptr)) {
+            return false;
+        }
+        commit_pids_locked(task);
+        if (task.process) {
+            task.process->pgid.assign(task);
+            task.process->sid = task.process->pgid;
+        }
+        g_all_tasks.push_back(&task.all_link);
+        if (task.is_user) {
+            changed = change_live_user(task, true);
+        }
+    }
+    if (changed) {
+        notify_activity();
+    }
+    enqueue_task(&task);
+    return true;
+}
+}  // namespace
+
 Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) {
     auto* task = new Task();
     if (!task) {
@@ -1062,8 +1198,6 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
         return nullptr;
     }
 
-    task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    task->pid_by_level[0] = task->pid;
     task->ppid = current() ? current()->pid : 0;
     task->start_tick = arch::timer::ticks();
     copy_name(task->name, name);
@@ -1084,14 +1218,10 @@ Task* kthread_create(const char* name, ThreadEntryFn fn, void* arg, u64 weight) 
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
-    (void)proc::container::inherit(*task, current());
-
-    {
-        sync::IrqLockGuard g(g_all_tasks_lock);
-        g_all_tasks.push_back(&task->all_link);
+    if (proc::container::inherit(*task, current()) || !publish_initial_task(*task)) {
+        detail::reap_child(task);
+        return nullptr;
     }
-
-    enqueue_task(task);
     return task;
 }
 
@@ -1103,8 +1233,6 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
         return nullptr;
     }
 
-    task->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    task->pid_by_level[0] = task->pid;
     task->ppid = current() ? current()->pid : 0;
     task->start_tick = arch::timer::ticks();
     copy_name(task->name, name);
@@ -1194,30 +1322,15 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     task->rq_link.init();
     task->all_link.init();
     task->sleep_link.init();
-    (void)proc::container::inherit(*task, current());
-    if (task->process) {
-        task->process->pgid.assign(*task);
-        task->process->sid = task->process->pgid;
+    if (proc::container::inherit(*task, current()) || !publish_initial_task(*task)) {
+        task->mm = nullptr;  // Ownership transfers only on success.
+        detail::reap_child(task);
+        return nullptr;
     }
-
-    bool changed = false;
-    {
-        sync::IrqLockGuard g(g_all_tasks_lock);
-        g_all_tasks.push_back(&task->all_link);
-        changed = change_live_user(*task, true);
-    }
-    if (changed) {
-        notify_activity();
-    }
-
-    enqueue_task(task);
     return task;
 }
 
 namespace {
-constexpr i64 MINIOS_SCHED_FORK_RETRY_ERROR = -11;
-constexpr i64 MINIOS_SCHED_FORK_MEMORY_ERROR = -12;
-
 void discard_unpublished_child(Task* child) {
     if (child->leader) {
         release_thread(child);
@@ -1294,8 +1407,6 @@ Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread, pr
     if (!child) {
         return nullptr;
     }
-    child->pid = g_next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    child->pid_by_level[0] = child->pid;
     child->ppid = parent->group_leader().pid;
     child->start_tick = arch::timer::ticks();
     copy_name(child->name, parent->name);
@@ -1361,52 +1472,83 @@ Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread, pr
     }
     return child.release();
 }
-}  // namespace
 
-static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, bool new_pid_namespace,
-                         u32 ptrace_event, const ForkOptions& options, bool explicit_group) {
-    constexpr i64 MINIOS_SCHED_FORK_OUTPUT_ERROR = -14;
-    // Resolve any COW fault before taking the registry. Recheck the mapping
-    // without faulting once publication can no longer fail for other reasons.
-    const auto& output = options.pidfd;
-    if (output.identity && !proc::syscall::prepare_user_write(output.address, sizeof(output.descriptor))) {
-        return MINIOS_SCHED_FORK_OUTPUT_ERROR;
+constexpr i64 MINIOS_SCHED_FORK_OUTPUT_ERROR = -14;
+struct ChildPublication {
+    const PidRequest* request;
+    const ThreadStart* thread = nullptr;
+    u32 pid = 0;
+    u64 message = 0;
+};
+
+i64 prepare_publication_locked(Task& child, const Task& parent, const PidfdOutput& output, ChildPublication& result) {
+    const auto error = select_pids_locked(child, result.request);
+    if (error) {
+        return error;
     }
+    result.pid = proc::container::pid_in_namespace(child, parent.pid_ns);
+    if (!result.pid) {
+        return MINIOS_SCHED_PID_INVALID_ERROR;
+    }
+    const auto* const tracer = parent.ptrace_tracer;
+    result.message =
+        tracer && tracer->owner ? proc::container::pid_in_namespace(child, tracer->owner->pid_ns) : result.pid;
+    const auto* const start = result.thread;
+    if (start || output.identity) {
+        const proc::syscall::UserWord words[] = {{start ? start->parent_tid : 0, result.pid},
+                                                 {start ? start->child_tid : 0, result.pid},
+                                                 {output.identity ? output.address : 0, output.descriptor}};
+        if (!proc::syscall::store_present_words(words, sizeof(words) / sizeof(words[0]))) {
+            return MINIOS_SCHED_FORK_OUTPUT_ERROR;
+        }
+    }
+    commit_pids_locked(child);
+    return 0;
+}
+
+i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, bool new_pid_namespace, u32 ptrace_event,
+                      const ForkOptions& options, bool explicit_group, ChildPublication& result) {
+    const auto& output = options.pidfd;
     bool changed = false;
     {
         sync::IrqLockGuard registry(g_all_tasks_lock);
         auto* const parent_task = current();
-        auto* const parent = parent_task ? parent_task->process : nullptr;
-        // A concurrent migration may have completed after reservation.
-        // Do not publish an inherited child in a now unrelated subtree.
-        const auto inherited = !explicit_group && parent_task;
-        if (inherited && child->cgroup != parent_task->cgroup) {
+        if (!parent_task) {
             return MINIOS_SCHED_FORK_RETRY_ERROR;
         }
-        if (explicit_group && parent_task) {
+        auto* const parent = parent_task->process;
+        // A concurrent migration may have completed after reservation.
+        // Do not publish an inherited child in a now unrelated subtree.
+        if (!explicit_group && child->cgroup != parent_task->cgroup) {
+            return MINIOS_SCHED_FORK_RETRY_ERROR;
+        }
+        if (explicit_group) {
             const auto error = proc::container::check_child_placement(*parent_task, *child);
             if (error) {
                 return error;
             }
         }
+        auto* actual_parent = parent;
         if (parent) {
             if (parent->executing || parent->owner->group_exit.load() != MINIOS_SCHED_GROUP_RUNNING_STATUS) {
                 return MINIOS_SCHED_FORK_RETRY_ERROR;
             }
-            auto* actual_parent = parent;
             if (options.same_parent) {
                 actual_parent = parent->parent;
                 if (!actual_parent) {
                     return MINIOS_SCHED_FORK_RETRY_ERROR;
                 }
             }
-            if (output.identity) {
-                const auto stored =
-                    proc::syscall::copy_to_present_user(output.address, &output.descriptor, sizeof(output.descriptor));
-                if (!stored) {
-                    return MINIOS_SCHED_FORK_OUTPUT_ERROR;
-                }
-            }
+        }
+        const auto error = prepare_publication_locked(*child, *parent_task, output, result);
+        if (error) {
+            return error;
+        }
+        if (options.vfork) {
+            parent_task->vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            child->vfork_parent = parent_task;
+        }
+        if (parent) {
             // No failures below this point. Copy the calling thread's
             // credentials, including when a worker creates a new process.
             child->credentials = parent_task->credentials;
@@ -1520,57 +1662,31 @@ static i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, 
     return 0;
 }
 
-void bump_next_pid(lib::Atomic<u32>& next_pid, u32 value) {
-    auto next = next_pid.load();
-    while (next <= value) {
-        if (next_pid.compare_exchange_weak(next, value + 1)) {
-            break;
+i64 publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, bool new_pid_namespace, u32 ptrace_event,
+                  const ForkOptions& options, bool explicit_group, ChildPublication& result) {
+    // A sibling can fork between preparation and publication, write-protecting
+    // the outputs again. Fault them in outside the registry, then retry the
+    // whole decision. Bound retries if another thread keeps remapping them.
+    constexpr usize MINIOS_SCHED_FORK_OUTPUT_ATTEMPTS = 4;
+    const auto* const start = result.thread;
+    const vaddr_t outputs[] = {start ? start->parent_tid : 0, start ? start->child_tid : 0,
+                               options.pidfd.identity ? options.pidfd.address : 0};
+    for (usize attempt = 0; attempt < MINIOS_SCHED_FORK_OUTPUT_ATTEMPTS; ++attempt) {
+        for (const auto address : outputs) {
+            if (address && !proc::syscall::prepare_user_write(address, sizeof(u32))) {
+                return MINIOS_SCHED_FORK_OUTPUT_ERROR;
+            }
+        }
+        const auto error =
+            try_publish_child(child, new_user_ns, new_pid_namespace, ptrace_event, options, explicit_group, result);
+        if (error != MINIOS_SCHED_FORK_OUTPUT_ERROR) {
+            return error;
         }
     }
+    return MINIOS_SCHED_FORK_OUTPUT_ERROR;
 }
 
-void apply_requested_pids(Task& child, const PidRequest* request) {
-    if (!request) {
-        return;
-    }
-    if (!request->values || request->count == 0) {
-        return;
-    }
-    auto* const target_ns = child.pid_ns ? child.pid_ns : proc::container::root_pid_namespace();
-    const auto target_level = target_ns->level;
-    const auto count =
-        request->count < static_cast<usize>(target_level) + 1 ? request->count : static_cast<usize>(target_level) + 1;
-    for (usize i = 0; i < count; ++i) {
-        auto* ns = target_ns;
-        for (usize step = 0; step < i; ++step) {
-            ns = ns ? ns->parent : nullptr;
-        }
-        if (!ns) {
-            break;
-        }
-        const auto level = target_level - static_cast<u32>(i);
-        const auto value = request->values[i];
-        if (level == 0) {
-            child.pid = value;
-            child.pid_by_level[0] = value;
-            bump_next_pid(g_next_pid, value);
-        } else {
-            child.pid_by_level[level] = value;
-        }
-        bump_next_pid(ns->next_pid, value);
-    }
-    child.ns_pid = child.pid_by_level[target_level];
-}
-
-static u64 ptrace_child_message(const Task* parent, const Task& child, u32 fallback_pid) {
-    if (!parent) {
-        return fallback_pid;
-    }
-    if (parent->ptrace_tracer && parent->ptrace_tracer->owner) {
-        return proc::container::pid_in_namespace(child, parent->ptrace_tracer->owner->pid_ns);
-    }
-    return fallback_pid;
-}
+}  // namespace
 
 void complete_vfork(Task& child) {
     sync::IrqLockGuard registry(g_all_tasks_lock);
@@ -1634,7 +1750,6 @@ i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
     if (!child) {
         return error;
     }
-    apply_requested_pids(*child, requested_pids);
     proc::userns::UserNamespace* namespace_created = nullptr;
     if (new_user_ns) {
         auto* const parent = current();
@@ -1651,13 +1766,9 @@ i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
             return MINIOS_SCHED_FORK_RETRY_ERROR;
         }
     }
-    const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
-    const auto message = ptrace_child_message(parent_task, *child, pid);
-    if (options.vfork && parent_task) {
-        parent_task->vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        child->vfork_parent = parent_task;
-    }
-    const auto publish_error = publish_child(child, namespace_created, false, ptrace_event, options, cgroup != nullptr);
+    ChildPublication result{requested_pids};
+    const auto publish_error =
+        publish_child(child, namespace_created, false, ptrace_event, options, cgroup != nullptr, result);
     if (publish_error) {
         if (namespace_created) {
             proc::userns::put(namespace_created);
@@ -1666,9 +1777,9 @@ i64 fork_current_task(arch::trap::TrapFrame* parent_tf, bool new_user_ns, proc::
         return publish_error;
     }
     if (parent_task && parent_task->process) {
-        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, message, options);
+        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, result.message, options);
     }
-    return pid;
+    return result.pid;
 }
 
 i64 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::container::CloneNamespaces& namespaces,
@@ -1682,15 +1793,9 @@ i64 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     }
     const auto new_pid_namespace = namespaces.pid_ns != nullptr;
     proc::container::attach_child_namespaces(*child, namespaces);
-    apply_requested_pids(*child, requested_pids);
-    const auto pid = proc::container::pid_in_namespace(*child, parent_task ? parent_task->pid_ns : nullptr);
-    const auto message = ptrace_child_message(parent_task, *child, pid);
-    if (options.vfork && parent_task) {
-        parent_task->vfork_completed.store(false, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-        child->vfork_parent = parent_task;
-    }
+    ChildPublication result{requested_pids};
     const auto publish_error =
-        publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event, options, cgroup != nullptr);
+        publish_child(child, namespaces.user_ns, new_pid_namespace, ptrace_event, options, cgroup != nullptr, result);
     if (publish_error) {
         if (namespaces.user_ns) {
             proc::userns::put(namespaces.user_ns);
@@ -1701,50 +1806,42 @@ i64 fork_current_task_with_namespaces(arch::trap::TrapFrame* parent_tf, proc::co
     }
     namespaces.user_ns = nullptr;
     if (parent_task && parent_task->process) {
-        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, message, options);
+        dispatch_fork_ptrace_events(*parent_task, parent_tf, ptrace_event, result.message, options);
     }
-    return pid;
+    return result.pid;
 }
 
 i64 spawn_user_thread(arch::trap::TrapFrame& frame, const ThreadStart& start) {
-    constexpr i64 MINIOS_SCHED_THREAD_FAULT_ERROR = -14;
     auto* const parent_task = current();
+    if (parent_task && parent_task->process) {
+        const auto* const pending = parent_task->process->child_pid_ns;
+        if (pending && pending != task_pid_namespace(*parent_task)) {
+            return MINIOS_SCHED_PID_INVALID_ERROR;
+        }
+    }
     const ForkOptions options{.pidfd = start.pidfd};
     i64 error = 0;
     auto* const child = prepare_user_child(&frame, true, start.cgroup, options, error);
     if (!child) {
         return error;
     }
-    apply_requested_pids(*child, start.requested_pids);
     auto* const registers = reinterpret_cast<arch::trap::TrapFrame*>(child->ctx.sp);
     registers->regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = start.stack;
     registers->regs[arch::MINIOS_ARCH_ECALL_TLS_REGISTER] = start.tls;
     child->clear_child_tid = start.clear_tid;
     child->ns_ppid = child->leader->ns_ppid;
-    const auto id = child->visible_pid();
-    const vaddr_t destinations[] = {start.parent_tid, start.child_tid};
-    for (const auto address : destinations) {
-        if (!address) {
-            continue;
-        }
-        const auto stored = proc::syscall::store_user_word(address, id);
-        if (!stored) {
-            release_thread(child);
-            return MINIOS_SCHED_THREAD_FAULT_ERROR;
-        }
-    }
-    const auto message = ptrace_child_message(parent_task, *child, id);
+    ChildPublication result{start.requested_pids, &start};
     // 发布后子线程可以立即退出，不再解引用 child。
     const auto publish_error = publish_child(child, nullptr, false, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE,
-                                             options, start.cgroup != nullptr);
+                                             options, start.cgroup != nullptr, result);
     if (publish_error) {
         release_thread(child);
         return publish_error;
     }
     if (parent_task && parent_task->process) {
-        (void)ptrace_event_stop(*parent_task, frame, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE, message);
+        (void)ptrace_event_stop(*parent_task, frame, proc::ptrace::MINIOS_PROC_PTRACE_EVENT_CLONE, result.message);
     }
-    return id;
+    return result.pid;
 }
 
 // 所有未退出的同组线程都借用原映像。先禁止新成员，再等待其栈和借用全部归还。

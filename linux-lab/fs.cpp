@@ -27106,6 +27106,158 @@ int32_t run_pidfd_extended_checks() {
     return 0;
 }
 
+struct PidClaim {
+    pid_t wanted;
+    pid_t result = -1;
+    decltype(STDIN_FILENO) error = 0;
+    decltype(STDIN_FILENO) fd = -1;
+    bool ready = false;
+    bool go = false;
+};
+
+void claim_pid(PidClaim& claim) {
+    LabCloneArgs args{};
+    args.flags = MINIOS_LAB_FS_USERNS_CLONE3_CLONE_PIDFD;
+    args.exit_signal = SIGCHLD;
+    args.set_tid = reinterpret_cast<decltype(args.set_tid)>(&claim.wanted);
+    args.set_tid_size = 1;
+    args.pidfd = reinterpret_cast<decltype(args.pidfd)>(&claim.fd);
+    const auto result = syscall(SYS_clone3, &args, sizeof(args));
+    if (!result) {
+        _exit(getpid() == claim.wanted ? 0 : 1);
+    }
+    claim.result = static_cast<pid_t>(result);
+    claim.error = result < 0 ? errno : 0;
+    if (claim.fd >= 0) {
+        close(claim.fd);
+    }
+}
+
+void* competing_pid_claim(void* raw) {
+    auto& claim = *static_cast<PidClaim*>(raw);
+    __atomic_store_n(&claim.ready, true, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&claim.go, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    claim_pid(claim);
+    return nullptr;
+}
+
+bool pid_claim_conflict(const PidClaim& claim) {
+    return claim.result == -1 && (claim.error == EEXIST && claim.fd == -1);
+}
+
+bool concurrent_pid_claims() {
+    // Neither contender can reap the winner until both calls have returned.
+    constexpr pid_t MINIOS_LAB_FS_PID_CLAIM_NUMBER = 6100;
+    PidClaim peer{MINIOS_LAB_FS_PID_CLAIM_NUMBER};
+    PidClaim local{peer.wanted};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, competing_pid_claim, &peer)) {
+        return false;
+    }
+    while (!__atomic_load_n(&peer.ready, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    __atomic_store_n(&peer.go, true, __ATOMIC_RELEASE);
+    claim_pid(local);
+    if (pthread_join(worker, nullptr)) {
+        return false;
+    }
+    const auto& winner = peer.result > 0 ? peer : local;
+    const auto& loser = peer.result > 0 ? local : peer;
+    if (winner.result != winner.wanted || winner.fd < 0) {
+        return false;
+    }
+    siginfo_t event{};
+    if (syscall(SYS_waitid, P_PID, winner.result, &event, WEXITED | WNOWAIT, nullptr)) {
+        return false;
+    }
+    PidClaim zombie{winner.wanted};
+    claim_pid(zombie);
+    if (!pid_claim_conflict(loser) || !pid_claim_conflict(zombie)) {
+        return false;
+    }
+    if (event.si_pid != winner.result || !waited_child_ok(winner.result)) {
+        return false;
+    }
+    PidClaim reused{winner.wanted};
+    claim_pid(reused);
+    return reused.result == reused.wanted && (reused.fd >= 0 && waited_child_ok(reused.result));
+}
+
+bool namespace_pid_wrap() {
+    constexpr pid_t MINIOS_LAB_FS_PID_FIRST_REUSE = 2;
+    constexpr pid_t MINIOS_LAB_FS_PID_WRAP_LIMIT = 4'194'304;
+    PidClaim beyond{MINIOS_LAB_FS_PID_WRAP_LIMIT};
+    claim_pid(beyond);
+    if (beyond.result != -1 || beyond.error != EINVAL) {
+        return false;
+    }
+    PidClaim reserved{MINIOS_LAB_FS_PID_FIRST_REUSE};
+    claim_pid(reserved);
+    if (reserved.result != reserved.wanted) {
+        return false;
+    }
+    PidClaim last{MINIOS_LAB_FS_PID_WRAP_LIMIT - 1};
+    claim_pid(last);
+    if (last.result != last.wanted || !waited_child_ok(last.result)) {
+        return false;
+    }
+    const auto next = fork();
+    if (!next) {
+        _exit(0);
+    }
+    if (next != reserved.wanted + 1 || !waited_child_ok(next)) {
+        return false;
+    }
+    return waited_child_ok(reserved.result);
+}
+
+bool pending_namespace_pid_claims() {
+    constexpr auto MINIOS_LAB_FS_PID_CLAIM_LEVELS = 2;
+    constexpr pid_t MINIOS_LAB_FS_PID_CLAIM_ANCESTOR = 6200;
+    if (syscall(SYS_unshare, MINIOS_LAB_FS_USERNS_NEWPID_FLAG)) {
+        return false;
+    }
+    pid_t numbers[MINIOS_LAB_FS_PID_CLAIM_LEVELS]{1, getpid()};
+    LabCloneArgs args{};
+    args.exit_signal = SIGCHLD;
+    args.set_tid = reinterpret_cast<decltype(args.set_tid)>(numbers);
+    args.set_tid_size = MINIOS_LAB_FS_PID_CLAIM_LEVELS;
+    const auto conflict = syscall(SYS_clone3, &args, sizeof(args));
+    if (!conflict) {
+        _exit(1);
+    }
+    if (conflict != -1 || errno != EEXIST) {
+        return false;
+    }
+    numbers[1] = MINIOS_LAB_FS_PID_CLAIM_ANCESTOR;
+    const auto child = static_cast<pid_t>(syscall(SYS_clone3, &args, sizeof(args)));
+    if (!child) {
+        if (getpid() != 1 || getppid()) {
+            _exit(1);
+        }
+        _exit(!running_minios() || namespace_pid_wrap() ? 0 : 1);
+    }
+    if (child != numbers[1] || !waited_child_ok(child)) {
+        return false;
+    }
+    const auto after_exit = fork();
+    if (!after_exit) {
+        _exit(1);
+    }
+    return after_exit == -1 && errno == ENOMEM;
+}
+
+bool pid_publication_checks() {
+    const auto helper = fork();
+    if (!helper) {
+        _exit(concurrent_pid_claims() && pending_namespace_pid_claims() ? 0 : 1);
+    }
+    return helper > 0 && waited_child_ok(helper);
+}
+
 int32_t run_clone3_multilevel_set_tid_checks() {
     LabCloneArgs args{};
     args.flags = MINIOS_LAB_FS_USERNS_NEWPID_FLAG;
@@ -28824,6 +28976,10 @@ int32_t run_clone3_time_namespace() {
     const auto multilevel_result = run_clone3_multilevel_set_tid_checks();
     if (multilevel_result != 0) {
         return 600 + multilevel_result;
+    }
+    if (!pid_publication_checks()) {
+        constexpr auto MINIOS_LAB_FS_PID_CLAIM_FAILURE = 650;
+        return MINIOS_LAB_FS_PID_CLAIM_FAILURE;
     }
     const auto pidfd_extended_result = run_pidfd_extended_checks();
     if (pidfd_extended_result != 0) {

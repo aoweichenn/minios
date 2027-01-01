@@ -45,6 +45,7 @@ constexpr usize MINIOS_SCHED_STACK_PAGE_ORDER = 2;   // 2^2 * 4 KiB = 16 KiB ker
 constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES << MINIOS_SCHED_STACK_PAGE_ORDER;
 constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
 constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
+constexpr u32 MINIOS_SCHED_PID_NUMBER_LIMIT = 4'194'304;
 constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_BYTES = 128;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS = 14;
@@ -368,7 +369,8 @@ struct Task {
     // Separate references for finish_exit cleanup and tracer wait/detach.
     lib::Atomic<u32> ptrace_zombie_refs{0};
     u32 ptrace_zombie_pid = 0;
-    u32 ptrace_zombie_uid = 0;  // Global UID; process may be gone before the tracer waits.
+    proc::PidNamespace* ptrace_zombie_ns = nullptr;  // Holds the complete PID chain until tracer collection.
+    u32 ptrace_zombie_uid = 0;                       // Global UID; process may be gone before the tracer waits.
     u32 ptrace_zombie_pgid = 0;
     u32 ptrace_zombie_global_pgid = 0;
     lib::ListHead ptrace_zombie_link{};

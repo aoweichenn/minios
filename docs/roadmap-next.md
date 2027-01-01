@@ -32,6 +32,8 @@
 
 [pidfd 与 PID 复用](next-progress.md#pidfd-与-pid-复用)覆盖创建时的描述符预留、进程收割后的事件和旧描述符隔离，待统一验证。
 
+[多级 PID 分配与发布](next-progress.md#多级-pid-分配与发布)已将 `set_tid` 和自动选号纳入同一次任务表锁定，覆盖并发申请、待收割编号和命名空间关闭，待统一验证。
+
 [`waitid` 子进程事件](next-progress.md#waitid-子进程事件)可按进程、进程组或 pidfd 选择目标，支持保留事件及读取用量，待统一验证。
 
 [子进程类别与等待线程](next-progress.md#子进程类别与等待线程)已接入 `clone` 退出信号、`wait4` 和 `waitid` 的三项扩展选择标志，待统一验证。

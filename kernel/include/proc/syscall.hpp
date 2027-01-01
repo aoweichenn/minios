@@ -69,6 +69,14 @@ bool copy_from_user(void* dst_kernel, vaddr_t src_user, usize len);
 // 缺页时可分配内存。映射失败或未对齐返回 false。
 [[nodiscard]] bool load_user_word(vaddr_t address, u32& value);
 [[nodiscard]] bool store_user_word(vaddr_t address, u32 value);
+struct UserWord {
+    vaddr_t address;
+    u32 value;
+};
+// Borrowed kernel array of already prepared, aligned outputs. Skip zero
+// addresses. Check all mappings under one mm lock before the first store.
+// O(count), no allocation or fault handling. False leaves all words intact.
+[[nodiscard]] bool store_present_words(const UserWord* words, usize count);
 // 仅复制当前可写的页。持地址空间锁验证并复制，映射改变返回 false，绝不处理缺页或阻塞。
 [[nodiscard]] bool copy_to_present_user(vaddr_t dst, const void* src, usize len);
 bool copy_to_user(vaddr_t dst_user, const void* src_kernel, usize len);

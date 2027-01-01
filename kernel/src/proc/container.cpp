@@ -415,7 +415,6 @@ void init() {
     if (g_num_cgroups > 1) {
         return;
     }
-    g_root_pid_ns.next_pid.store(1);
     g_root_pid_ns.task_count.store(0);
     sync::IrqLockGuard root(g_root_cgroup.lock);
     g_root_cgroup.memory_current_pages = 0;
@@ -717,7 +716,6 @@ PidNamespace* create_pid_ns(const char* name, PidNamespace* parent) {
     ns->level = effective_parent->level + 1;
     ns->id = g_next_pid_namespace_id.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
     strncpy(ns->name, name ? name : "ns", sizeof(ns->name) - 1);
-    ns->next_pid.store(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     ns->task_count.store(0, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
     return ns;
 }
@@ -2932,15 +2930,6 @@ void attach_mount(sched::Task& task, MountNamespace* mount) {
 void attach_pid_namespace(sched::Task& task, PidNamespace& pid) {
     get_pid_ns(&pid);
     task.pid_ns = &pid;
-    task.pid_by_level[0] = task.pid;
-    for (auto* cursor = &pid; cursor && cursor != root_pid_namespace(); cursor = cursor->parent) {
-        if (cursor->level > sched::MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT) {
-            break;
-        }
-        task.pid_by_level[cursor->level] =
-            cursor->next_pid.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
-    }
-    task.ns_pid = task.pid_by_level[pid.level];
     pid.task_count.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 }  // namespace
@@ -2981,6 +2970,9 @@ bool pid_namespace_descendant_of(const PidNamespace* child, const PidNamespace* 
 }
 
 void attach(sched::Task& task, PidNamespace& pid, MountNamespace& mount, Cgroup& group) {
+    KASSERT(pid.parent == root_pid_namespace() && pid.next_pid == 1, "container needs a fresh PID namespace");
+    task.ns_pid = pid.next_pid++;
+    task.pid_by_level[pid.level] = task.ns_pid;
     attach_pid_namespace(task, pid);
     {
         sync::IrqLockGuard registry(g_ct_lock);

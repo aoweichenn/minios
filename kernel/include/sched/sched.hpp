@@ -43,7 +43,9 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
                       usize saved_auxv_words = 0, fs::File* stdin_file = nullptr, u32 session_keyring_serial = 0);
 
 // clone3 set_tid 请求：values[0] 为最深层目标 PID 命名空间，依次向祖先命名空间排列。
-// 调用方须保证数组在 fork 返回前有效，且数量不超过目标命名空间链长度。
+// The array remains caller-owned and valid through fork. Under the registry,
+// check each requested level against tasks, traced exits and jobs before
+// committing any number. Failure leaves all PID cursors unchanged.
 struct PidRequest {
     const u32* values = nullptr;
     usize count = 0;

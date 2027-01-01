@@ -281,6 +281,7 @@ void test_network_namespaces() {
 void check_network() {
     test_intrusive_index();
     test_network_namespaces();
+    check_forwarding();
     KASSERT(dns::valid_hostname("n-1.test."), "absolute DNS name");
     KASSERT(!dns::valid_hostname("-bad.test"), "leading hyphen");
     KASSERT(!dns::valid_hostname("bad-.test"), "trailing hyphen");

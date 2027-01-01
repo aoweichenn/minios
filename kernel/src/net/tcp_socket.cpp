@@ -1032,6 +1032,7 @@ SkBuff* duplicate_skb(const SkBuff& origin) {
     for (usize i = 0; i < SkBuff::MINIOS_NET_SKB_IPSEC_LAYERS_MAX; ++i) {
         copy->ipsec_layer_protocol[i] = origin.ipsec_layer_protocol[i];
         copy->ipsec_layer_mode[i] = origin.ipsec_layer_mode[i];
+        copy->ipsec_layer_identity[i] = origin.ipsec_layer_identity[i];
     }
     copy->ipsec_esn_high = origin.ipsec_esn_high;
     copy->mark = origin.mark;

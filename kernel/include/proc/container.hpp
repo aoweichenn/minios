@@ -31,6 +31,9 @@ struct NetworkNamespace {
     u64 id = 0;
     userns::UserNamespace* user_ns = nullptr;
     u16 next_port = 0;
+    // Independent sysctls. Only the initial namespace owns the VirtIO NIC.
+    lib::Atomic<bool> ipv4_forward{false};
+    lib::Atomic<bool> ipv6_forward{false};
     lib::Atomic<u64> packets{0};
     lib::Atomic<u64> bytes{0};
     lib::Atomic<u64> rto_retrans{0};

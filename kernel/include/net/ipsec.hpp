@@ -283,9 +283,27 @@ void ipsec_get_spd_thresholds(u8& lbits4, u8& rbits4, u8& lbits6, u8& rbits6);
 void ipsec_flush_policies();
 [[nodiscard]] bool ipsec_delete_policy_slot(usize slot);
 
+// A router supplies a borrowed, validated base header with its hop count
+// already decremented. Only the first tunnel consumes the snapshot. If
+// the bundle exceeds the link MTU, preparation returns false, sets
+// too_big and reduces mtu_bytes without changing the borrowed payload.
+struct IpsecTransit {
+    const u8* header;
+    usize link_header_bytes;
+    usize mtu_bytes;
+    bool too_big = false;
+    bool tunneled = false;
+    bool added_ah = false;
+};
+// Network-order address bytes, 4 or 16 according to family. Check only
+// FWD policies under the IPsec lock, without consuming the packet.
+[[nodiscard]] bool ipsec_forward_policy_allows(u8 family, const u8* src, const u8* dst, u8 protocol, const u8* payload,
+                                               usize length, const SkBuff& packet);
+
 // IPv6 传输/隧道模式：无策略时出站按目的地址匹配首个 SA，有策略时按首个匹配的 SPD 动作处理。
 [[nodiscard]] bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protocol, SkBuff* skb,
-                                          u8& wire_protocol, bool& drop, u8 outer_source[16], u8 outer_destination[16]);
+                                          u8& wire_protocol, bool& drop, u8 outer_source[16], u8 outer_destination[16],
+                                          IpsecTransit* transit = nullptr);
 [[nodiscard]] bool ipsec_outbound_finish_ah(const void* ipv6_header, SkBuff* skb);
 [[nodiscard]] bool ipsec_inbound_ah(SkBuff*& skb, u8& next_header, const u8* ipv6_header);
 [[nodiscard]] bool ipsec_inbound_esp(SkBuff*& skb, u8& next_header);
@@ -295,7 +313,7 @@ void ipsec_flush_policies();
 // IPv4 传输模式：IPv4 地址以主机字节序传入，IPv6 公共路径保持不变。
 [[nodiscard]] bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb,
                                                u8& wire_protocol, bool& drop, u32& outer_source_ip,
-                                               u32& outer_destination_ip);
+                                               u32& outer_destination_ip, IpsecTransit* transit = nullptr);
 [[nodiscard]] bool ipsec_outbound_finish_ah_ipv4(const void* ipv4_header, SkBuff* skb);
 [[nodiscard]] bool ipsec_inbound_ah_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);
 [[nodiscard]] bool ipsec_inbound_esp_ipv4(SkBuff*& skb, u8& next_header, const u8* ipv4_header);

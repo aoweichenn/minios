@@ -166,6 +166,7 @@ CXX_SRCS := \
 	kernel/src/fs/watch_queue.cpp \
 	kernel/src/fs/epoll.cpp \
 	kernel/src/net/net.cpp \
+	kernel/src/net/forward.cpp \
 	kernel/src/net/ipsec.cpp \
 	kernel/src/net/netlink_xfrm.cpp \
 	kernel/src/net/pfkey.cpp \
@@ -189,6 +190,7 @@ CXX_SRCS := \
 	kernel/src/tests/process.cpp \
 	kernel/src/tests/filesystems.cpp \
 	kernel/src/tests/network.cpp \
+	kernel/src/tests/forward.cpp \
 	kernel/src/tests/events.cpp \
 	kernel/src/tests/bpf.cpp \
 	kernel/src/tests/io.cpp \

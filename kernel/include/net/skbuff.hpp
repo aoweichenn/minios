@@ -102,6 +102,9 @@ struct SkBuff {
     u8 ipsec_layer_count = 0;
     u8 ipsec_layer_protocol[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
     u8 ipsec_layer_mode[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
+    // Identities of authenticated SAs. No borrowed table pointers or keys.
+    u64 ipsec_layer_identity[MINIOS_NET_SKB_IPSEC_LAYERS_MAX]{};
+    bool unicast_ingress = false;
     u32 ipsec_esn_high = 0;
     u32 mark = 0;
 

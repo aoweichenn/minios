@@ -100,6 +100,13 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_SYS_VM_DIR_KIND = 69,
     MINIOS_FS_PROCFS_NR_HUGEPAGES_KIND = 70,
     MINIOS_FS_PROCFS_NR_OVERCOMMIT_HUGEPAGES_KIND = 71,
+    MINIOS_FS_PROCFS_SYS_NET_DIR_KIND = 72,
+    MINIOS_FS_PROCFS_SYS_IPV4_DIR_KIND = 73,
+    MINIOS_FS_PROCFS_SYS_IPV6_DIR_KIND = 74,
+    MINIOS_FS_PROCFS_SYS_IPV6_CONF_KIND = 75,
+    MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND = 76,
+    MINIOS_FS_PROCFS_IPV4_FORWARD_KIND = 77,
+    MINIOS_FS_PROCFS_IPV6_FORWARD_KIND = 78,
 };
 
 constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
@@ -2003,7 +2010,159 @@ bool parse_fd(const char* text, u32& out) {
     return parse_u32_text(text, out, true);
 }
 
-LookupResult proc_sys_lookup(Inode*, const char* name, Inode*) {
+// Keep the namespace selected at open, including across setns, dup and
+// fork. Recheck the writer's credentials against that namespace on write.
+i64 forward_open(File* file) {
+    auto* const task = sched::current();
+    if (!task) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+    }
+    auto* const ns = task->net_ns ? task->net_ns : proc::container::root_net_namespace();
+    proc::container::get_net_ns(ns);
+    file->priv = ns;
+    return 0;
+}
+
+void forward_close(File* file) {
+    proc::container::put_net_ns(static_cast<proc::NetworkNamespace*>(file->priv));
+}
+
+lib::Atomic<bool>& forwarding_switch(File& file) {
+    auto& ns = *static_cast<proc::NetworkNamespace*>(file.priv);
+    return proc_key_kind(file.inode) == ProcEntryKind::MINIOS_FS_PROCFS_IPV4_FORWARD_KIND ? ns.ipv4_forward
+                                                                                          : ns.ipv6_forward;
+}
+
+isize forward_read(File* file, void* buffer, usize length) {
+    constexpr char MINIOS_FS_PROCFS_FORWARD_ENABLED[] = "1\n";
+    constexpr char MINIOS_FS_PROCFS_FORWARD_DISABLED[] = "0\n";
+    constexpr usize MINIOS_FS_PROCFS_FORWARD_BYTES = sizeof(MINIOS_FS_PROCFS_FORWARD_ENABLED) - 1;
+    sync::IrqLockGuard guard(file->inode->io_lock);
+    if (file->offset >= MINIOS_FS_PROCFS_FORWARD_BYTES || !length) {
+        return 0;
+    }
+    const auto* const text =
+        forwarding_switch(*file).load() ? MINIOS_FS_PROCFS_FORWARD_ENABLED : MINIOS_FS_PROCFS_FORWARD_DISABLED;
+    const auto remaining = MINIOS_FS_PROCFS_FORWARD_BYTES - file->offset;
+    const auto count = length < remaining ? length : remaining;
+    memcpy(buffer, text + file->offset, count);
+    file->offset += count;
+    return static_cast<isize>(count);
+}
+
+isize forward_write(File* file, const void* buffer, usize length) {
+    const auto* const task = sched::current();
+    const auto* const ns = static_cast<proc::NetworkNamespace*>(file->priv);
+    if (!task || !task->process) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+    }
+    if (!proc::userns::capable(*task->process, ns->user_ns, proc::userns::MINIOS_PROC_USERNS_CAP_NET_ADMIN)) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_PERMISSION_CODE);
+    }
+    if (!length) {
+        return 0;
+    }
+    u64 value = 0;
+    if (!parse_decimal_setting(static_cast<const char*>(buffer), length, value) || value > 1) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    sync::IrqLockGuard guard(file->inode->io_lock);
+    if (file->offset) {
+        return static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+    }
+    forwarding_switch(*file).store(value != 0);
+    file->offset += length;
+    return static_cast<isize>(length);
+}
+
+const FileOps MINIOS_FS_PROCFS_FORWARD_FILE_OPS = {
+    .read = forward_read,
+    .write = forward_write,
+    .close = forward_close,
+    .open = forward_open,
+    .write_returns_errno = true,
+};
+
+struct NetworkSetting {
+    ProcEntryKind parent;
+    ProcEntryKind kind;
+    const char* name;
+    bool directory;
+};
+
+constexpr u64 MINIOS_FS_PROCFS_SYS_NET_INO = 129;
+constexpr char MINIOS_FS_PROCFS_SYS_NET_NAME[] = "net";
+constexpr NetworkSetting MINIOS_FS_PROCFS_NETWORK_SETTINGS[] = {
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_NET_DIR_KIND, ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV4_DIR_KIND, "ipv4", true},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_NET_DIR_KIND, ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_DIR_KIND, "ipv6", true},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV4_DIR_KIND, ProcEntryKind::MINIOS_FS_PROCFS_IPV4_FORWARD_KIND, "ip_forward",
+     false},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_DIR_KIND, ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_CONF_KIND, "conf",
+     true},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_CONF_KIND, ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND, "all",
+     true},
+    {ProcEntryKind::MINIOS_FS_PROCFS_SYS_IPV6_ALL_KIND, ProcEntryKind::MINIOS_FS_PROCFS_IPV6_FORWARD_KIND, "forwarding",
+     false},
+};
+
+LookupResult proc_sys_net_lookup(Inode* dir, const char* name, Inode* cached) {
+    auto ino = MINIOS_FS_PROCFS_SYS_NET_INO;
+    for (const auto& entry : MINIOS_FS_PROCFS_NETWORK_SETTINGS) {
+        ++ino;
+        if (entry.parent != proc_key_kind(dir) || strcmp(entry.name, name)) {
+            continue;
+        }
+        if (cached) {
+            return {cached};
+        }
+        if (entry.directory) {
+            return {make_proc_dir(dir->sb, ino, entry.kind, dir->iops, 0)};
+        }
+        auto* const inode = make_proc_file(dir->sb, ino, entry.kind);
+        if (inode) {
+            inode->fops = &MINIOS_FS_PROCFS_FORWARD_FILE_OPS;
+        }
+        return {inode};
+    }
+    return {};
+}
+
+isize proc_sys_net_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+    auto ino = MINIOS_FS_PROCFS_SYS_NET_INO;
+    usize count = 0;
+    for (const auto& entry : MINIOS_FS_PROCFS_NETWORK_SETTINGS) {
+        ++ino;
+        if (entry.parent != proc_key_kind(dir) || count == max_entries) {
+            continue;
+        }
+        if (skip) {
+            --skip;
+            continue;
+        }
+        auto& item = out[count];
+        memset(&item, 0, sizeof(item));
+        memcpy(item.name, entry.name, strlen(entry.name) + 1);
+        item.ino = ino;
+        item.type =
+            entry.directory ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        ++count;
+    }
+    return static_cast<isize>(count);
+}
+
+const InodeOps MINIOS_FS_PROCFS_SYS_NET_INODE_OPS = {
+    .lookup = proc_sys_net_lookup,
+    .readdir = proc_sys_net_readdir,
+};
+
+LookupResult proc_sys_lookup(Inode* dir, const char* name, Inode* cached) {
+    if (!strcmp(name, MINIOS_FS_PROCFS_SYS_NET_NAME)) {
+        if (cached) {
+            return {cached};
+        }
+        return {make_proc_dir(dir->sb, MINIOS_FS_PROCFS_SYS_NET_INO, ProcEntryKind::MINIOS_FS_PROCFS_SYS_NET_DIR_KIND,
+                              &MINIOS_FS_PROCFS_SYS_NET_INODE_OPS, 0)};
+    }
     if (!strcmp(name, MINIOS_FS_PROCFS_SYS_VM_NAME)) {
         return {g_proc_sys_vm_dir};
     }
@@ -2017,7 +2176,9 @@ LookupResult proc_sys_lookup(Inode*, const char* name, Inode*) {
 }
 
 isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
-    const char* const names[] = {"kernel", "fs", MINIOS_FS_PROCFS_SYS_VM_NAME};
+    const char* const names[] = {"kernel", "fs", MINIOS_FS_PROCFS_SYS_VM_NAME, MINIOS_FS_PROCFS_SYS_NET_NAME};
+    const u64 inodes[] = {g_proc_sys_kernel_dir->ino, g_proc_sys_fs_dir->ino, MINIOS_FS_PROCFS_SYS_VM_INO,
+                          MINIOS_FS_PROCFS_SYS_NET_INO};
     constexpr usize MINIOS_FS_PROCFS_SYS_COUNT = sizeof(names) / sizeof(names[0]);
     if (!max_entries || skip >= MINIOS_FS_PROCFS_SYS_COUNT) {
         return 0;
@@ -2028,7 +2189,7 @@ isize proc_sys_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip)
         memset(&out[i], 0, sizeof(out[i]));
         const auto index = skip + i;
         memcpy(out[i].name, names[index], strlen(names[index]) + 1);
-        out[i].ino = index == MINIOS_FS_PROCFS_SYS_COUNT - 1 ? MINIOS_FS_PROCFS_SYS_VM_INO : 520 + index;
+        out[i].ino = inodes[index];
         out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
     }
     return static_cast<isize>(n);

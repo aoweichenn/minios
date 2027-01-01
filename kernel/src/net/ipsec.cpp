@@ -130,6 +130,7 @@ constexpr char MINIOS_NET_IPSEC_SHA384_WORD[] = "sha384";
 constexpr char MINIOS_NET_IPSEC_SHA512_WORD[] = "sha512";
 
 struct IpsecSaEntry {
+    u64 inbound_identity = 0;
     bool used = false;
     u8 family = MINIOS_NET_IPSEC_FAMILY_IPV6;
     u8 protocol = 0;
@@ -274,6 +275,8 @@ struct IpsecOutboundBundle {
 };
 
 sync::IrqSpinLock g_ipsec_lock;
+// Assigned lazily under g_ipsec_lock. Never reset on flush or slot reuse.
+u64 g_next_inbound_identity = 1;
 IpsecSaEntry g_ipsec_entries[MINIOS_NET_IPSEC_MAX_SA_ENTRIES]{};
 IpsecPolicyEntry g_ipsec_policies[MINIOS_NET_IPSEC_MAX_POLICY_ENTRIES]{};
 lib::Atomic<u64> g_ipsec_ah_ok{0};
@@ -1318,7 +1321,8 @@ bool state_tuple_mark_collision_locked(u8 family, u8 protocol, const u8* destina
     return false;
 }
 
-bool lookup_outbound_ah_locked(u8 family, const u8* destination, u32 spi, u32 flow_mark, IpsecSaEntry& out) {
+bool lookup_outbound_ah_locked(u8 family, const u8* destination, u32 spi, u32 flow_mark, bool forwarding,
+                               IpsecSaEntry& out) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
         if (!g_ipsec_entries[i].used) {
             continue;
@@ -1327,6 +1331,9 @@ bool lookup_outbound_ah_locked(u8 family, const u8* destination, u32 spi, u32 fl
             continue;
         }
         const auto& entry = g_ipsec_entries[i];
+        if (forwarding && entry.sa_dir == MINIOS_NET_IPSEC_SA_DIR_IN) {
+            continue;
+        }
         if (entry.family != family) {
             continue;
         }
@@ -1385,7 +1392,14 @@ bool lookup_inbound_locked(u8 family, u8 protocol, const u8* destination, u32 sp
     if (!ensure_state_lifetime_locked(index)) {
         return false;
     }
-    out = g_ipsec_entries[index];
+    auto& entry = g_ipsec_entries[index];
+    if (!entry.inbound_identity) {
+        if (!g_next_inbound_identity) {
+            return false;
+        }
+        entry.inbound_identity = g_next_inbound_identity++;
+    }
+    out = entry;
     return deduce_sequence(out.esn, out.replay_max_sequence, low_sequence, full_sequence);
 }
 
@@ -1397,21 +1411,24 @@ bool lookup_index_locked(u8 family, u8 protocol, const u8* destination, u32 spi,
     return ensure_state_lifetime_locked(index);
 }
 
-bool accept_replay_locked(u8 family, u8 protocol, const u8* destination, u32 spi, u64 sequence) {
+bool accept_replay_locked(const IpsecSaEntry& sa, u64 sequence, usize bytes) {
     usize index = 0;
-    if (!lookup_index_locked(family, protocol, destination, spi, index)) {
+    if (!lookup_index_locked(sa.family, sa.protocol, sa.destination, sa.spi, index)) {
         return false;
     }
     auto& entry = g_ipsec_entries[index];
+    // Authentication runs outside the lock. Never apply an old packet to
+    // the replay window or counters of a replacement SA with the same SPI.
+    if (entry.inbound_identity != sa.inbound_identity) {
+        return false;
+    }
     if (sequence == MINIOS_NET_IPSEC_REPLAY_ZERO_SEQUENCE) {
         return false;
     }
     if (entry.replay_max_sequence == 0) {
         entry.replay_max_sequence = sequence;
         entry.replay_bitmap = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
-        return true;
-    }
-    if (sequence > entry.replay_max_sequence) {
+    } else if (sequence > entry.replay_max_sequence) {
         const auto shift = sequence - entry.replay_max_sequence;
         if (shift >= MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS) {
             entry.replay_bitmap = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
@@ -1419,17 +1436,18 @@ bool accept_replay_locked(u8 family, u8 protocol, const u8* destination, u32 spi
             entry.replay_bitmap = (entry.replay_bitmap << shift) | MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT;
         }
         entry.replay_max_sequence = sequence;
-        return true;
+    } else {
+        const auto age = entry.replay_max_sequence - sequence;
+        if (age >= MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS) {
+            return false;
+        }
+        const auto mask = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT << age;
+        if ((entry.replay_bitmap & mask) != 0) {
+            return false;
+        }
+        entry.replay_bitmap |= mask;
     }
-    const auto age = entry.replay_max_sequence - sequence;
-    if (age >= MINIOS_NET_IPSEC_REPLAY_WINDOW_BITS) {
-        return false;
-    }
-    const auto mask = MINIOS_NET_IPSEC_REPLAY_LOWEST_BIT << age;
-    if ((entry.replay_bitmap & mask) != 0) {
-        return false;
-    }
-    entry.replay_bitmap |= mask;
+    account_state_locked(index, bytes, arch::timer::ticks());
     return true;
 }
 
@@ -1450,7 +1468,7 @@ void take_outbound_sequence_locked(IpsecSaEntry& entry, u64& sequence) {
     }
 }
 
-bool lookup_outbound_locked(u8 family, const u8* destination, u8 required_protocol, u32 flow_mark, IpsecSaEntry& out,
+bool lookup_outbound_locked(u8 family, const u8* destination, bool forwarding, u32 flow_mark, IpsecSaEntry& out,
                             u64& sequence) {
     for (usize i = 0; i < MINIOS_NET_IPSEC_MAX_SA_ENTRIES; ++i) {
         if (!g_ipsec_entries[i].used) {
@@ -1469,7 +1487,7 @@ bool lookup_outbound_locked(u8 family, const u8* destination, u8 required_protoc
         if (memcmp(entry.destination, destination, MINIOS_NET_IPSEC_ADDRESS_BYTES) != 0) {
             continue;
         }
-        if (required_protocol != 0 && entry.protocol != required_protocol) {
+        if (forwarding && entry.sa_dir == MINIOS_NET_IPSEC_SA_DIR_IN) {
             continue;
         }
         take_outbound_sequence_locked(entry, sequence);
@@ -1895,9 +1913,9 @@ void record_replay(bool ah) {
     (void)g_ipsec_esp_replay.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
 }
 
-bool replay_accept(u8 family, u8 protocol, const u8* destination, u32 spi, u64 sequence) {
+bool replay_accept(const IpsecSaEntry& sa, u64 sequence, usize bytes) {
     sync::IrqLockGuard guard(g_ipsec_lock);
-    return accept_replay_locked(family, protocol, destination, spi, sequence);
+    return accept_replay_locked(sa, sequence, bytes);
 }
 
 void format_hex_address(const u8 address[MINIOS_NET_IPSEC_ADDRESS_BYTES], char* out) {
@@ -1997,7 +2015,7 @@ void snapshot_policy(const IpsecPolicyEntry& entry, IpsecPolicySnapshot& out) {
 }
 
 bool find_policy_template_sa_locked(const IpsecPolicyTemplate& tmpl, u8 family, const u8* flow_destination,
-                                    u32 flow_mark, usize& out_index, IpsecSaEntry& out) {
+                                    u32 flow_mark, bool forwarding, usize& out_index) {
     if (tmpl.protocol != MINIOS_NET_IPSEC_PROTOCOL_AH && tmpl.protocol != MINIOS_NET_IPSEC_PROTOCOL_ESP) {
         return false;
     }
@@ -2012,6 +2030,9 @@ bool find_policy_template_sa_locked(const IpsecPolicyTemplate& tmpl, u8 family, 
                 continue;
             }
             const auto& entry = g_ipsec_entries[i];
+            if (forwarding && entry.sa_dir == MINIOS_NET_IPSEC_SA_DIR_IN) {
+                continue;
+            }
             if (entry.family != family) {
                 continue;
             }
@@ -2060,25 +2081,23 @@ bool find_policy_template_sa_locked(const IpsecPolicyTemplate& tmpl, u8 family, 
                 return false;
             }
             out_index = i;
-            out = entry;
             return true;
         }
     }
     return false;
 }
 
-bool lookup_policy_bundle_locked(const IpsecPolicyEntry& policy, u8 family, const u8* flow_destination,
-                                 IpsecOutboundBundle& bundle) {
+bool lookup_policy_bundle_locked(const IpsecPolicyEntry& policy, u8 family, const u8* flow_destination, u32 flow_mark,
+                                 bool forwarding, IpsecOutboundBundle& bundle) {
     bundle = {};
     if (policy.template_count == 0 || policy.template_count > MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES) {
         return false;
     }
-    const auto policy_mark = policy.mark.value & policy.mark.mask;
+    const auto policy_mark = forwarding ? flow_mark : policy.mark.value & policy.mark.mask;
     usize indices[MINIOS_NET_IPSEC_MAX_POLICY_TEMPLATES]{};
-    IpsecSaEntry found{};
     for (usize i = 0; i < policy.template_count; ++i) {
-        if (!find_policy_template_sa_locked(policy.templates[i], family, flow_destination, policy_mark, indices[i],
-                                            found)) {
+        if (!find_policy_template_sa_locked(policy.templates[i], family, flow_destination, policy_mark, forwarding,
+                                            indices[i])) {
             return false;
         }
     }
@@ -2092,7 +2111,8 @@ bool lookup_policy_bundle_locked(const IpsecPolicyEntry& policy, u8 family, cons
 }
 
 bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
-                            usize upper_length, u32 flow_mark, IpsecOutboundBundle& bundle, bool& found, bool& drop) {
+                            usize upper_length, u32 flow_mark, bool forwarding, IpsecOutboundBundle& bundle,
+                            bool& found, bool& drop) {
     found = false;
     drop = false;
     bundle = {};
@@ -2112,7 +2132,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
             } else {
                 IpsecSaEntry sa{};
                 u64 sequence = 0;
-                found = lookup_outbound_locked(family, dst, 0, flow_mark, sa, sequence);
+                found = lookup_outbound_locked(family, dst, forwarding, flow_mark, sa, sequence);
                 if (found) {
                     bundle.count = 1;
                     bundle.entries[0] = make_outbound_sa(sa, sequence);
@@ -2129,7 +2149,7 @@ bool select_outbound_common(u8 family, const u8* src, const u8* dst, u8 upper_pr
                 record_policy_drop();
                 drop = true;
             } else if (matched && matched->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
-                found = lookup_policy_bundle_locked(*matched, family, dst, bundle);
+                found = lookup_policy_bundle_locked(*matched, family, dst, flow_mark, forwarding, bundle);
                 if (!found) {
                     record_policy_drop();
                     drop = true;
@@ -2271,7 +2291,7 @@ bool finish_ah_common(SkBuff* skb, u8 family, const u8 destination[MINIOS_NET_IP
     bool found = false;
     {
         sync::IrqLockGuard guard(g_ipsec_lock);
-        found = lookup_outbound_ah_locked(family, destination, spi, skb->mark, sa);
+        found = lookup_outbound_ah_locked(family, destination, spi, skb->mark, skb->unicast_ingress, sa);
     }
     if (!found) {
         return false;
@@ -2301,12 +2321,17 @@ bool finish_ah_common(SkBuff* skb, u8 family, const u8 destination[MINIOS_NET_IP
     return true;
 }
 
-void record_inbound_layer(SkBuff* skb, u8 protocol, u8 mode) {
+void record_inbound_layer(SkBuff* skb, const IpsecSaEntry& sa) {
     if (!skb || skb->ipsec_layer_count >= SkBuff::MINIOS_NET_SKB_IPSEC_LAYERS_MAX) {
         return;
     }
-    skb->ipsec_layer_protocol[skb->ipsec_layer_count] = protocol;
-    skb->ipsec_layer_mode[skb->ipsec_layer_count] = mode;
+    skb->ipsec_layer_protocol[skb->ipsec_layer_count] = sa.protocol;
+    skb->ipsec_layer_mode[skb->ipsec_layer_count] = sa.mode;
+    skb->ipsec_layer_identity[skb->ipsec_layer_count] = sa.inbound_identity;
+    if (sa.sa_dir == MINIOS_NET_IPSEC_SA_DIR_OUT) {
+        skb->unicast_ingress = false;
+    }
+    skb->mark = (skb->mark & ~sa.set_mark.mask) | (sa.set_mark.value & sa.set_mark.mask);
     ++skb->ipsec_layer_count;
 }
 
@@ -2376,12 +2401,11 @@ bool inbound_ah_common(SkBuff*& skb, u8& next_header, u8 family, const u8 destin
         record_result(true, false);
         return false;
     }
-    if (!replay_accept(family, sa.protocol, destination, sa.spi, sequence)) {
+    if (!replay_accept(sa, sequence, skb->len())) {
         record_replay(true);
         return false;
     }
-    record_inbound_layer(skb, sa.protocol, sa.mode);
-    account_state(family, sa.protocol, destination, sa.spi, skb->len(), 0);
+    record_inbound_layer(skb, sa);
     skb->pull(ah_length);
     next_header = following;
     record_result(true, true);
@@ -2461,12 +2485,11 @@ bool inbound_esp_common(SkBuff*& skb, u8& next_header, u8 family,
         return false;
     }
     const auto payload_length = cipher_length - padding - MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
-    if (!replay_accept(family, sa.protocol, destination, sa.spi, sequence)) {
+    if (!replay_accept(sa, sequence, protected_length)) {
         record_replay(false);
         return false;
     }
-    record_inbound_layer(skb, sa.protocol, sa.mode);
-    account_state(family, sa.protocol, destination, sa.spi, protected_length, 0);
+    record_inbound_layer(skb, sa);
     memmove(skb->data, ciphertext, payload_length);
     skb->tail = skb->data + payload_length;
     next_header = inner_protocol;
@@ -2519,11 +2542,9 @@ bool push_outbound_ipv4_header(const u8 source[MINIOS_NET_IPSEC_ADDRESS_BYTES],
     inner[MINIOS_NET_IPSEC_IPV4_FRAGMENT_OFFSET + 1] = static_cast<u8>(MINIOS_NET_IPSEC_IPV4_DF_FLAGS & 0xffU);
     inner[MINIOS_NET_IPSEC_IPV4_TTL_OFFSET] = MINIOS_NET_IPSEC_IPV4_DEFAULT_TTL;
     inner[MINIOS_NET_IPSEC_IPV4_PROTOCOL_OFFSET] = protocol;
-    const auto checksum = inet_checksum(inner, MINIOS_NET_IPSEC_IPV4_HEADER_BYTES);
-    inner[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET] = static_cast<u8>(checksum >> 8U);
-    inner[MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET + 1] = static_cast<u8>(checksum & 0xffU);
     memcpy(inner + MINIOS_NET_IPSEC_IPV4_SOURCE_OFFSET, source, MINIOS_NET_IPSEC_IPV4_ADDRESS_BYTES);
     memcpy(inner + MINIOS_NET_IPSEC_IPV4_DESTINATION_OFFSET, destination, MINIOS_NET_IPSEC_IPV4_ADDRESS_BYTES);
+    write_be16(inner + MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET, inet_checksum(inner, MINIOS_NET_IPSEC_IPV4_HEADER_BYTES));
     return true;
 }
 
@@ -2598,11 +2619,86 @@ bool finalize_pending_ah(const IpsecOutboundSa& item, u8 family, const u8* ip_he
     return true;
 }
 
+// A preceding transport transform may have changed protocol and length.
+// Restore only the fields that describe the original transit datagram.
+void restore_transit_header(u8 family, u8* inner, IpsecTransit& transit) {
+    if (family == MINIOS_NET_IPSEC_FAMILY_IPV4) {
+        constexpr usize MINIOS_NET_IPSEC_IPV4_ID_OFFSET = 4;
+        constexpr usize MINIOS_NET_IPSEC_IPV4_ID_FLAGS_BYTES = 4;
+        inner[MINIOS_NET_IPSEC_IPV4_TOS_OFFSET] = transit.header[MINIOS_NET_IPSEC_IPV4_TOS_OFFSET];
+        memcpy(inner + MINIOS_NET_IPSEC_IPV4_ID_OFFSET, transit.header + MINIOS_NET_IPSEC_IPV4_ID_OFFSET,
+               MINIOS_NET_IPSEC_IPV4_ID_FLAGS_BYTES);
+        inner[MINIOS_NET_IPSEC_IPV4_TTL_OFFSET] = transit.header[MINIOS_NET_IPSEC_IPV4_TTL_OFFSET];
+        write_be16(inner + MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET, 0);
+        write_be16(inner + MINIOS_NET_IPSEC_IPV4_CHECKSUM_OFFSET,
+                   inet_checksum(inner, MINIOS_NET_IPSEC_IPV4_HEADER_BYTES));
+    } else {
+        memcpy(inner, transit.header, MINIOS_NET_IPSEC_IPV6_PAYLOAD_LENGTH_OFFSET);
+        inner[MINIOS_NET_IPSEC_IPV6_HOP_LIMIT_OFFSET] = transit.header[MINIOS_NET_IPSEC_IPV6_HOP_LIMIT_OFFSET];
+    }
+    transit.tunneled = true;
+}
+
+// Work backwards from the link MTU. ESP ciphertext occupies whole blocks;
+// round down before subtracting the trailer and any inner IP header.
+// Reserve exactly the required prefix, including Ethernet. This keeps even
+// nested tunnels within one SkBuff and leaves the original intact on PTB.
+bool reserve_transit_bundle(IpsecTransit& transit, SkBuff& packet, const IpsecOutboundBundle& bundle, usize ip_bytes) {
+    if (!transit.header || transit.mtu_bytes < ip_bytes) {
+        return false;
+    }
+    if (transit.mtu_bytes > SkBuff::MINIOS_NET_SKB_STORAGE_BYTES ||
+        transit.link_header_bytes > SkBuff::MINIOS_NET_SKB_STORAGE_BYTES - transit.mtu_bytes) {
+        return false;
+    }
+    auto capacity = transit.mtu_bytes - ip_bytes;
+    auto headroom = transit.link_header_bytes + ip_bytes;
+    for (auto index = bundle.count; index; --index) {
+        const auto& sa = bundle.entries[index - 1];
+        if (sa.protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
+            const auto ah_bytes = MINIOS_NET_IPSEC_AH_FIXED_BYTES + sa.auth_trunc_length;
+            if (capacity < ah_bytes) {
+                return false;
+            }
+            capacity -= ah_bytes;
+            headroom += ah_bytes;
+        } else {
+            const auto prefix = MINIOS_NET_IPSEC_ESP_HEADER_BYTES + MINIOS_NET_IPSEC_ESP_IV_BYTES +
+                                (sa.encap_present ? MINIOS_NET_IPSEC_UDP_HEADER_BYTES : 0);
+            if (capacity < prefix + sa.auth_trunc_length + MINIOS_NET_IPSEC_ESP_BLOCK_BYTES) {
+                return false;
+            }
+            capacity -= prefix + sa.auth_trunc_length;
+            capacity -= capacity % MINIOS_NET_IPSEC_ESP_BLOCK_BYTES;
+            capacity -= MINIOS_NET_IPSEC_ESP_TRAILER_BYTES;
+            headroom += prefix;
+        }
+        if (sa.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+            if (capacity < ip_bytes) {
+                return false;
+            }
+            capacity -= ip_bytes;
+            headroom += ip_bytes;
+        }
+    }
+    const auto bytes = packet.len();
+    if (bytes > capacity) {
+        transit.too_big = true;
+        transit.mtu_bytes = capacity + ip_bytes;
+        return false;
+    }
+    auto* const start = packet.storage + headroom;
+    memmove(start, packet.data, bytes);
+    packet.data = start;
+    packet.tail = start + bytes;
+    return true;
+}
+
 bool apply_outbound_bundle(u8 family, const u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTES],
                            const u8 dst[MINIOS_NET_IPSEC_ADDRESS_BYTES], u8 upper_protocol, SkBuff* skb,
                            const IpsecOutboundBundle& bundle, u8& wire_protocol,
                            u8 outer_source[MINIOS_NET_IPSEC_ADDRESS_BYTES],
-                           u8 outer_destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]) {
+                           u8 outer_destination[MINIOS_NET_IPSEC_ADDRESS_BYTES], IpsecTransit* transit) {
     wire_protocol = upper_protocol;
     memcpy(outer_source, src, MINIOS_NET_IPSEC_ADDRESS_BYTES);
     memcpy(outer_destination, dst, MINIOS_NET_IPSEC_ADDRESS_BYTES);
@@ -2621,6 +2717,11 @@ bool apply_outbound_bundle(u8 family, const u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTE
                                                                         : MINIOS_NET_IPSEC_IPV6_HEADER_BYTES;
     const auto ip_protocol =
         family == MINIOS_NET_IPSEC_FAMILY_IPV4 ? MINIOS_NET_IPSEC_PROTOCOL_IPV4 : MINIOS_NET_IPSEC_PROTOCOL_IPV6;
+    if (transit) {
+        if (!reserve_transit_bundle(*transit, *skb, bundle, ip_header_bytes)) {
+            return false;
+        }
+    }
     bool pending_ah = false;
     usize pending_ah_index = 0;
     for (usize i = 0; i < bundle.count; ++i) {
@@ -2634,6 +2735,9 @@ bool apply_outbound_bundle(u8 family, const u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTE
         if (sa.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
             if (!push_outbound_ip_header(family, current_source, current_destination, current_protocol, skb)) {
                 return false;
+            }
+            if (transit && !transit->tunneled) {
+                restore_transit_header(family, skb->data, *transit);
             }
             if (pending_ah) {
                 if (!finalize_pending_ah(bundle.entries[pending_ah_index], family, skb->data, ip_header_bytes,
@@ -2669,9 +2773,12 @@ bool apply_outbound_bundle(u8 family, const u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTE
             return false;
         }
     }
-    if (pending_ah) {
-        const auto& item = bundle.entries[pending_ah_index];
+    if (current_protocol == MINIOS_NET_IPSEC_PROTOCOL_AH) {
+        const auto& item = bundle.entries[bundle.count - 1];
         skb->ipsec_esn_high = item.esn ? static_cast<u32>(item.sequence >> MINIOS_NET_IPSEC_SEQUENCE_LOW_BITS) : 0;
+        if (transit) {
+            transit->added_ah = true;
+        }
     } else {
         skb->ipsec_esn_high = 0;
     }
@@ -2679,6 +2786,37 @@ bool apply_outbound_bundle(u8 family, const u8 src[MINIOS_NET_IPSEC_ADDRESS_BYTE
     memcpy(outer_destination, current_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
     wire_protocol = current_protocol;
     return true;
+}
+
+bool forward_layer_matches_locked(u64 identity, u8 family, const IpsecPolicyTemplate& tmpl) {
+    if (!identity) {
+        return false;
+    }
+    for (const auto& entry : g_ipsec_entries) {
+        if (!entry.used || entry.inbound_identity != identity) {
+            continue;
+        }
+        if (!ensure_state_lifetime_locked(static_cast<usize>(&entry - g_ipsec_entries))) {
+            return false;
+        }
+        if (entry.family != family || entry.sa_dir == MINIOS_NET_IPSEC_SA_DIR_OUT) {
+            return false;
+        }
+        if (tmpl.spi && entry.spi != tmpl.spi) {
+            return false;
+        }
+        if (tmpl.reqid && entry.reqid != tmpl.reqid) {
+            return false;
+        }
+        const auto tunnel = entry.mode == MINIOS_NET_IPSEC_MODE_TUNNEL;
+        const auto* const src = tunnel ? entry.tunnel_source : entry.source;
+        const auto* const dst = tunnel ? entry.tunnel_destination : entry.destination;
+        if (!address_is_zero(tmpl.source) && memcmp(src, tmpl.source, MINIOS_NET_IPSEC_ADDRESS_BYTES)) {
+            return false;
+        }
+        return address_is_zero(tmpl.destination) || !memcmp(dst, tmpl.destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
+    }
+    return false;
 }
 
 bool inbound_ipsec_policy_matches(const IpsecPolicyEntry& policy, const SkBuff* skb) {
@@ -2700,12 +2838,16 @@ bool inbound_ipsec_policy_matches(const IpsecPolicyEntry& policy, const SkBuff* 
         if (tmpl.mode != MINIOS_NET_IPSEC_MODE_ANY && skb->ipsec_layer_mode[layer_index] != tmpl.mode) {
             return false;
         }
+        if (policy.direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD &&
+            !forward_layer_matches_locked(skb->ipsec_layer_identity[layer_index], policy.family, tmpl)) {
+            return false;
+        }
     }
     return true;
 }
 
 bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_protocol, const u8* upper_header,
-                          usize upper_length, const SkBuff* skb) {
+                          usize upper_length, const SkBuff* skb, u8 direction = MINIOS_NET_IPSEC_POLICY_DIRECTION_IN) {
     if (!src || !dst) {
         return false;
     }
@@ -2717,32 +2859,21 @@ bool policy_allows_common(u8 family, const u8* src, const u8* dst, u8 upper_prot
         sync::IrqLockGuard guard(g_ipsec_lock);
         const auto now = arch::timer::ticks();
         evaluate_all_policies_locked(now);
-        if (!any_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN)) {
-            if (g_ipsec_default_block_in) {
-                record_policy_drop();
-                allowed = false;
-            }
+        const auto forwarding = direction == MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD;
+        const auto mark = forwarding && skb ? skb->mark : 0U;
+        auto* const policy = best_matching_policy_locked(family, direction, src, dst, upper_protocol, source_port,
+                                                         destination_port, mark);
+        if (!policy) {
+            allowed = !(forwarding ? g_ipsec_default_block_fwd : g_ipsec_default_block_in);
         } else {
-            auto* const policy = best_matching_policy_locked(family, MINIOS_NET_IPSEC_POLICY_DIRECTION_IN, src, dst,
-                                                             upper_protocol, source_port, destination_port, 0);
-            if (!policy) {
-                if (g_ipsec_default_block_in) {
-                    record_policy_drop();
-                    allowed = false;
-                }
-            } else {
-                const auto policy_index = static_cast<usize>(policy - g_ipsec_policies);
-                const auto action = policy->action;
-                bool reject = action == MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
-                if (!reject && action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
-                    reject = !inbound_ipsec_policy_matches(*policy, skb);
-                }
-                if (reject) {
-                    record_policy_drop();
-                    allowed = false;
-                }
-                account_policy_locked(policy_index, upper_length, now);
+            allowed = policy->action != MINIOS_NET_IPSEC_POLICY_ACTION_BLOCK;
+            if (policy->action == MINIOS_NET_IPSEC_POLICY_ACTION_IPSEC) {
+                allowed = inbound_ipsec_policy_matches(*policy, skb);
             }
+            account_policy_locked(static_cast<usize>(policy - g_ipsec_policies), upper_length, now);
+        }
+        if (!allowed) {
+            record_policy_drop();
         }
     }
     drain_pending_notifications();
@@ -3345,6 +3476,7 @@ i64 ipsec_migrate(const IpsecMigrateRequest& request) {
         }
         const auto& bundle = request.bundles[i];
         auto& entry = g_ipsec_entries[state_slots[i]];
+        entry.inbound_identity = 0;
         memcpy(entry.source, bundle.new_source, sizeof(entry.source));
         memcpy(entry.destination, bundle.new_destination, sizeof(entry.destination));
         if (bundle.mode == MINIOS_NET_IPSEC_MODE_TUNNEL) {
@@ -3452,6 +3584,7 @@ i64 ipsec_migrate_state(const IpsecMigrateStateRequest& request, IpsecStateSnaps
             return MINIOS_NET_IPSEC_ERR_EEXIST;
         }
     }
+    entry.inbound_identity = 0;
     entry.family = request.new_family;
     memcpy(entry.source, request.new_source, MINIOS_NET_IPSEC_ADDRESS_BYTES);
     memcpy(entry.destination, request.new_destination, MINIOS_NET_IPSEC_ADDRESS_BYTES);
@@ -3915,6 +4048,30 @@ usize ipsec_format_status(char* out, usize capacity) {
     return used;
 }
 
+bool ipsec_forward_policy_allows(u8 family, const u8* src, const u8* dst, u8 protocol, const u8* payload, usize length,
+                                 const SkBuff& packet) {
+    if (family != MINIOS_NET_IPSEC_FAMILY_IPV4 && family != MINIOS_NET_IPSEC_FAMILY_IPV6) {
+        return false;
+    }
+    // Every recursive IP header must be covered by a distinct authenticated
+    // tunnel layer. A previously decapsulated transport SA cannot authorize
+    // an arbitrary chain of nested IP headers.
+    if (packet.ipsec_layer_count > SkBuff::MINIOS_NET_SKB_IPSEC_LAYERS_MAX) {
+        return false;
+    }
+    usize tunnels = 0;
+    for (usize i = 0; i < packet.ipsec_layer_count; ++i) {
+        if (packet.ipsec_layer_mode[i] == MINIOS_NET_IPSEC_MODE_TUNNEL) {
+            ++tunnels;
+        }
+    }
+    if (tunnels != packet.ipsec_tunnel_depth) {
+        return false;
+    }
+    return policy_allows_common(family, src, dst, protocol, payload, length, &packet,
+                                MINIOS_NET_IPSEC_POLICY_DIRECTION_FWD);
+}
+
 bool ipsec_inbound_policy_allows(const u8 src[16], const u8 dst[16], u8 upper_protocol, const u8* upper_header,
                                  usize upper_length, const SkBuff* skb) {
     return policy_allows_common(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, upper_header, upper_length,
@@ -3932,7 +4089,7 @@ bool ipsec_inbound_policy_allows_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol,
 }
 
 bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protocol, SkBuff* skb, u8& wire_protocol,
-                            bool& drop, u8 outer_source[16], u8 outer_destination[16]) {
+                            bool& drop, u8 outer_source[16], u8 outer_destination[16], IpsecTransit* transit) {
     wire_protocol = upper_protocol;
     drop = false;
     if (!skb || !src) {
@@ -3950,14 +4107,14 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
     const auto flow_mark = skb->mark;
     bool found = false;
     if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, skb->data, skb->len(),
-                                flow_mark, bundle, found, drop)) {
+                                flow_mark, transit != nullptr, bundle, found, drop)) {
         return false;
     }
     if (drop || !found) {
         return true;
     }
     if (!apply_outbound_bundle(MINIOS_NET_IPSEC_FAMILY_IPV6, src, dst, upper_protocol, skb, bundle, wire_protocol,
-                               outer_source, outer_destination)) {
+                               outer_source, outer_destination, transit)) {
         return false;
     }
     if (wire_protocol == MINIOS_NET_IPSEC_UDP_PROTOCOL) {
@@ -3970,7 +4127,7 @@ bool ipsec_outbound_prepare(const u8 src[16], const u8 dst[16], u8 upper_protoco
 }
 
 bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBuff* skb, u8& wire_protocol, bool& drop,
-                                 u32& outer_source_ip, u32& outer_destination_ip) {
+                                 u32& outer_source_ip, u32& outer_destination_ip, IpsecTransit* transit) {
     wire_protocol = upper_protocol;
     drop = false;
     outer_source_ip = src_ip;
@@ -3986,7 +4143,7 @@ bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBu
     const auto flow_mark = skb->mark;
     bool found = false;
     if (!select_outbound_common(MINIOS_NET_IPSEC_FAMILY_IPV4, src, dst, upper_protocol, skb->data, skb->len(),
-                                flow_mark, bundle, found, drop)) {
+                                flow_mark, transit != nullptr, bundle, found, drop)) {
         return false;
     }
     if (drop || !found) {
@@ -3995,7 +4152,7 @@ bool ipsec_outbound_prepare_ipv4(u32 src_ip, u32 dst_ip, u8 upper_protocol, SkBu
     u8 outer_source[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     u8 outer_destination[MINIOS_NET_IPSEC_ADDRESS_BYTES]{};
     if (!apply_outbound_bundle(MINIOS_NET_IPSEC_FAMILY_IPV4, src, dst, upper_protocol, skb, bundle, wire_protocol,
-                               outer_source, outer_destination)) {
+                               outer_source, outer_destination, transit)) {
         return false;
     }
     outer_source_ip = ipv4_from_bytes(outer_source);

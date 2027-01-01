@@ -5,6 +5,7 @@
 #include <lib/kprintf.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
+#include <net/detail/forward.hpp>
 #include <net/detail/transport.hpp>
 #include <net/ipsec.hpp>
 #include <net/net.hpp>
@@ -122,6 +123,7 @@ struct __attribute__((packed)) EthHdr {
     u8 src[6];
     u16 ethertype;
 };
+static_assert(sizeof(EthHdr) == detail::MINIOS_NET_FORWARD_ETH_HEADER_BYTES);
 
 struct __attribute__((packed)) ArpPkt {
     u16 htype;
@@ -135,28 +137,8 @@ struct __attribute__((packed)) ArpPkt {
     u32 tpa;
 };
 
-struct __attribute__((packed)) Ipv4Hdr {
-    u8 ver_ihl;
-    u8 tos;
-    u16 total_len;
-    u16 id;
-    u16 frag_off;
-    u8 ttl;
-    u8 proto;
-    u16 checksum;
-    u32 src_ip;
-    u32 dst_ip;
-};
-
-struct __attribute__((packed)) Ipv6Hdr {
-    u32 version_flow;
-    u16 payload_len;
-    u8 next_header;
-    u8 hop_limit;
-    u8 src[16];
-    u8 dst[16];
-};
-static_assert(sizeof(Ipv6Hdr) == 40);
+using detail::Ipv4Hdr;
+using detail::Ipv6Hdr;
 
 struct __attribute__((packed)) IcmpHdr {
     u8 type;
@@ -833,6 +815,98 @@ void icmp_input(u32 src_ip, SkBuff* skb) {
     SkBuff::free(skb);
 }
 
+bool ipv4_transmit_built(SkBuff* skb, u32 destination_ip);
+bool ipv6_transmit_built(SkBuff* skb, const u8 destination[MINIOS_NET_SOCKET_IPV6_ADDR_BYTES]);
+
+// Rate limit router errors separately by family. The original packet
+// stays intact until quoted; the new packet goes through local OUT policy.
+bool admit_router_error(bool ipv6) {
+    static constinit lib::Atomic<u64> last4{UINT64_MAX};
+    static constinit lib::Atomic<u64> last6{UINT64_MAX};
+    auto& last = ipv6 ? last6 : last4;
+    const auto now = arch::timer::ticks();
+    auto previous = last.load();
+    if (previous == now) {
+        return false;
+    }
+    return last.compare_exchange_strong(previous, now, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER,
+                                        lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+}
+
+void report_router_error(const SkBuff& original, detail::ForwardAction action, bool ipv6, u16 mtu_bytes) {
+    using enum detail::ForwardAction;
+    if (action == MINIOS_NET_FORWARD_ACTION_DROP) {
+        return;
+    }
+    if (!admit_router_error(ipv6)) {
+        return;
+    }
+    constexpr u8 MINIOS_NET_FORWARD_ICMP4_EXPIRED = 11;
+    constexpr u8 MINIOS_NET_FORWARD_ICMP4_UNREACHABLE = 3;
+    constexpr u8 MINIOS_NET_FORWARD_ICMP4_NEEDS_FRAGMENT = 4;
+    constexpr u8 MINIOS_NET_FORWARD_ICMP6_EXPIRED = 3;
+    constexpr u8 MINIOS_NET_FORWARD_ICMP6_TOO_BIG = 2;
+    constexpr usize MINIOS_NET_FORWARD_ICMP4_QUOTE_BYTES = sizeof(Ipv4Hdr) + 8;
+    constexpr usize MINIOS_NET_FORWARD_ICMP6_QUOTE_BYTES = 1280 - sizeof(Ipv6Hdr) - sizeof(IcmpHdr);
+    auto* const reply = SkBuff::alloc();
+    if (!reply) {
+        return;
+    }
+    const auto limit = ipv6 ? MINIOS_NET_FORWARD_ICMP6_QUOTE_BYTES : MINIOS_NET_FORWARD_ICMP4_QUOTE_BYTES;
+    const auto quote = original.len() < limit ? original.len() : limit;
+    auto* const message = reinterpret_cast<IcmpHdr*>(reply->put(sizeof(IcmpHdr)));
+    if (!message) {
+        SkBuff::free(reply);
+        return;
+    }
+    if (!reply->put_bytes(original.data, quote)) {
+        SkBuff::free(reply);
+        return;
+    }
+    *message = {};
+    const auto too_big = action == MINIOS_NET_FORWARD_ACTION_TOO_BIG;
+    if (too_big) {
+        // The MTU fits in 16 bits; the high half of the IPv6 field is zero.
+        message->seq = htons(mtu_bytes);
+    }
+    if (ipv6) {
+        const auto* const header = reinterpret_cast<const Ipv6Hdr*>(original.data);
+        u8 source[MINIOS_NET_IPV6_ADDR_BYTES]{};
+        ipv6_source_address(header->src, source);
+        message->type = too_big ? MINIOS_NET_FORWARD_ICMP6_TOO_BIG : MINIOS_NET_FORWARD_ICMP6_EXPIRED;
+        message->checksum = htons(
+            ipv6_transport_checksum(MINIOS_NET_IPV6_ICMP_PROTOCOL, source, header->src, reply->data, reply->len()));
+        (void)ipv6_send(header->src, MINIOS_NET_IPV6_ICMP_PROTOCOL, reply, MINIOS_NET_IPV6_HOP_LIMIT_DEFAULT);
+        return;
+    }
+    const auto* const header = reinterpret_cast<const Ipv4Hdr*>(original.data);
+    message->type = too_big ? MINIOS_NET_FORWARD_ICMP4_UNREACHABLE : MINIOS_NET_FORWARD_ICMP4_EXPIRED;
+    message->code = too_big ? MINIOS_NET_FORWARD_ICMP4_NEEDS_FRAGMENT : 0;
+    message->checksum = htons(inet_checksum(reply->data, reply->len()));
+    (void)ipv4_send(ntohl(header->src_ip), MINIOS_NET_IP_ICMP_PROTOCOL, reply);
+}
+
+void route_transit(SkBuff* skb, bool ipv6) {
+    const auto& root = *proc::container::root_net_namespace();
+    u16 mtu_bytes = 0;
+    const auto action = ipv6 ? detail::forward_ipv6(*skb, root.ipv6_forward.load(), mtu_bytes)
+                             : detail::forward_ipv4(*skb, root.ipv4_forward.load(), mtu_bytes);
+    if (action != detail::ForwardAction::MINIOS_NET_FORWARD_ACTION_SEND) {
+        report_router_error(*skb, action, ipv6, mtu_bytes);
+        SkBuff::free(skb);
+        return;
+    }
+    // The transmit path consumes the packet, including on failed neighbor
+    // resolution or a full queue. It routes on the final outer destination.
+    if (ipv6) {
+        const auto* const header = reinterpret_cast<const Ipv6Hdr*>(skb->data);
+        (void)ipv6_transmit_built(skb, header->dst);
+    } else {
+        const auto* const header = reinterpret_cast<const Ipv4Hdr*>(skb->data);
+        (void)ipv4_transmit_built(skb, ntohl(header->dst_ip));
+    }
+}
+
 void ipv4_input(SkBuff* skb) {
     if (skb->len() < sizeof(Ipv4Hdr)) {
         SkBuff::free(skb);
@@ -853,6 +927,18 @@ void ipv4_input(SkBuff* skb) {
     skb->tail = skb->data + total_len;
     u32 src_ip = ntohl(ip->src_ip);
     u32 dst_ip = ntohl(ip->dst_ip);
+    if (!detail::local_ipv4_destination(dst_ip)) {
+        route_transit(skb, false);
+        return;
+    }
+    // A local tunnel endpoint may hand a new datagram to the router.
+    // Carry physical ingress eligibility only through valid outer headers.
+    if (skb->unicast_ingress) {
+        constexpr u8 MINIOS_NET_IPV4_ROUTER_BASE_HEADER = 0x45;
+        const auto local = dst_ip == MINIOS_NET_IPV4_LOCAL_ADDR && ip->ver_ihl == MINIOS_NET_IPV4_ROUTER_BASE_HEADER;
+        const auto intact = !(ntohs(ip->frag_off) & ~MINIOS_NET_IPV4_DF_FLAGS) && !inet_checksum(ip, ihl);
+        skb->unicast_ingress = local && intact;
+    }
     u8 proto = ip->proto;
     const u8* const original_header = skb->data;
     skb->pull(ihl);
@@ -1325,6 +1411,13 @@ void ipv6_input(SkBuff* skb) {
     memcpy(skb->src_ip6, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(skb->dst_ip6, destination, MINIOS_NET_IPV6_ADDR_BYTES);
     skb->tail = skb->data + sizeof(Ipv6Hdr) + payload_len;
+    if (!ipv6_destination_is_local_or_multicast(destination)) {
+        route_transit(skb, true);
+        return;
+    }
+    if (ipv6_addr_is_multicast(destination) || ipv6_addr_is_loopback(destination)) {
+        skb->unicast_ingress = false;
+    }
     skb->pull(sizeof(Ipv6Hdr));
     if (!ipv6_parse_extension_headers(skb, next, source, destination, original_ip_header)) {
         SkBuff::free(skb);
@@ -1372,10 +1465,6 @@ void ipv6_input(SkBuff* skb) {
         }
         return;
     }
-    if (!ipv6_destination_is_local_or_multicast(destination)) {
-        SkBuff::free(skb);
-        return;
-    }
     memcpy(skb->src_ip6, source, MINIOS_NET_IPV6_ADDR_BYTES);
     memcpy(skb->dst_ip6, destination, MINIOS_NET_IPV6_ADDR_BYTES);
     if (next == MINIOS_NET_IP_UDP_PROTOCOL) {
@@ -1404,6 +1493,9 @@ void eth_input(SkBuff* skb) {
     }
     auto* eth = reinterpret_cast<const EthHdr*>(skb->data);
     const auto etype = ntohs(eth->ethertype);
+    constexpr u8 MINIOS_NET_ETH_EMPTY_SOURCE[sizeof(eth->src)]{};
+    const auto valid_sender = !(eth->src[0] & 1U) && memcmp(eth->src, MINIOS_NET_ETH_EMPTY_SOURCE, sizeof(eth->src));
+    skb->unicast_ingress = valid_sender && !memcmp(eth->dst, g_local_mac, sizeof(eth->dst));
     memcpy(skb->src_mac, eth->src, 6);
     skb->pull(sizeof(EthHdr));
 

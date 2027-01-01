@@ -931,6 +931,7 @@ constexpr uint32_t MINIOS_LAB_FS_CAP_DAC_OVERRIDE = 1U << 1;
 constexpr uint32_t MINIOS_LAB_FS_CAP_FOWNER = 1U << 3;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETGID = 1U << 6;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SETUID = 1U << 7;
+constexpr uint32_t MINIOS_LAB_FS_CAP_NET_ADMIN = 1U << 12;
 constexpr uint32_t MINIOS_LAB_FS_CAP_SYS_PTRACE = 1U << 19;
 
 bool get_capabilities(LabCapData data[2]) {
@@ -23388,6 +23389,89 @@ int32_t expect_udp_bind(uint16_t port, bool should_succeed, int* kept_fd = nullp
     return 0;
 }
 
+constexpr char MINIOS_LAB_FS_FORWARD_IPV4_PATH[] = "/proc/sys/net/ipv4/ip_forward";
+constexpr char MINIOS_LAB_FS_FORWARD_IPV6_PATH[] = "/proc/sys/net/ipv6/conf/all/forwarding";
+constexpr char MINIOS_LAB_FS_FORWARD_DISABLED_TEXT[] = "0\n";
+constexpr char MINIOS_LAB_FS_FORWARD_ENABLED_TEXT[] = "1\n";
+constexpr char MINIOS_LAB_FS_FORWARD_INVALID_TEXT[] = "2\n";
+constexpr auto MINIOS_LAB_FS_FORWARD_CAP_WORDS = 2;
+constexpr auto MINIOS_LAB_FS_FORWARD_CREATE_ERROR = 32;
+constexpr auto MINIOS_LAB_FS_FORWARD_SWITCH_ERROR = 33;
+constexpr auto MINIOS_LAB_FS_FORWARD_RESTORE_ERROR = 34;
+constexpr char MINIOS_LAB_FS_FORWARD_IPV4_DIR[] = "/proc/sys/net/ipv4";
+constexpr char MINIOS_LAB_FS_FORWARD_IPV6_DIR[] = "/proc/sys/net/ipv6/conf/all";
+constexpr char MINIOS_LAB_FS_FORWARD_IPV4_NAME[] = "ip_forward";
+constexpr char MINIOS_LAB_FS_FORWARD_IPV6_NAME[] = "forwarding";
+
+bool forwarding_matches(const char* path, const char* expected) {
+    const auto fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    const auto matched = read_text(fd, expected);
+    char end{};
+    const auto eof = read(fd, &end, sizeof(end));
+    close(fd);
+    return matched && eof == 0;
+}
+
+bool forwarding_checks_writer() {
+    LabCapData caps[MINIOS_LAB_FS_FORWARD_CAP_WORDS]{};
+    if (!get_capabilities(caps)) {
+        return false;
+    }
+    const auto fd = open(MINIOS_LAB_FS_FORWARD_IPV4_PATH, O_WRONLY);
+    if (fd < 0) {
+        return false;
+    }
+    if (!set_effective_capabilities(caps[0].effective & ~MINIOS_LAB_FS_CAP_NET_ADMIN)) {
+        close(fd);
+        return false;
+    }
+    const auto written = write(fd, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT, sizeof(MINIOS_LAB_FS_FORWARD_ENABLED_TEXT) - 1);
+    const auto denied = written == -1 && errno == EPERM;
+    const auto restored = set_effective_capabilities(caps[0].effective);
+    close(fd);
+    return restored && denied;
+}
+
+// Exercise only a new, loopback-only network namespace. Keep one open
+// description across setns to check it still targets the child.
+bool configure_private_forwarding() {
+    if (!directory_has_entry(MINIOS_LAB_FS_FORWARD_IPV4_DIR, MINIOS_LAB_FS_FORWARD_IPV4_NAME)) {
+        return false;
+    }
+    if (!directory_has_entry(MINIOS_LAB_FS_FORWARD_IPV6_DIR, MINIOS_LAB_FS_FORWARD_IPV6_NAME)) {
+        return false;
+    }
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
+    if (!forwarding_checks_writer()) {
+        return false;
+    }
+    if (!write_text_to_path_errno(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_INVALID_TEXT, EINVAL)) {
+        return false;
+    }
+    if (!write_text_to_path(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+        return false;
+    }
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
+    return forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT);
+}
+
+bool root_forwarding_disabled() {
+    if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT)) {
+        return false;
+    }
+    return forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_DISABLED_TEXT);
+}
+
 int32_t net_namespace_grandchild(const char* expected_link) {
     char link[64]{};
     if (!readlink_text("/proc/self/ns/net", link, sizeof(link))) {
@@ -23395,6 +23479,9 @@ int32_t net_namespace_grandchild(const char* expected_link) {
     }
     if (strcmp(link, expected_link) != 0) {
         return 2;
+    }
+    if (running_minios() && !forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+        return MINIOS_LAB_FS_FORWARD_CREATE_ERROR;
     }
     return expect_udp_bind(MINIOS_LAB_FS_NET_PORT, false);
 }
@@ -23448,6 +23535,10 @@ int32_t net_namespace_child(int root_socket_fd) {
     if (child_fd < 0) {
         return 14;
     }
+    const auto minios = running_minios();
+    if (minios && !configure_private_forwarding()) {
+        return MINIOS_LAB_FS_FORWARD_CREATE_ERROR;
+    }
     int ns_socket = -1;
     if (expect_udp_bind(MINIOS_LAB_FS_NET_PORT, true, &ns_socket) != 0) {
         return 15;
@@ -23469,8 +23560,19 @@ int32_t net_namespace_child(int root_socket_fd) {
     if (!WIFEXITED(wait_status) || WEXITSTATUS(wait_status) != 0) {
         return 19;
     }
+    const auto forwarding_fd = minios ? open(MINIOS_LAB_FS_FORWARD_IPV6_PATH, O_RDONLY) : -1;
+    if (minios && forwarding_fd < 0) {
+        return MINIOS_LAB_FS_FORWARD_CREATE_ERROR;
+    }
     if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
         return 20;
+    }
+    if (minios) {
+        const auto pinned = read_text(forwarding_fd, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT);
+        close(forwarding_fd);
+        if (!pinned || !root_forwarding_disabled()) {
+            return MINIOS_LAB_FS_FORWARD_SWITCH_ERROR;
+        }
     }
     char restored_ns[64]{};
     if (!readlink_text("/proc/self/ns/net", restored_ns, sizeof(restored_ns))) {
@@ -23484,6 +23586,17 @@ int32_t net_namespace_child(int root_socket_fd) {
     }
     if (syscall(SYS_setns, child_fd, MINIOS_LAB_FS_USERNS_NEWNET_FLAG) != 0) {
         return 24;
+    }
+    if (minios) {
+        if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV6_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+            return MINIOS_LAB_FS_FORWARD_RESTORE_ERROR;
+        }
+        if (!write_text_to_path(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+            return MINIOS_LAB_FS_FORWARD_RESTORE_ERROR;
+        }
+        if (!forwarding_matches(MINIOS_LAB_FS_FORWARD_IPV4_PATH, MINIOS_LAB_FS_FORWARD_ENABLED_TEXT)) {
+            return MINIOS_LAB_FS_FORWARD_RESTORE_ERROR;
+        }
     }
     if (!readlink_text("/proc/self/ns/net", restored_ns, sizeof(restored_ns))) {
         return 25;

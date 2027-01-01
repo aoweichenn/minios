@@ -69,8 +69,8 @@ constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_KEEPCAPS = 7;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_KEEPCAPS = 8;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_NAME = 15;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_NAME = 16;
-constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_BYTES = 16;
-constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_CHARS = 15;
+constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_BYTES = sched::MINIOS_SCHED_TASK_COMM_BYTES;
+constexpr usize MINIOS_PROC_LINUX_PRCTL_NAME_CHARS = MINIOS_PROC_LINUX_PRCTL_NAME_BYTES - 1;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_GET_SECUREBITS = 27;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_SECUREBITS = 28;
 constexpr u64 MINIOS_PROC_LINUX_PRCTL_SET_TIMERSLACK = 29;
@@ -1456,16 +1456,12 @@ i64 prctl_call(sched::Task& task, u64 option, u64 arg2, u64 arg3, u64 arg4, u64 
                 break;
             }
         }
-        name[MINIOS_PROC_LINUX_PRCTL_NAME_CHARS] = '\0';
-        memset(task.name, 0, sizeof(task.name));
-        memcpy(task.name, name, strlen(name));
+        task.set_comm(name, MINIOS_PROC_LINUX_PRCTL_NAME_CHARS);
         return 0;
     }
     if (option == MINIOS_PROC_LINUX_PRCTL_GET_NAME) {
         char name[MINIOS_PROC_LINUX_PRCTL_NAME_BYTES]{};
-        const auto length = strlen(task.name);
-        const auto copied = length < MINIOS_PROC_LINUX_PRCTL_NAME_CHARS ? length : MINIOS_PROC_LINUX_PRCTL_NAME_CHARS;
-        memcpy(name, task.name, copied);
+        (void)task.snapshot_name(name, sizeof(name));
         return copy_to_user(arg2, name, sizeof(name)) ? 0 : MINIOS_PROC_LINUX_EFAULT_CODE;
     }
     sync::IrqLockGuard capabilities(task.credential_lock);

@@ -496,9 +496,8 @@ bool append_core_placeholder(sched::Task& task, char code, u32 signal, char* out
             return append_text(out, capacity, used, hostname);
         }
         case 'e': {
-            char name[32]{};
-            memcpy(name, task.name, sizeof(task.name));
-            name[sizeof(task.name) - 1] = '\0';
+            char name[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
+            (void)task.snapshot_name(name, sizeof(name));
             for (usize j = 0; name[j] != '\0'; ++j) {
                 if (name[j] == '/') {
                     name[j] = '!';
@@ -813,10 +812,7 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     info.ppid = status.ppid;
     info.pgrp = status.pgrp;
     info.sid = status.sid;
-    const auto name_copy = strlen(task.name) < MINIOS_PROC_COREDUMP_FNAME_BYTES - 1
-                               ? strlen(task.name)
-                               : MINIOS_PROC_COREDUMP_FNAME_BYTES - 1;
-    memcpy(info.fname, task.name, name_copy);
+    (void)task.snapshot_name(info.fname, sizeof(info.fname));
     usize args_used = 0;
     for (u32 i = 0; i < process->cmdline_len && args_used < MINIOS_PROC_COREDUMP_PSARGS_BYTES - 1; ++i) {
         const auto byte = process->cmdline[i];

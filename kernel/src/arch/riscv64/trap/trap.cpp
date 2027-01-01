@@ -309,7 +309,9 @@ extern "C" void trap_dispatch(arch::trap::TrapFrame* tf) {
             }
         }
         if (cur && cur->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-            lib::kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n", cur->pid, cur->name);
+            char name[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
+            (void)cur->snapshot_name(name, sizeof(name));
+            lib::kprintf("[oom-killer] Terminating pid=%u (%s) with SIGKILL (-9)\n", cur->pid, name);
             sched::exit_current(-9);
         }
     }

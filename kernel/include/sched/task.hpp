@@ -46,6 +46,8 @@ constexpr usize MINIOS_SCHED_STACK_SIZE_BYTES = mm::MINIOS_MM_PAGE_SIZE_BYTES <<
 constexpr u64 MINIOS_SCHED_TIMER_SLACK_DEFAULT_NS = 50000;
 constexpr u32 MINIOS_SCHED_PID_NAMESPACE_LEVEL_LIMIT = 32;
 constexpr u32 MINIOS_SCHED_PID_NUMBER_LIMIT = 4'194'304;
+constexpr usize MINIOS_SCHED_TASK_NAME_BYTES = 32;
+constexpr usize MINIOS_SCHED_TASK_COMM_BYTES = 16;
 constexpr u32 MINIOS_SCHED_SIGNAL_CHILD_NUMBER = 17;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_BYTES = 128;
 constexpr usize MINIOS_SCHED_SIGNAL_INFO_PAYLOAD_WORDS = 14;
@@ -182,7 +184,13 @@ struct IoCounters {
 struct Task {
     u32 pid = 0;
     u32 ppid = 0;
-    char name[32]{};
+    char name[MINIOS_SCHED_TASK_NAME_BYTES]{};
+    // Caller pins this task. Snapshot into a nonempty kernel buffer with
+    // zero padding. Return bytes before NUL. Both operations take only
+    // state_lock, use bounded copies and never allocate or access user memory.
+    [[nodiscard]] usize snapshot_name(char* out, usize capacity) const;
+    // Linux comm writes retain at most 15 bytes and stop at embedded NUL.
+    void set_comm(const char* text, usize length);
     TaskState state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     bool is_idle = false;
     bool is_user = false;

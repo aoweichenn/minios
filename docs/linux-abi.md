@@ -217,6 +217,8 @@ MiniFS 缓存页在每轮首次写脏时记录所属组。即使写入者已经�
 
 ### 进程与线程目录（待验证）
 
+写入 `/proc/<pid>/comm` 或 `/proc/<pid>/task/<tid>/comm` 只允许修改同一线程组成员。线程路径允许同组读写，即使文件系统 UID 不同。已打开的文件交给其他进程后，写入返回 `EINVAL`；目标被收割后返回 `ESRCH`。成功写入返回原长度，名字在首个零字节或 15 字节处截止，不去除换行。`comm` 读取时追加换行，`status` 的 `Name:` 对换行和反斜杠转义。
+
 `/proc/self` 返回相对链接 `<tgid>`，`/proc/thread-self` 返回 `<tgid>/task/<tid>`。`readlinkat` 按缓冲区容量截断，不附加零字节。`getdents64` 对这两个名字返回 `DT_LNK`，`lstat` 查看链接本身，`stat` 跟随到目录。通过 `thread-self` 访问的 `stat` 和 `io` 使用线程口径。
 
 `getdents64` 枚举 `/proc` 时，数字目录只含在调用者 PID 命名空间可见的线程组组长。`/proc/<pid>/task` 包含组长和工作线程，`/proc/<tid>/status` 仍支持直接查询工作线程。两个目录的数字项按可见编号升序排列。目录保持同一次打开的快照；回到偏移零后重新枚举可观察成员变化。

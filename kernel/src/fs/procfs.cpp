@@ -187,7 +187,7 @@ struct StatusInfo {
     bool core_dumping = false;
     usize fd_capacity = 0;
     usize table_pages = 0;
-    char name[32]{};
+    char name[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
     sched::TaskState state = sched::TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     u32 pid = 0;
     u32 tgid = 0;
@@ -536,7 +536,22 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
             state = "T (stopped)";
         }
     }
-    append("Name:\t%s\n", info.name);
+    constexpr auto MINIOS_FS_PROCFS_STATUS_ESCAPE_FACTOR = 2;
+    constexpr char MINIOS_FS_PROCFS_STATUS_ESCAPE_PREFIX = '\\';
+    constexpr char MINIOS_FS_PROCFS_STATUS_LINE_BREAK = '\n';
+    constexpr char MINIOS_FS_PROCFS_STATUS_NEWLINE_SUFFIX = 'n';
+    char escaped[sizeof(info.name) * MINIOS_FS_PROCFS_STATUS_ESCAPE_FACTOR]{};
+    usize name_length = 0;
+    for (const auto ch : info.name) {
+        if (!ch) {
+            break;
+        }
+        if (ch == MINIOS_FS_PROCFS_STATUS_ESCAPE_PREFIX || ch == MINIOS_FS_PROCFS_STATUS_LINE_BREAK) {
+            escaped[name_length++] = MINIOS_FS_PROCFS_STATUS_ESCAPE_PREFIX;
+        }
+        escaped[name_length++] = ch == MINIOS_FS_PROCFS_STATUS_LINE_BREAK ? MINIOS_FS_PROCFS_STATUS_NEWLINE_SUFFIX : ch;
+    }
+    append("Name:\t%s\n", escaped);
     append("Umask:\t%04o\n", info.umask);
     append("State:\t%s\n", state);
     append("Tgid:\t%u\n", info.tgid);
@@ -627,26 +642,17 @@ usize render_status(char* tmp, usize capacity, u32 pid) {
 
 // Run a nonblocking operation without exposing a borrowed task or user
 // namespace outside the registry. Namespace replacement uses the same lock.
-template<typename Action>
-bool visit_visible_process(u32 pid, Action action) {
-    const auto* const viewer = sched::current();
-    if (!viewer) {
-        return false;
-    }
+template<typename Predicate, typename Action>
+bool visit_task(Predicate matches, Action action) {
     struct Query {
-        u32 pid;
-        const sched::Task& viewer;
+        Predicate& matches;
         Action& visit;
         bool found = false;
-    } query{pid, *viewer, action};
+    } query{matches, action};
     sched::for_each_task(
         [](sched::Task* task, void* raw) {
             auto& request = *static_cast<Query*>(raw);
-            if (request.found || !task->process) {
-                return;
-            }
-            const auto visible = proc::container::pid_in_namespace(*task, request.viewer.pid_ns);
-            if (request.pid ? request.pid != visible : task != &request.viewer) {
+            if (request.found || !request.matches(*task)) {
                 return;
             }
             request.found = true;
@@ -654,6 +660,20 @@ bool visit_visible_process(u32 pid, Action action) {
         },
         &query);
     return query.found;
+}
+
+template<typename Action>
+bool visit_visible_process(u32 pid, Action action) {
+    const auto* const viewer = sched::current();
+    if (!viewer) {
+        return false;
+    }
+    return visit_task(
+        [&](const sched::Task& task) {
+            const auto visible = pid ? proc::container::pid_in_namespace(task, viewer->pid_ns) == pid : &task == viewer;
+            return task.process && visible;
+        },
+        action);
 }
 
 sched::Task* resolve_visible_task(u32 pid) {
@@ -773,14 +793,6 @@ usize render_environ(char* tmp, usize capacity, u32 pid) {
     const auto copied = length < capacity ? static_cast<usize>(length) : capacity;
     memcpy(tmp, task->process->environ, copied);
     return copied;
-}
-
-usize render_comm(char* tmp, usize capacity, u32 pid) {
-    auto* const task = resolve_visible_task(pid);
-    if (!task) {
-        return 0;
-    }
-    return lib::ksnprintf(tmp, capacity, "%s\n", task->name);
 }
 
 usize render_oom_score_adj(char* tmp, usize capacity, u32 pid) {
@@ -1089,9 +1101,6 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
         return render_environ(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
     }
-    if (kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND) {
-        return render_comm(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid);
-    }
     if (kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID) {
         return render_pid_stat(tmp, MINIOS_FS_PROCFS_BUFFER_BYTES, pid, aux != 0);
     }
@@ -1288,7 +1297,8 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     return total < MINIOS_FS_PROCFS_BUFFER_BYTES ? total : MINIOS_FS_PROCFS_BUFFER_BYTES - 1;
 }
 
-isize read_snapshot_locked(File& file, const Snapshot& snapshot, void* buf, usize len) {
+template<typename Text>
+isize read_snapshot_locked(File& file, const Text& snapshot, void* buf, usize len) {
     if (file.offset >= snapshot.size) {
         return 0;
     }
@@ -1752,6 +1762,109 @@ isize proc_write(File* file, const void* buf, usize len) {
     return static_cast<isize>(len);
 }
 
+struct CommView {
+    lib::ScopedOwner<sched::PidIdentity, sched::PidIdentity::put> target{nullptr};
+    char bytes[sched::MINIOS_SCHED_TASK_NAME_BYTES]{};
+    usize size = 0;
+};
+
+constexpr i64 MINIOS_FS_PROCFS_COMM_ESRCH_CODE = -3;
+
+i64 comm_open(File* file) {
+    const auto* const viewer = sched::current();
+    if (!viewer) {
+        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+    }
+    lib::ScopedOwner<CommView> view(new CommView());
+    lib::ScopedOwner<sched::PidIdentity, sched::PidIdentity::put> fresh(new sched::PidIdentity());
+    if (!view || !fresh) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+    }
+    const auto pid = proc_key_pid(file->inode);
+    const auto found = visit_task(
+        [&](const sched::Task& task) { return proc::container::pid_in_namespace(task, viewer->pid_ns) == pid; },
+        [&](sched::Task& task) {
+            if (!task.pid_identity) {
+                task.pid_identity = fresh.release();
+            }
+            view->target.reset(task.pid_identity->retain());
+        });
+    if (!found) {
+        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+    }
+    file->priv = view.release();
+    return 0;
+}
+
+isize comm_read(File* file, void* buf, usize len) {
+    constexpr char MINIOS_FS_PROCFS_COMM_NEWLINE = '\n';
+    if (!file->priv) {
+        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+    }
+    sync::IrqLockGuard io(file->inode->io_lock);
+    auto& view = *static_cast<CommView*>(file->priv);
+    if (!file->offset || !view.size) {
+        const auto found = visit_task([&](const sched::Task& task) { return task.pid_identity == view.target.get(); },
+                                      [&](const sched::Task& task) {
+                                          view.size = task.snapshot_name(view.bytes, sizeof(view.bytes));
+                                          view.bytes[view.size++] = MINIOS_FS_PROCFS_COMM_NEWLINE;
+                                      });
+        if (!found) {
+            view.size = 0;
+            return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+        }
+    }
+    return read_snapshot_locked(*file, view, buf, len);
+}
+
+isize comm_write(File* file, const void* buf, usize len) {
+    if (!file->priv) {
+        return MINIOS_FS_PROCFS_COMM_ESRCH_CODE;
+    }
+    const auto* const writer = sched::current();
+    const auto& view = *static_cast<const CommView*>(file->priv);
+    auto result = static_cast<isize>(MINIOS_FS_PROCFS_COMM_ESRCH_CODE);
+    visit_task([&](const sched::Task& task) { return task.pid_identity == view.target.get(); },
+               [&](sched::Task& task) {
+                   result = static_cast<isize>(FileError::MINIOS_FS_ERROR_INVALID_CODE);
+                   if (!writer || !writer->process) {
+                       return;
+                   }
+                   if (task.process == writer->process) {
+                       task.set_comm(static_cast<const char*>(buf), len);
+                       result = static_cast<isize>(len);
+                   }
+               });
+    return result;
+}
+
+bool comm_access(const Inode& inode, u32 mask) {
+    const auto* const caller = sched::current();
+    if (!caller || (mask & MINIOS_FS_PERMISSION_EXECUTE_MASK)) {
+        return false;
+    }
+    bool allowed = false;
+    visit_visible_process(proc_key_pid(&inode), [&](const sched::Task& target) {
+        const auto thread_path = target.leader || proc_key_aux(&inode);
+        allowed = thread_path && caller->process == target.process;
+    });
+    return allowed;
+}
+
+const InodeOps MINIOS_FS_PROCFS_COMM_INODE_OPS = {
+    .truncate = [](Inode*, u64 size) { return size == 0; },
+    .allow_access = comm_access,
+};
+
+const FileOps MINIOS_FS_PROCFS_COMM_FILE_OPS = {
+    .read = comm_read,
+    .write = comm_write,
+    .close = [](File* file) { delete static_cast<CommView*>(file->priv); },
+    .open = comm_open,
+    .write_returns_errno = true,
+    .write_prefix_bytes = sched::MINIOS_SCHED_TASK_COMM_BYTES - 1,
+};
+
 // Assigned only inside the task registry. Neither an inherited descriptor
 // nor reuse of a numeric PID can redirect a previously opened view.
 u64 g_last_io_identity = 0;
@@ -2101,7 +2214,12 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     ino->mode = MINIOS_FS_MODE_REGULAR_DEFAULT;
     ino->sb = sb;
     ino->fops = writable_proc_kind(kind) ? &MINIOS_FS_PROCFS_WRITABLE_FILE_OPS : &MINIOS_FS_PROCFS_FILE_OPS;
-    if (writable_proc_kind(kind)) {
+    const auto comm = kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
+    if (comm) {
+        ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
+        ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;
+    }
+    if (comm || writable_proc_kind(kind)) {
         visit_visible_process(pid, [&](const sched::Task& task) {
             sync::IrqLockGuard guard(task.credential_lock);
             ino->uid = task.credentials.euid;
@@ -3177,9 +3295,10 @@ LookupResult proc_pid_lookup(Inode* dir, const char* name, Inode*) {
     if (pid != 0 && !status_task_exists(pid)) {
         return {};
     }
-    const auto thread_stat = kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID &&
-                             proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
-    auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid, thread_stat);
+    const auto per_thread =
+        kind == ProcEntryKind::MINIOS_FS_PROCFS_STAT_KIND_PID || kind == ProcEntryKind::MINIOS_FS_PROCFS_COMM_KIND;
+    const auto thread_path = per_thread && proc_key_kind(dir) == ProcEntryKind::MINIOS_FS_PROCFS_TID_DIR_KIND;
+    auto* const inode = make_proc_file(dir->sb, g_proc_next_ino.fetch_add(1), kind, pid, thread_path);
     return {inode};
 }
 

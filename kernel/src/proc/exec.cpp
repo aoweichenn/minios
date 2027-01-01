@@ -579,7 +579,8 @@ public:
             arch::sfence_vma();
             // 任务名为定长 C 字符串，最后一字节保留为零。
             memset(task.name, 0, sizeof(task.name));
-            strncpy(task.name, path_basename(path), sizeof(task.name) - 1);
+            const auto name_bytes = task.mm->linux_abi ? sched::MINIOS_SCHED_TASK_COMM_BYTES : sizeof(task.name);
+            strncpy(task.name, path_basename(path), name_bytes - 1);
             memset(frame.regs, 0, sizeof(frame.regs));
             frame.regs[arch::MINIOS_ARCH_ECALL_STACK_REGISTER] = this->image_.user_sp;
             frame.regs[arch::MINIOS_ARCH_ECALL_FIRST_ARGUMENT] = count;

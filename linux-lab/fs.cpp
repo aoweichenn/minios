@@ -12177,6 +12177,158 @@ bool wide_task_directory() {
     return ok;
 }
 
+constexpr char MINIOS_LAB_FS_COMM_SELF[] = "/proc/self/comm";
+constexpr char MINIOS_LAB_FS_COMM_THREAD[] = "/proc/thread-self/comm";
+constexpr char MINIOS_LAB_FS_COMM_FINAL_NAME[] = "peer\\name\nline";
+constexpr auto MINIOS_LAB_FS_COMM_NAME_BYTES = 16;
+
+struct CommPeer {
+    pid_t tid = 0;
+    bool done = false;
+    bool matched = false;
+};
+
+void* comm_peer(void* raw) {
+    auto& peer = *static_cast<CommPeer*>(raw);
+    __atomic_store_n(&peer.tid, static_cast<pid_t>(syscall(SYS_gettid)), __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&peer.done, __ATOMIC_ACQUIRE)) {
+        sched_yield();
+    }
+    char name[MINIOS_LAB_FS_COMM_NAME_BYTES]{};
+    char text[MINIOS_LAB_FS_COMM_NAME_BYTES + 1]{};
+    decltype(sizeof(text)) length = 0;
+    if (prctl(PR_GET_NAME, name, 0, 0, 0) || strcmp(name, MINIOS_LAB_FS_COMM_FINAL_NAME)) {
+        return nullptr;
+    }
+    if (!read_status_text(MINIOS_LAB_FS_COMM_THREAD, text, sizeof(text), length)) {
+        return nullptr;
+    }
+    constexpr char MINIOS_LAB_FS_COMM_FINAL_LINE[] = "peer\\name\nline\n";
+    constexpr uid_t MINIOS_LAB_FS_COMM_PEER_FSUID = 1234;
+    if (strcmp(text, MINIOS_LAB_FS_COMM_FINAL_LINE) || syscall(SYS_setfsuid, MINIOS_LAB_FS_COMM_PEER_FSUID)) {
+        return nullptr;
+    }
+    if (syscall(SYS_setfsuid, UINT32_MAX) != MINIOS_LAB_FS_COMM_PEER_FSUID) {
+        return nullptr;
+    }
+    const auto fd = open(MINIOS_LAB_FS_COMM_THREAD, O_WRONLY);
+    if (fd >= 0) {
+        peer.matched = write(fd, MINIOS_LAB_FS_COMM_FINAL_NAME, 1) == 1;
+        close(fd);
+    }
+    return nullptr;
+}
+
+bool rename_peer(pid_t tid, decltype(STDIN_FILENO) fd) {
+    constexpr auto MINIOS_LAB_FS_COMM_LONG_BYTES = 1024;
+    constexpr char MINIOS_LAB_FS_COMM_PREFIX[] = "0123456789abcde";
+    constexpr char MINIOS_LAB_FS_COMM_PREFIX_LINE[] = "0123456789abcde\n";
+    constexpr char MINIOS_LAB_FS_COMM_EMBEDDED_ZERO[] = "one\0hidden";
+    constexpr char MINIOS_LAB_FS_COMM_ESCAPED[] = "Name:\tpeer\\\\name\\nline\n";
+    constexpr auto MINIOS_LAB_FS_COMM_PATH_BYTES = 80;
+    constexpr auto MINIOS_LAB_FS_COMM_STATUS_BYTES = 512;
+    char large[MINIOS_LAB_FS_COMM_LONG_BYTES]{};
+    memcpy(large, MINIOS_LAB_FS_COMM_PREFIX, sizeof(MINIOS_LAB_FS_COMM_PREFIX) - 1);
+    if (write(fd, large, sizeof(large)) != sizeof(large)) {
+        return false;
+    }
+    char text[MINIOS_LAB_FS_COMM_STATUS_BYTES]{};
+    if (read(fd, text, 1) != 1) {
+        return false;
+    }
+    const auto size = sizeof(MINIOS_LAB_FS_COMM_EMBEDDED_ZERO) - 1;
+    if (write(fd, MINIOS_LAB_FS_COMM_EMBEDDED_ZERO, size) != static_cast<ssize_t>(size)) {
+        return false;
+    }
+    const auto remaining = strlen(MINIOS_LAB_FS_COMM_PREFIX_LINE) - 1;
+    if (read(fd, text + 1, sizeof(text) - 1) != static_cast<ssize_t>(remaining) ||
+        strcmp(text, MINIOS_LAB_FS_COMM_PREFIX_LINE)) {
+        return false;
+    }
+    constexpr char MINIOS_LAB_FS_COMM_SHORT_LINE[] = "one\n";
+    if (lseek(fd, 0, SEEK_SET) || read(fd, text, sizeof(text)) != sizeof(MINIOS_LAB_FS_COMM_SHORT_LINE) - 1) {
+        return false;
+    }
+    if (memcmp(text, MINIOS_LAB_FS_COMM_SHORT_LINE, sizeof(MINIOS_LAB_FS_COMM_SHORT_LINE) - 1)) {
+        return false;
+    }
+    const auto final_size = sizeof(MINIOS_LAB_FS_COMM_FINAL_NAME) - 1;
+    if (write(fd, MINIOS_LAB_FS_COMM_FINAL_NAME, final_size) != static_cast<ssize_t>(final_size)) {
+        return false;
+    }
+    char path[MINIOS_LAB_FS_COMM_PATH_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    if (!format_pid_status_path(path, sizeof(path), tid) || !read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    return strstr(text, MINIOS_LAB_FS_COMM_ESCAPED) != nullptr;
+}
+
+bool comm_retired(const char* path, decltype(STDIN_FILENO) fd) {
+    // pthread_join can return before the final scheduler switch.
+    constexpr auto MINIOS_LAB_FS_COMM_EXIT_ATTEMPTS = 100000;
+    for (auto attempt = 0; attempt < MINIOS_LAB_FS_COMM_EXIT_ATTEMPTS; ++attempt) {
+        struct stat meta{};
+        if (stat(path, &meta)) {
+            if (errno != ENOENT) {
+                return false;
+            }
+            return write(fd, MINIOS_LAB_FS_COMM_FINAL_NAME, 1) == -1 && errno == ESRCH;
+        }
+        sched_yield();
+    }
+    return false;
+}
+
+bool comm_checks() {
+    constexpr auto MINIOS_LAB_FS_COMM_PATH_CAPACITY = 80;
+    constexpr char MINIOS_LAB_FS_COMM_SUFFIX[] = "/comm";
+    const auto own = open(MINIOS_LAB_FS_COMM_SELF, O_WRONLY);
+    if (own < 0) {
+        return false;
+    }
+    const auto other = fork();
+    if (!other) {
+        const auto result = write(own, MINIOS_LAB_FS_COMM_FINAL_NAME, 1);
+        _exit(result == -1 && errno == EINVAL ? 0 : 1);
+    }
+    close(own);
+    if (other < 0 || !waited_child_ok(other)) {
+        return false;
+    }
+    char before[MINIOS_LAB_FS_COMM_NAME_BYTES]{};
+    if (prctl(PR_GET_NAME, before, 0, 0, 0)) {
+        return false;
+    }
+    CommPeer peer{};
+    pthread_t worker{};
+    if (pthread_create(&worker, nullptr, comm_peer, &peer)) {
+        return false;
+    }
+    pid_t tid = 0;
+    while (!(tid = __atomic_load_n(&peer.tid, __ATOMIC_ACQUIRE))) {
+        sched_yield();
+    }
+    char path[MINIOS_LAB_FS_COMM_PATH_CAPACITY]{};
+    const auto named = format_pid_task_subpath(path, sizeof(path), getpid(), tid, MINIOS_LAB_FS_COMM_SUFFIX);
+    const auto fd = named ? open(path, O_RDWR) : -1;
+    const auto renamed = fd >= 0 && rename_peer(tid, fd);
+    __atomic_store_n(&peer.done, true, __ATOMIC_RELEASE);
+    const auto joined = !pthread_join(worker, nullptr);
+    const auto stale = renamed && comm_retired(path, fd);
+    if (fd >= 0) {
+        close(fd);
+    }
+    char after[MINIOS_LAB_FS_COMM_NAME_BYTES]{};
+    if (!renamed || !joined) {
+        return false;
+    }
+    if (!peer.matched || !stale) {
+        return false;
+    }
+    return !prctl(PR_GET_NAME, after, 0, 0, 0) && !strcmp(before, after);
+}
+
 int32_t procinfo_task_directory_checks() {
     constexpr char MINIOS_LAB_FS_PROC_SELF_ROOT[] = "/proc";
     constexpr char MINIOS_LAB_FS_PROC_SELF_NAME[] = "self";
@@ -12187,6 +12339,14 @@ int32_t procinfo_task_directory_checks() {
     }
     if (!proc_self_views(getpid())) {
         return 1;
+    }
+    const auto helper = fork();
+    if (!helper) {
+        _exit(comm_checks() ? 0 : 1);
+    }
+    if (helper < 0 || !waited_child_ok(helper)) {
+        constexpr auto MINIOS_LAB_FS_COMM_CHECK_FAILURE = 42;
+        return MINIOS_LAB_FS_COMM_CHECK_FAILURE;
     }
     if (!directory_has_entry("/proc/self", "task")) {
         return 1;

@@ -776,6 +776,30 @@ void secondary_sched_loop(u64 cpu_index) {
 
 }  // namespace
 
+usize Task::snapshot_name(char* out, usize capacity) const {
+    if (!capacity) {
+        return 0;
+    }
+    memset(out, 0, capacity);
+    sync::IrqLockGuard guard(this->state_lock);
+    const auto length = strlen(this->name);
+    const auto count = length < capacity ? length : capacity - 1;
+    memcpy(out, this->name, count);
+    return count;
+}
+
+void Task::set_comm(const char* text, usize length) {
+    constexpr auto MINIOS_SCHED_TASK_COMM_LIMIT = MINIOS_SCHED_TASK_COMM_BYTES - 1;
+    const auto limit = length < MINIOS_SCHED_TASK_COMM_LIMIT ? length : MINIOS_SCHED_TASK_COMM_LIMIT;
+    usize count = 0;
+    while (count < limit && text[count]) {
+        ++count;
+    }
+    sync::IrqLockGuard guard(this->state_lock);
+    memset(this->name, 0, sizeof(this->name));
+    memcpy(this->name, text, count);
+}
+
 extern "C" void finish_task_switch_c() {
     finish_task_switch();
 }
@@ -1285,6 +1309,7 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
     tf->sepc = entry_pc;    // ELF entry point
     tf->sstatus = arch::MINIOS_ARCH_SSTATUS_SPIE_MASK;
     if (mm->linux_abi) {
+        task->name[MINIOS_SCHED_TASK_COMM_BYTES - 1] = '\0';
         task->fd_table = proc::linux_abi::standard_files();
         task->process = new Process();
         task->signals = new ThreadSignals();
@@ -1429,7 +1454,7 @@ Task* prepare_user_child(const arch::trap::TrapFrame* parent_tf, bool thread, pr
     }
     child->ppid = parent->group_leader().pid;
     child->start_tick = arch::timer::ticks();
-    copy_name(child->name, parent->name);
+    (void)parent->snapshot_name(child->name, sizeof(child->name));
     child->state = TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE;
     child->is_user = true;
     child->no_new_privs = parent->no_new_privs;
@@ -2615,8 +2640,10 @@ void dump_ps() {
                          : (t->state == TaskState::MINIOS_SCHED_TASK_RUNNABLE_STATE) ? "RUNNABLE"
                          : (t->state == TaskState::MINIOS_SCHED_TASK_SLEEPING_STATE) ? "SLEEPING"
                                                                                      : "ZOMBIE  ";
+        char name[MINIOS_SCHED_TASK_NAME_BYTES]{};
+        (void)t->snapshot_name(name, sizeof(name));
         fs::output::print("  %3u  %4u  %3u  %s  %6lu  %5lu  %s\n", pid, ppid, t->last_cpu, st, t->weight.load(),
-                          t->runtime_ticks(), t->name);
+                          t->runtime_ticks(), name);
     }
 }
 

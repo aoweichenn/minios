@@ -1296,6 +1296,11 @@ bool xattr_name_supported(const char* name) {
 }  // namespace
 
 bool permission_allowed(const Inode& inode, u32 permission_mask) {
+    if (inode.iops && inode.iops->allow_access) {
+        if (inode.iops->allow_access(inode, permission_mask)) {
+            return true;
+        }
+    }
     return permission_bits_allowed(inode, permission_mask, current_credentials());
 }
 

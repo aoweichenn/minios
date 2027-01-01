@@ -221,6 +221,10 @@ struct InodeOps {
     isize (*readlink)(Inode* inode, char* out, usize capacity) = nullptr;
     // 最后一个链接和打开引用均已释放，回收文件系统私有数据和 inode。
     void (*destroy)(Inode* inode) = nullptr;
+    // Optional additional permission for a caller with a backend-specific
+    // relationship to the inode. False defers to DAC. Must not block or
+    // allocate; invoked with a pinned inode, possibly under the dentry lock.
+    bool (*allow_access)(const Inode& inode, u32 mask) = nullptr;
 };
 
 struct FileOps {
@@ -239,6 +243,10 @@ struct FileOps {
     // Optional single-consumer priority event. Only called at delivery, under
     // the epoll instance lock. Must be lock-free; false means already taken.
     bool (*consume_priority)(File* file) = nullptr;
+    // For control files that consume an entire user write but inspect only
+    // its prefix. A successful full prefix write accounts for the original
+    // segment. Zero selects normal streaming writes.
+    usize write_prefix_bytes = 0;
 };
 
 struct ExportOps {

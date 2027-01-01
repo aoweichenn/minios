@@ -1138,6 +1138,10 @@ const mm::detail::SharedHugeRef* detail::hugetlb_storage(const Inode& inode) {
 }
 
 namespace tmpfs {
+bool supports_whiteouts(Inode& directory) {
+    return tmp_directory(directory) != nullptr;
+}
+
 bool probe_whiteout(Inode& directory, const char* name, bool& hidden) {
     auto* const dir = tmp_directory(directory);
     if (!dir) {

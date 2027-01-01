@@ -4,6 +4,7 @@
 #include <fs/vfs.hpp>
 #include <lib/atomic.hpp>
 #include <lib/owner.hpp>
+#include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <proc/userns.hpp>
 #include <sched/process.hpp>
@@ -1272,8 +1273,7 @@ bool symlink_copy_up(Inode& inode) {
 }
 
 // 调用者持有联合 inode 的 io_lock。已有句柄始终指向完整版本。
-bool copy_up(Inode* inode, bool metadata_only = false) {
-    BackingPaths paths;
+bool copy_up_backing(Inode* inode, bool metadata_only) {
     auto& node = node_of(inode);
     if (!validate_metacopy_verity(node)) {
         return false;
@@ -1342,6 +1342,7 @@ bool copy_up(Inode* inode, bool metadata_only = false) {
         return false;
     }
     if (!copy_backing_state(*node.backing->inode, *upper->inode)) {
+        (void)unlink_matching(node.upper.get(), *upper->inode);
         close(upper);
         return false;
     }
@@ -1352,6 +1353,11 @@ bool copy_up(Inode* inode, bool metadata_only = false) {
     }
     install_copy(*inode, upper, target);
     return true;
+}
+
+bool copy_up(Inode* inode, bool metadata_only = false) {
+    BackingPaths paths;
+    return copy_up_backing(inode, metadata_only);
 }
 
 i64 ovl_file_open(File* file) {
@@ -1391,7 +1397,7 @@ isize ovl_file_write(File* file, const void* buf, usize bytes) {
     auto* const inode = file->inode;
     sync::IrqLockGuard guard(inode->io_lock);
     BackingPaths paths;
-    const auto ready = copy_up(inode);
+    const auto ready = copy_up_backing(inode, false);
     if (!ready) {
         return -1;
     }
@@ -2241,6 +2247,187 @@ isize ovl_readdir(Inode* dir, DirEntryInfo* out, usize limit, usize skip) {
     }
     return static_cast<isize>(batch.count);
 }
+// Never wait for a holder of io_lock while VFS has excluded path readers:
+// the holder may be trying to resolve a backing name.
+class RenameLock {
+public:
+    explicit RenameLock(Inode* inode) : inode_(inode) {
+        if (this->inode_) {
+            this->locked_ = this->inode_->io_lock.try_lock_irqsave(this->enabled_);
+        }
+    }
+    ~RenameLock() {
+        if (this->locked_) {
+            this->inode_->io_lock.unlock_irqrestore(this->enabled_);
+        }
+    }
+    RenameLock(const RenameLock&) = delete;
+    RenameLock& operator=(const RenameLock&) = delete;
+    explicit operator bool() const { return !this->inode_ || this->locked_; }
+
+private:
+    Inode* inode_;
+    bool enabled_ = false;
+    bool locked_ = false;
+};
+
+// Short markers are real entries. Pin one before committing so even an
+// allocation failure in the nested rename cannot prevent rollback.
+struct RenameMarker {
+    Whiteout marker;
+    DentryRef pinned{};
+    bool present = false;
+
+    bool prepare_destination(const Superblock* upper) {
+        if (!this->marker.file) {
+            return this->marker.check(this->present);
+        }
+        FileError error{};
+        this->pinned = path_lookup(this->marker.file.get(), false, &error, false);
+        if (!this->pinned) {
+            return error == FileError::MINIOS_FS_ERROR_MISSING_CODE;
+        }
+        const auto* const inode = this->pinned->inode.load();
+        if (!inode || this->pinned->mount_root) {
+            return false;
+        }
+        if (inode->sb != upper || !this->pinned->parent) {
+            return false;
+        }
+        this->present = true;
+        return inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    }
+
+    bool create() {
+        bool hidden = false;
+        if (!this->marker.check(hidden) || hidden) {
+            return false;
+        }
+        if (this->marker.file) {
+            Handle created(open(this->marker.file.get(), MINIOS_FS_OVERLAY_CREATE_FLAGS));
+            if (!created) {
+                return false;
+            }
+            this->pinned = created->dentry;
+        } else if (!this->marker.create()) {
+            return false;
+        }
+        this->present = true;
+        return true;
+    }
+
+    void discard() const {
+        if (!this->present) {
+            return;
+        }
+        if (this->pinned) {
+            detail::discard_rename_marker(*this->pinned.get());
+            return;
+        }
+        const auto removed = this->marker.clear();
+        KASSERT(removed, "long whiteout disappeared during exclusive rename");
+    }
+};
+
+FileError move_upper_entry(const RenameEntry& from, const RenameEntry& to, OverlayNode& next, bool hide_source) {
+    using enum FileError;
+    auto& current = node_of(from.inode);
+    const auto& src = node_of(from.directory);
+    const auto& dst = node_of(to.directory);
+    const auto* const upper = current.config->upper_sb;
+    const auto source_parent = path_lookup(src.upper.get());
+    const auto dest_parent = path_lookup(dst.upper.get());
+    if (!source_parent || !dest_parent) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const auto* const source_dir = source_parent->inode.load();
+    const auto* const dest_dir = dest_parent->inode.load();
+    if (!source_dir || !dest_dir) {
+        return MINIOS_FS_ERROR_MISSING_CODE;
+    }
+    if (source_dir->sb != upper || dest_dir->sb != upper) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    RenameMarker target{locate_whiteout(dst.upper.get(), to.name)};
+    if (!target.prepare_destination(upper)) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    RenameMarker source{locate_whiteout(src.upper.get(), from.name)};
+    if (hide_source && !source.create()) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    const auto moved = rename(current.upper.get(), next.upper.get(), false, current.backing->inode);
+    if (moved != MINIOS_FS_ERROR_NONE_CODE) {
+        source.discard();
+        return moved;
+    }
+    target.discard();
+    if (to.inode) {
+        to.inode->nlink = 0;
+    }
+    current.upper.reset(next.upper.release());
+    current.rel.reset(next.rel.release());
+    current.data_rel.reset(next.data_rel.release());
+    free_lower_paths(current.lowers, current.lower_count);
+    current.lower_count = next.lower_count;
+    for (usize i = 0; i < current.lower_count; ++i) {
+        current.lowers[i] = next.lowers[i];
+        next.lowers[i] = nullptr;
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
+FileError rename_file_entry(const RenameEntry& from, const RenameEntry& to) {
+    using enum FileError;
+    const RenameLock source(from.inode);
+    const RenameLock destination(to.inode);
+    if (!source || !destination) {
+        return MINIOS_FS_ERROR_AGAIN_CODE;
+    }
+    auto& node = node_of(from.inode);
+    const auto& parent = node_of(to.directory);
+    if (!node.config || node.config != parent.config) {
+        return MINIOS_FS_ERROR_CROSS_DEVICE_CODE;
+    }
+    if (is_marker(from.name) || is_marker(to.name)) {
+        return MINIOS_FS_ERROR_INVALID_CODE;
+    }
+    auto* const upper = node.config->upper_sb;
+    if (!upper || !upper->root) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    auto* const root = upper->root->inode.load();
+    if (!root || !tmpfs::supports_whiteouts(*root)) {
+        return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
+    }
+    bool lower = false;
+    if (!probe_any_lower(node, lower)) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    if (!node.copied) {
+        const auto target = copy_target(*from.inode);
+        if (target == CopyTarget::MINIOS_FS_COPY_TARGET_ERROR) {
+            return MINIOS_FS_ERROR_IO_CODE;
+        }
+        if (target != CopyTarget::MINIOS_FS_COPY_TARGET_UPPER) {
+            return MINIOS_FS_ERROR_MISSING_CODE;
+        }
+    }
+    char* lowers[MINIOS_FS_OVERLAY_LOWER_LIMIT]{};
+    if (!join_lower_paths(parent, to.name, lowers)) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    OverlayNode next(join(parent.upper.get(), to.name), join(parent.rel.get(), to.name),
+                     join(parent.data_rel.get(), to.name), lowers, parent.lower_count, parent.config);
+    if (!next.upper || !next.rel || !next.data_rel) {
+        return MINIOS_FS_ERROR_MEMORY_CODE;
+    }
+    if (!prepare_parent(next.upper.get()) || !copy_up_backing(from.inode, false)) {
+        return MINIOS_FS_ERROR_IO_CODE;
+    }
+    return move_upper_entry(from, to, next, lower);
+}
+
 FileError ovl_rename(const RenameEntry& from, const RenameEntry& to) {
     using enum FileError;
     BackingPaths paths;
@@ -2250,7 +2437,11 @@ FileError ovl_rename(const RenameEntry& from, const RenameEntry& to) {
     if (!to.directory) {
         return MINIOS_FS_ERROR_MISSING_CODE;
     }
-    if (from.inode->type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
+    const auto type = from.inode->type;
+    if (type == InodeType::MINIOS_FS_INODE_SYMLINK_TYPE || type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE) {
+        return rename_file_entry(from, to);
+    }
+    if (type != InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE) {
         return MINIOS_FS_ERROR_UNSUPPORTED_CODE;
     }
     if (to.inode) {

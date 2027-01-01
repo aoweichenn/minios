@@ -1285,6 +1285,38 @@ void test_whiteout_rollback(const WhiteoutFixture& file, DirEntryInfo* entries) 
     expect_whiteout_text(upper, "upper");
 }
 
+void test_overlay_rename_rollback() {
+    constexpr char MINIOS_FS_TEST_MOVE_LOWER[] = "/lower/move-source";
+    constexpr char MINIOS_FS_TEST_MOVE_SOURCE[] = "/overlay/move-source";
+    constexpr char MINIOS_FS_TEST_MOVE_TARGET[] = "/overlay/move-target";
+    constexpr char MINIOS_FS_TEST_MOVE_DIRECTORY[] = "/upper/move-target";
+    constexpr char MINIOS_FS_TEST_MOVE_MASK[] = "/upper/.wh.move-target";
+    constexpr char MINIOS_FS_TEST_MOVE_ROLLBACK[] = "/upper/.wh.move-source";
+    constexpr char MINIOS_FS_TEST_MOVE_TEXT[] = "unchanged";
+    TestFile lower(open(MINIOS_FS_TEST_MOVE_LOWER, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(lower, "lower rename fixture");
+    write_fixture_text(lower.get(), MINIOS_FS_TEST_MOVE_TEXT);
+    // A hidden directory rejects the nested non-directory replacement
+    // after the source's whiteout has been prepared.
+    KASSERT(mkdir(MINIOS_FS_TEST_MOVE_DIRECTORY), "rename backing directory");
+    TestFile marker(open(MINIOS_FS_TEST_MOVE_MASK, MINIOS_FS_RESIZE_CREATE_FLAGS));
+    KASSERT(marker, "rename destination whiteout");
+    const auto result = rename(MINIOS_FS_TEST_MOVE_SOURCE, MINIOS_FS_TEST_MOVE_TARGET);
+    KASSERT(result == FileError::MINIOS_FS_ERROR_DIRECTORY_CODE, "rename replaced a hidden directory");
+    KASSERT(!path_lookup(MINIOS_FS_TEST_MOVE_ROLLBACK), "failed rename leaked source whiteout");
+    KASSERT(!path_lookup(MINIOS_FS_TEST_MOVE_TARGET), "failed rename unmasked the target");
+    expect_whiteout_text(MINIOS_FS_TEST_MOVE_SOURCE, MINIOS_FS_TEST_MOVE_TEXT);
+    remove_fixture(MINIOS_FS_TEST_MOVE_DIRECTORY);
+    const auto retried = rename(MINIOS_FS_TEST_MOVE_SOURCE, MINIOS_FS_TEST_MOVE_TARGET);
+    KASSERT(retried == FileError::MINIOS_FS_ERROR_NONE_CODE, "overlay rename retry");
+    KASSERT(!path_lookup(MINIOS_FS_TEST_MOVE_SOURCE), "rename retry exposed the lower source");
+    KASSERT(!path_lookup(MINIOS_FS_TEST_MOVE_MASK), "rename retry left destination whiteout");
+    expect_whiteout_text(MINIOS_FS_TEST_MOVE_TARGET, MINIOS_FS_TEST_MOVE_TEXT);
+    remove_fixture(MINIOS_FS_TEST_MOVE_TARGET);
+    remove_fixture(MINIOS_FS_TEST_MOVE_ROLLBACK);
+    remove_fixture(MINIOS_FS_TEST_MOVE_LOWER);
+}
+
 void test_overlay_whiteouts() {
     const auto made = mkdir(MINIOS_FS_WHITEOUT_LOWER_DIR);
     KASSERT(made, "whiteout lower directory");
@@ -1315,6 +1347,13 @@ void test_overlay_whiteouts() {
     expect_whiteout_text(sibling.merged, "lower");
     expect_whiteout_text(longest.lower, "lower");
     expect_whiteout_text(first_long.lower, "lower");
+    const auto moved = rename(sibling.merged, longest.merged, true);
+    KASSERT(moved == FileError::MINIOS_FS_ERROR_NONE_CODE, "rename to masked long name");
+    KASSERT(!path_lookup(sibling.merged), "rename exposed old lower sibling");
+    expect_whiteout_text(longest.merged, "lower");
+    const auto returned = rename(longest.merged, sibling.merged, true);
+    KASSERT(returned == FileError::MINIOS_FS_ERROR_NONE_CODE, "rename from masked long name");
+    KASSERT(!path_lookup(longest.merged), "rename exposed replaced lower name");
 
     // 淘汰负项，确认重新查询读取上层保存的完整名字。
     for (usize i = 0; i < 2 * MINIOS_FS_DCACHE_NEGATIVE_LIMIT; ++i) {
@@ -2722,6 +2761,9 @@ void check_filesystems() {
     test_failed_truncate();
     test_rename("/tmp/rename-first", "/tmp/rename-target");
     test_rename("/mnt/rename-first", "/mnt/rename-target");
+    constexpr char MINIOS_FS_TEST_OVERLAY_RENAME_OLD[] = "/overlay/rename-first";
+    constexpr char MINIOS_FS_TEST_OVERLAY_RENAME_NEW[] = "/overlay/rename-target";
+    test_rename(MINIOS_FS_TEST_OVERLAY_RENAME_OLD, MINIOS_FS_TEST_OVERLAY_RENAME_NEW);
     test_directory_rename("/tmp/r-dir", "/tmp/r-new", "/tmp/r-dir/file", "/tmp/r-new/file");
     test_directory_rename("/mnt/r-dir", "/mnt/r-new", "/mnt/r-dir/file", "/mnt/r-new/file");
     test_concurrent_rename();
@@ -2737,6 +2779,7 @@ void check_filesystems() {
     test_overlay_detached();
     lib::kprintf("[storage] backing refresh, alias and detached I/O: PASS\n");
     test_overlay_whiteouts();
+    test_overlay_rename_rollback();
     test_directory_batches();
     test_staging_allocations();
     test_file_errors();

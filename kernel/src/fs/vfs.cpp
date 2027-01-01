@@ -8,6 +8,7 @@
 #include <fs/cowfs.hpp>
 #include <fs/detail/hugetlbfs.hpp>
 #include <fs/detail/posix_acl.hpp>
+#include <fs/detail/whiteout.hpp>
 #include <fs/detail/xattr.hpp>
 #include <fs/epoll.hpp>
 #include <fs/journal.hpp>
@@ -6855,6 +6856,24 @@ abi::RenameResult rename_matching(const char* source, const char* destination, c
         return MINIOS_ABI_RENAME_COPY_RESULT;
     }
     return MINIOS_ABI_RENAME_FAILED_RESULT;
+}
+
+void detail::discard_rename_marker(Dentry& marker) {
+    KASSERT(g_path_slots[arch::current_cpu().cpu_index].writing, "whiteout removal outside rename");
+    auto* const dir = marker.parent->inode.load();
+    auto* const inode = marker.inode.load();
+    KASSERT(dir && tmpfs::supports_whiteouts(*dir), "unprepared whiteout parent");
+    KASSERT(inode && inode->type == InodeType::MINIOS_FS_INODE_REGULAR_TYPE, "unprepared whiteout");
+    {
+        sync::IrqLockGuard links(inode->links_lock);
+        const auto removed = dir->iops->unlink(dir, marker.name, inode);
+        KASSERT(removed, "pinned tmpfs marker disappeared during exclusive rename");
+        publish_name(&marker, nullptr);
+        inode_touch_change(inode);
+    }
+    if (!inode->nlink) {
+        inode_put_tree_ref(inode);
+    }
 }
 
 bool unlink(const char* path) {

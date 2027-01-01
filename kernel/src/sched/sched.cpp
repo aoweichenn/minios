@@ -2915,7 +2915,7 @@ u64 kill_cgroup_tasks(const proc::Cgroup* group) {
     return killed;
 }
 
-void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx) {
+void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx, void (*finish)(void*)) {
     if (!fn) {
         return;
     }
@@ -2923,6 +2923,9 @@ void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx) {
     for (lib::ListHead* cur = g_all_tasks.next; cur != &g_all_tasks; cur = cur->next) {
         Task* t = lib::container_of(cur, &Task::all_link);
         fn(t, ctx);
+    }
+    if (finish) {
+        finish(ctx);
     }
 }
 

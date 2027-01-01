@@ -45,7 +45,6 @@ struct VmScanStats {
 };
 
 struct OomCandidate {
-    sched::Task* task = nullptr;
     u32 pid = 0;
     u64 score = 0;
 };
@@ -160,19 +159,21 @@ bool prepare_user_page();
 // OOM Killer (Linux oom_badness scoring)
 // ---------------------------------------------------------------------------
 
-// Score a task for OOM selection (0 = immune: idle, PID 1, kernel thread,
-// Zombie)
+// Caller owns an unpublished task or holds the task registry. O(1), no
+// allocation. Zero means ineligible or busy. Samples mm with a try-lock.
 u64 oom_badness(const sched::Task* task);
 // Normalize an eligible task's RSS + swap snapshot to the procfs range
-// 0..2000. O(1), no allocation; reads buddy statistics after the caller
-// releases the task registry and mm lock.
+// 0..2000. O(1), no allocation; uses boot-time managed memory.
 u64 oom_score(u64 usage_pages, i32 adjustment);
 
-// Select highest-badness user process across all live tasks
+// Snapshot only: PID may be reused after return. Zero PID means no eligible
+// task. O(tasks), registry held, no allocation.
 OomCandidate select_oom_victim();
 
-// Mark selected victim with SIGKILL (`oom_killed = true`) and wake it up
-bool oom_kill_victim(OomCandidate* out_victim = nullptr);
+// Choose and signal under the same registry lock. Optionally restrict to
+// processes in a pinned memory.max subtree. False if no eligible candidate
+// or a previous victim is still exiting. O(tasks * depth), no allocation.
+bool oom_kill_victim(OomCandidate* out_victim = nullptr, proc::Cgroup* limiting = nullptr);
 
 // Global Deep-MM telemetry hooks for /proc/vmstat
 // Count one newly selected process, never a failed reservation or retry.

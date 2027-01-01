@@ -710,8 +710,19 @@ OomAction cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
     }
     if (leader.pid == sched::MINIOS_SCHED_JOB_INIT_PID ||
         task.oom_adjustment() <= -sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT) {
+        (void)mm::vmscan::oom_kill_victim(nullptr, limiting);
         return OomAction::kRetry;
     }
+    if (leader.oom_killed.exchange(true)) {
+        return OomAction::kExit;
+    }
+    if (leader.is_user) {
+        mm::vmscan::note_oom_kill();
+    }
+    return finish_oom_kill(domain, limiting);
+}
+
+OomAction finish_oom_kill(Cgroup* domain, Cgroup* limiting) {
     Cgroup* oom_group = nullptr;
     for (auto* cursor = domain; cursor && cursor != &g_root_cgroup; cursor = cursor->memory_parent) {
         bool enabled = false;
@@ -725,12 +736,6 @@ OomAction cgroup_handle_oom(sched::Task& task, Cgroup* limiting) {
         if (cursor == limiting) {
             break;
         }
-    }
-    if (leader.oom_killed.exchange(true)) {
-        return OomAction::kExit;
-    }
-    if (leader.is_user) {
-        mm::vmscan::note_oom_kill();
     }
     note_oom_events(domain, {.kills = 1});
     if (oom_group) {

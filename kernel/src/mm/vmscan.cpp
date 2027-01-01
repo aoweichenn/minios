@@ -7,6 +7,7 @@
 #include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/list.hpp>
+#include <lib/owner.hpp>
 #include <lib/panic.hpp>
 #include <lib/string.hpp>
 #include <mm/buddy.hpp>
@@ -17,6 +18,7 @@
 #include <mm/vma.hpp>
 #include <mm/vmscan.hpp>
 #include <proc/container.hpp>
+#include <sched/process.hpp>
 #include <sched/sched.hpp>
 #include <sync/spinlock.hpp>
 
@@ -24,7 +26,8 @@ namespace mm::vmscan {
 
 namespace {
 
-constexpr i32 MINIOS_MM_OOM_IMMUNE_SCORE = -1000;
+constexpr i32 MINIOS_MM_OOM_IMMUNE_SCORE = -sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT;
+constexpr u64 MINIOS_MM_OOM_ADJUSTMENT_SCALE = sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT;
 constexpr usize MINIOS_MM_RMAP_HASH_BUCKETS = 128;
 constexpr usize MINIOS_MM_SWAP_SLOT_LIMIT = 4096;
 constexpr usize MINIOS_MM_SWAP_RESERVED_FRAMES = 256;  // 不可压缩页预留 1 MiB，独立于逻辑槽位数。
@@ -96,6 +99,7 @@ u64 g_zswap_compressed_pages = 0;
 u64 g_zswap_total_compressed = 0;
 u64 g_zswap_stored_bytes = 0;
 lib::Atomic<u64> g_oom_kills{0};
+u64 g_oom_total_pages = 1;  // Immutable after buddy initialization.
 lib::Atomic<u64> g_huge_allocs{0};
 lib::Atomic<u64> g_huge_splits{0};
 lib::Atomic<u64> g_file_mmap_faults{0};
@@ -273,6 +277,7 @@ void init() {
     }
 
     BuddyStats bs = buddy::stats();
+    g_oom_total_pages = bs.managed_pages ? bs.managed_pages : 1;
     g_wmark_min = bs.managed_pages / 128ULL;
     if (g_wmark_min < MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES) {
         g_wmark_min = MINIOS_MM_RECLAIM_MIN_WATERMARK_PAGES;
@@ -1086,10 +1091,7 @@ bool prepare_user_page() {
         proc::container::cgroup_note_pressure(*task, proc::PressureResource::MINIOS_PROC_CONTAINER_PSI_MEMORY_RESOURCE,
                                               finished_us - started_us, finished_us - started_us);
     }
-    if (buddy::stats().free_pages > fault_floor_pages(0)) {
-        return true;
-    }
-    return false;
+    return buddy::stats().free_pages > fault_floor_pages(0);
 }
 
 void note_oom_kill() {
@@ -1100,43 +1102,149 @@ bool below_low_watermark() {
     return buddy::stats().free_pages < g_wmark_low;
 }
 
-u64 oom_badness(const sched::Task* task) {
-    if (!task) {
-        return 0;
-    }
-    // Immune: idle, PID 1 (init), kernel threads (mm == nullptr), Zombies, or
-    // oom_score_adj == -1000
-    if (task->is_idle || task->pid <= 1) {
-        return 0;
-    }
-    if (!task->mm || task->state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
-        return 0;
-    }
-    if (task->oom_killed.load(lib::MemoryOrder::MINIOS_LIB_ATOMIC_ACQUIRE_ORDER)) {
-        return 0;
-    }
-    const auto adjustment = task->oom_adjustment();
-    if (adjustment <= MINIOS_MM_OOM_IMMUNE_SCORE) {
-        return 0;
-    }
+namespace {
+i64 adjusted_pages(u64 usage, i32 adjustment, u64 total) {
+    const auto scale = static_cast<i64>(total / MINIOS_MM_OOM_ADJUSTMENT_SCALE);
+    return static_cast<i64>(usage) + static_cast<i64>(adjustment) * scale;
+}
 
-    u64 points = task->mm->rss_pages + task->mm->swap_pages;
-    if (points == 0) {
-        points = 1;  // Minimum score for any live user task
+bool eligible_leader(const sched::Task& task) {
+    if (task.is_idle || task.pid <= sched::MINIOS_SCHED_JOB_INIT_PID) {
+        return false;
     }
-    const auto adj = static_cast<i64>(points) + static_cast<i64>(adjustment);
-    return adj > 1 ? static_cast<u64>(adj) : 1ULL;
+    if (task.leader || task.vfork_parent) {
+        return false;
+    }
+    if (task.reap_ready || !task.active_members.load()) {
+        return false;
+    }
+    return task.group_exit.load() == sched::MINIOS_SCHED_GROUP_RUNNING_STATUS && !task.oom_killed.load();
+}
+
+// Registry and task state held. A local kill requires both membership
+// and address space charges inside the limiting subtree.
+bool in_oom_scope(const sched::Task& task, const proc::Cgroup* limiting) {
+    if (!limiting) {
+        return true;
+    }
+    if (!proc::container::cgroup_is_descendant(task.cgroup, limiting)) {
+        return false;
+    }
+    for (auto* group = task.mm->group; group; group = group->memory_parent) {
+        if (group == limiting) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sample_badness(const sched::Task& task, const proc::Cgroup* limiting, u64 total, i64& score) {
+    if (!eligible_leader(task)) {
+        return false;
+    }
+    const auto adjustment = task.oom_adjustment();
+    if (adjustment <= MINIOS_MM_OOM_IMMUNE_SCORE) {
+        return false;
+    }
+    sync::IrqLockGuard state(task.state_lock);
+    auto* const space = task.mm;
+    if (!space || !in_oom_scope(task, limiting)) {
+        return false;
+    }
+    if (task.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE && !task.workers.load()) {
+        return false;
+    }
+    // Never wait on an mm lock while the registry is held.
+    bool irq = false;
+    if (!space->lock.try_lock_irqsave(irq)) {
+        return false;
+    }
+    const auto usage = space->rss_pages + space->swap_pages;
+    space->lock.unlock_irqrestore(irq);
+    score = adjusted_pages(usage, adjustment, total);
+    return true;
+}
+
+u64 positive_score(i64 score) {
+    return score > 0 ? static_cast<u64>(score) : 1;
+}
+
+struct OomScan {
+    proc::Cgroup* limiting;
+    u64 total;
+    bool terminate;
+    bool pending = false;
+    sched::Task* best = nullptr;  // Cleared before dropping the registry.
+    i64 rank = 0;
+    OomCandidate result{};
+    proc::Cgroup* owner = nullptr;
+};
+
+void rank_oom_task(sched::Task* task, void* raw) {
+    auto& scan = *static_cast<OomScan*>(raw);
+    if (scan.pending || task->leader) {
+        return;
+    }
+    if (scan.terminate && task->oom_killed.load()) {
+        sync::IrqLockGuard state(task->state_lock);
+        scan.pending = task->mm && in_oom_scope(*task, scan.limiting);
+        return;
+    }
+    i64 score = 0;
+    if (!sample_badness(*task, scan.limiting, scan.total, score)) {
+        return;
+    }
+    // Keep negative ranks distinct; zero in the public score means immune.
+    if (!scan.best || score > scan.rank) {
+        scan.best = task;
+        scan.rank = score;
+    }
+}
+
+void finish_oom_scan(void* raw) {
+    auto& scan = *static_cast<OomScan*>(raw);
+    auto* const task = scan.best;
+    scan.best = nullptr;
+    if (!task || scan.pending) {
+        return;
+    }
+    if (scan.terminate) {
+        if (scan.limiting && !missing_fault_pages(*scan.limiting)) {
+            return;
+        }
+        {
+            sync::IrqLockGuard state(task->state_lock);
+            if (!task->mm || !in_oom_scope(*task, scan.limiting)) {
+                return;
+            }
+            if (task->oom_killed.exchange(true)) {
+                return;
+            }
+            scan.owner = task->mm->group ? task->mm->group : proc::container::root_cgroup();
+            proc::container::get_cgroup(scan.owner);
+        }
+        if (task->process) {
+            sched::queue_signal_locked(*task->process, sched::MINIOS_SCHED_SIGNAL_KILL_NUMBER,
+                                       sched::MINIOS_SCHED_SIGNAL_KERNEL_CODE, 0, 0);
+        } else {
+            sched::wake_up_task(task);
+        }
+    }
+    scan.result = {task->pid, positive_score(scan.rank)};
+}
+}  // namespace
+
+u64 oom_badness(const sched::Task* task) {
+    i64 rank = 0;
+    return task && sample_badness(*task, nullptr, g_oom_total_pages, rank) ? positive_score(rank) : 0;
 }
 
 u64 oom_score(u64 usage_pages, i32 adjustment) {
     if (adjustment <= MINIOS_MM_OOM_IMMUNE_SCORE) {
         return 0;
     }
-    const auto stats = buddy::stats();
-    const auto total = stats.managed_pages ? stats.managed_pages : 1ULL;
-    constexpr u64 MINIOS_MM_OOM_ADJUSTMENT_SCALE = 1000;
-    const auto adj_scaled = static_cast<i64>(adjustment) * static_cast<i64>(total / MINIOS_MM_OOM_ADJUSTMENT_SCALE);
-    const auto badness = static_cast<i64>(usage_pages) + adj_scaled;
+    const auto total = g_oom_total_pages;
+    const auto badness = adjusted_pages(usage_pages, adjustment, total);
     auto score = (1000 + badness * 1000 / static_cast<i64>(total)) * 2 / 3;
     if (score < 0) {
         score = 0;
@@ -1148,31 +1256,31 @@ u64 oom_score(u64 usage_pages, i32 adjustment) {
 }
 
 OomCandidate select_oom_victim() {
-    OomCandidate best{};
-    sched::for_each_task(
-        [](sched::Task* t, void* ctx) {
-            auto* b = static_cast<OomCandidate*>(ctx);
-            u64 sc = oom_badness(t);
-            if (sc > b->score) {
-                b->task = t;
-                b->pid = t->pid;
-                b->score = sc;
-            }
-        },
-        &best);
-    return best;
+    OomScan scan{nullptr, g_oom_total_pages, false};
+    sched::for_each_task(rank_oom_task, &scan, finish_oom_scan);
+    return scan.result;
 }
 
-bool oom_kill_victim(OomCandidate* out_victim) {
-    OomCandidate victim = select_oom_victim();
-    if (!victim.task) {
+bool oom_kill_victim(OomCandidate* out_victim, proc::Cgroup* limiting) {
+    OomScan scan{limiting, g_oom_total_pages, true};
+    if (limiting) {
+        sync::IrqLockGuard guard(limiting->lock);
+        if (limiting->memory_current_pages < limiting->memory_max_pages) {
+            return false;
+        }
+        if (limiting->memory_max_pages < scan.total) {
+            scan.total = limiting->memory_max_pages;
+        }
+    }
+    sched::for_each_task(rank_oom_task, &scan, finish_oom_scan);
+    if (!scan.owner) {
         return false;
     }
-    victim.task->oom_killed.store(true, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELEASE_ORDER);
-    sched::wake_up_task(victim.task);
+    lib::ScopedOwner<proc::Cgroup, proc::container::destroy_cgroup> owner(scan.owner);
     note_oom_kill();
+    (void)proc::container::finish_oom_kill(owner.get(), limiting);
     if (out_victim) {
-        *out_victim = victim;
+        *out_victim = scan.result;
     }
     return true;
 }

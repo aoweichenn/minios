@@ -621,6 +621,10 @@ enum class OomAction : u8 { kExit, kExitGroup, kRetry };
 // null denotes global pressure. Group kills may not exceed that subtree.
 // kRetry leaves the protected caller alive. O(tasks * depth), no allocation.
 [[nodiscard]] OomAction cgroup_handle_oom(sched::Task& task, Cgroup* limiting = nullptr);
+// Account a selected victim and apply its group policy after dropping the
+// registry. Borrow its pinned charge owner and optional limiting ancestor.
+// May visit all tasks and their ancestors; no allocation.
+[[nodiscard]] OomAction finish_oom_kill(Cgroup* owner, Cgroup* limiting);
 // 根据任务所属 cgroup 层级重新计算有效调度权重与 idle 标记。
 void cgroup_refresh_task_weight(sched::Task& task);
 void cgroup_refresh_all_task_weights();

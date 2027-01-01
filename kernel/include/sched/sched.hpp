@@ -235,7 +235,10 @@ void preempt_schedule();
 u64 total_tasks();
 u64 total_switches();
 void dump_ps();
-void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx);
+// Visit each registered task, then optionally commit a selection before
+// unlocking. Borrowed task pointers must not escape the final callback.
+// O(tasks), no allocation; callbacks must not sleep or reenter the registry.
+void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx, void (*finish)(void*) = nullptr);
 // Visit the leader and workers of a TID visible to the current caller.
 // No callbacks for an absent TID. Borrowed pointers are valid only in the
 // callback, with the registry locked; no blocking, allocation or re-entry.

@@ -171,7 +171,7 @@ NETLINK_XFRM 的 `XFRMA_ALG_AEAD`（18）使用 `rfc4106(gcm(aes))`，AES 密钥
 
 ### `memory.max` 与组级 OOM（待验证）
 
-受保护进程自己缺页且回收失败时，MiniOS 会保留故障指令并在下一节拍重试，正常处理信号和冻结请求。`oom` 可能随重试增加，`oom_kill` 和 `/proc/vmstat` 的 `oom_kills` 只在选定进程时增加。
+受保护进程自己缺页且回收失败时，MiniOS 会在超限范围内选择其他可终止进程，保留故障指令并在下一节拍重试，正常处理信号和冻结请求。`oom` 可能随重试增加，`oom_kill` 和 `/proc/vmstat` 的 `oom_kills` 只在选定进程时增加。
 
 `memory.events` 的 `max` 记录拒绝计费。基础页用户缺页在拒绝组的子树内尝试直接回收，重试成功时只增加相应的 `pgscan_direct`、`pgsteal_direct` 等统计，不产生 `oom` 或 `oom_kill`，也不计入 `memory.reclaim` 的主动回收统计。
 

@@ -959,6 +959,24 @@ void check_oom_selection() {
     KASSERT(s_big > s_small, "larger RSS must rank higher");
     KASSERT(s_big == 256 && s_small == 8, "deep-mm: oom_badness ranking mismatch!");
 
+    lib::ScopedOwner<sched::Process> policy(new sched::Process());
+    KASSERT(policy, "OOM policy fixture");
+    small_t.process = policy.get();
+    policy->oom_score_adj.store(sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT);
+    const auto scale = buddy::stats().managed_pages / sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT;
+    const auto bonus = scale * sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT;
+    KASSERT(vmscan::oom_badness(&small_t) == s_small + bonus, "OOM adjustment ignored the available memory");
+    policy->oom_score_adj.store(-sched::MINIOS_SCHED_OOM_ADJUSTMENT_LIMIT);
+    KASSERT(!vmscan::oom_badness(&small_t), "OOM selected a protected process");
+    policy->oom_score_adj.store(0);
+    {
+        sync::IrqLockGuard busy(small_mm->lock);
+        KASSERT(!vmscan::oom_badness(&small_t), "OOM sampled a busy address space");
+    }
+    small_t.vfork_parent = &big_t;
+    KASSERT(!vmscan::oom_badness(&small_t), "OOM selected a vfork borrower");
+    small_t.vfork_parent = nullptr;
+    small_t.process = nullptr;
     mm_destroy(small_mm);
     mm_destroy(big_mm);
     lib::kprintf(

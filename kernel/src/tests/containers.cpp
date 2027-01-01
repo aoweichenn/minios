@@ -177,6 +177,33 @@ void check_hierarchy_depth() {
     KASSERT(group_count() == before, "cgroup: depth fixture leaked");
 }
 
+void check_dying_descendants() {
+    constexpr char MINIOS_TESTS_CONTAINERS_DYING_GROUP_NAME[] = "retained";
+    constexpr usize MINIOS_TESTS_CONTAINERS_DYING_NESTED_COUNT = 2;
+    auto* const root = root_cgroup();
+    const auto before = cgroup_descendants(*root);
+    auto* const top = cgroup_create_child(root, MINIOS_TESTS_CONTAINERS_DYING_GROUP_NAME);
+    KASSERT(top, "cgroup: retained parent");
+    auto* const leaf = cgroup_create_child(top, MINIOS_TESTS_CONTAINERS_DYING_GROUP_NAME);
+    KASSERT(leaf, "cgroup: retained child");
+    KASSERT(!cgroup_remove_child(root, top->name), "cgroup: removed populated branch");
+    KASSERT(cgroup_descendants(*root).dying == before.dying, "cgroup: failed removal changed count");
+    KASSERT(cgroup_remove_child(top, leaf->name), "cgroup: unlink leaf");
+    KASSERT(cgroup_descendants(*top).dying == 1, "cgroup: retained leaf invisible");
+    KASSERT(cgroup_remove_child(root, top->name), "cgroup: unlink parent");
+    destroy_cgroup(top);
+    const auto held = cgroup_descendants(*root);
+    KASSERT(held.live == before.live, "cgroup: unlinked groups still live");
+    KASSERT(held.dying == before.dying + MINIOS_TESTS_CONTAINERS_DYING_NESTED_COUNT, "cgroup: lost dying chain");
+    auto* const replacement = cgroup_create_child(root, MINIOS_TESTS_CONTAINERS_DYING_GROUP_NAME);
+    KASSERT(replacement && !cgroup_descendants(*replacement).dying, "cgroup: replacement inherited old state");
+    destroy_cgroup(leaf);
+    const auto released = cgroup_descendants(*root);
+    KASSERT(released.live == before.live + 1 && released.dying == before.dying, "cgroup: dangling dying references");
+    KASSERT(cgroup_remove_child(root, replacement->name), "cgroup: replacement removal");
+    destroy_cgroup(replacement);
+}
+
 __attribute__((noinline)) void check_io_limits() {
     constexpr u64 MINIOS_TESTS_CONTAINERS_IO_BYTES = 4096;
     constexpr u64 MINIOS_TESTS_CONTAINERS_IO_READ_BPS = 8192;
@@ -680,6 +707,7 @@ void check_containers() {
     check_cpuset_partitions();
     check_hugetlb_limits();
     check_hierarchy_depth();
+    check_dying_descendants();
     check_io_limits();
     check_pressure_switch();
     check_cgroup_pressure_and_oom();

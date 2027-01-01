@@ -1401,9 +1401,12 @@ void render_memory_stat(proc::Cgroup* group, CgroupOutput& out) {
 }
 
 void render_cgroup_stat(proc::Cgroup* group, CgroupOutput& out) {
+    const auto descendants = proc::container::cgroup_descendants(*group);
     out.append_text("nr_descendants ");
-    out.append_u64(proc::container::cgroup_descendant_count(group));
-    out.append_text("\nnr_dying_descendants 0\n");
+    out.append_u64(descendants.live);
+    out.append_text("\nnr_dying_descendants ");
+    out.append_u64(descendants.dying);
+    out.append_char('\n');
 }
 
 void render_freeze(proc::Cgroup* group, CgroupOutput& out) {

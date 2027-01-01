@@ -26914,7 +26914,18 @@ bool cgroup_hierarchy_limit_checks() {
     if (!cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 0\n")) {
         return false;
     }
-    if (rmdir(MINIOS_LAB_FS_CGROUP_STAT_B) != 0) {
+    const auto held = open(MINIOS_LAB_FS_CGROUP_STAT_B, O_RDONLY | O_DIRECTORY);
+    if (held < 0) {
+        return false;
+    }
+    const auto removed = rmdir(MINIOS_LAB_FS_CGROUP_STAT_B) == 0;
+    const auto retained =
+        !running_minios() || cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 1\n");
+    close(held);
+    if (!removed || !retained) {
+        return false;
+    }
+    if (running_minios() && !cgroup_file_contains(MINIOS_LAB_FS_CGROUP_STAT_FILE, "nr_dying_descendants 0\n")) {
         return false;
     }
     if (!write_text_to_path(descendants, "2\n")) {

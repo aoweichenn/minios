@@ -221,6 +221,7 @@ struct Cgroup {
     u32 subtree_controls = 0;
     u32 max_depth = INT32_MAX;
     u32 max_descendants = INT32_MAX;
+    usize dying_descendants = 0;  // Unlinked groups still pinned, under the registry lock.
     // Empty requests inherit from the closest ancestor with a usable mask.
     // Both masks are guarded by the hierarchy registry.
     arch::CpuMask cpuset_cpus{};
@@ -433,7 +434,13 @@ private:
     bool skipped_low_ = false;
     bool reclaim_low_ = false;
 };
-usize cgroup_descendant_count(Cgroup* group);
+struct DescendantCounts {
+    usize live = 0;
+    usize dying = 0;
+};
+// Consistent snapshot under the registry lock. Caller pins the group.
+// Visits only the live subtree, uses no heap storage.
+[[nodiscard]] DescendantCounts cgroup_descendants(const Cgroup& group);
 // 汇总 group 及其全部后代的 CPU 累计 ticks、周期数、限流与 burst 统计；任意组件溢出时饱和到 UINT64_MAX。
 void cgroup_cpu_stats(Cgroup* group, u64& total_ticks, u64& periods, u64& throttles, u64& nr_bursts, u64& burst_ticks);
 // 设置组调度控制项；weight 对应 cpu.weight，shares 直接保持 Linux nice 表权重。

@@ -1655,7 +1655,7 @@ void MemoryReclaim::note_eviction(Cgroup* group) const {
 }
 
 namespace {
-usize count_cgroup_descendants_locked(Cgroup* group) {
+usize count_cgroup_descendants_locked(const Cgroup* group) {
     usize total = 0;
     for (auto* link = group->children.next; link != &group->children; link = link->next) {
         auto* const child = lib::container_of(link, &Cgroup::child_link);
@@ -1666,12 +1666,9 @@ usize count_cgroup_descendants_locked(Cgroup* group) {
 }
 }  // namespace
 
-usize cgroup_descendant_count(Cgroup* group) {
-    if (!group) {
-        return 0;
-    }
+DescendantCounts cgroup_descendants(const Cgroup& group) {
     sync::IrqLockGuard registry(g_ct_lock);
-    return count_cgroup_descendants_locked(group);
+    return {count_cgroup_descendants_locked(&group), group.dying_descendants};
 }
 
 namespace {
@@ -2718,6 +2715,11 @@ bool cgroup_remove_child(Cgroup* parent, const char* name) {
         revoke_partition_locked(*child);
         child->child_link.unlink();
         child->parent = nullptr;
+        // The accounting chain remains pinned through final release. It
+        // includes ancestors that may themselves be unlinked in the meantime.
+        for (auto* cursor = child->memory_parent; cursor; cursor = cursor->memory_parent) {
+            ++cursor->dying_descendants;
+        }
         unregister_cgroup_locked(child);
         if (refresh) {
             rebuild_partitions_locked();
@@ -3163,6 +3165,11 @@ void destroy_cgroup(Cgroup* group) {
                 group->parent = nullptr;
                 unregister_cgroup_locked(group);
                 g_cgroup_hierarchy_version.fetch_add(1, lib::MemoryOrder::MINIOS_LIB_ATOMIC_RELAXED_ORDER);
+            } else {
+                for (auto* cursor = group->memory_parent; cursor; cursor = cursor->memory_parent) {
+                    KASSERT(cursor->dying_descendants, "unbalanced dying cgroup count");
+                    --cursor->dying_descendants;
+                }
             }
         }
         // Deallocation can release a kernel charge. Keep the parent pinned

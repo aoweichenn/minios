@@ -24,6 +24,8 @@
 
 单设备 `io.weight` 已接入 [同步块请求调度](next-progress.md#同步块请求调度)，覆盖祖先和设备权重。`io.latency` 增加 [延迟目标与反馈](next-progress.md#延迟目标与反馈)。待统一验证。
 
+`cgroup.stat` 新增 [删除后仍被引用的组](next-progress.md#删除后仍被引用的组)的计数，待统一验证。
+
 ### 从哪里出发
 
 | 已有的基础 | 下一步要跨过的边界 |

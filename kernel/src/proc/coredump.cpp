@@ -818,10 +818,13 @@ bool build_notes(sched::Task& task, u32 signal, const arch::trap::TrapFrame* fra
     info.pgrp = status.pgrp;
     info.sid = status.sid;
     (void)task.snapshot_name(info.fname, sizeof(info.fname));
-    usize args_used = 0;
-    for (u32 i = 0; i < process->cmdline_len && args_used < MINIOS_PROC_COREDUMP_PSARGS_BYTES - 1; ++i) {
-        const auto byte = process->cmdline[i];
-        info.psargs[args_used++] = byte ? byte : ' ';
+    constexpr char MINIOS_PROC_COREDUMP_ARGUMENT_SEPARATOR = ' ';
+    const auto args_used = mm::read_image_text(*task.mm, mm::ImageText::MINIOS_MM_IMAGE_CORE_ARGUMENTS, info.psargs,
+                                               MINIOS_PROC_COREDUMP_PSARGS_BYTES - 1);
+    for (usize i = 0; i < args_used; ++i) {
+        if (!info.psargs[i]) {
+            info.psargs[i] = MINIOS_PROC_COREDUMP_ARGUMENT_SEPARATOR;
+        }
     }
     used = 0;
     if (!append_note(out, capacity, used, MINIOS_PROC_COREDUMP_NOTE_PRSTATUS, &status, sizeof(status))) {

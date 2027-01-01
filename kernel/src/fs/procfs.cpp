@@ -190,6 +190,7 @@ struct StatUsage {
     bool thread;
     sched::ResourceUsage own{};
     sched::ResourceUsage children{};
+    mm::ImageLayout layout{};
 };
 
 struct StatusInfo {
@@ -504,9 +505,14 @@ void read_task_status(ProcTarget& query, StatusInfo& info, bool include_tables =
     const auto* const viewer = sched::current();
     FdTable* pinned = nullptr;
     mm::MmStruct* mapping = nullptr;
+    bool show_layout = false;
     query.visit([&](sched::Task& task) {
         if (include_tables) {
             pinned = retain_files(task);
+        }
+        if (info.usage && viewer) {
+            const auto stable = task.process && !task.process->executing;
+            show_layout = stable && proc::ptrace::ptrace_may_access(*viewer, task, false, true);
         }
         capture_status(&task, info, viewer ? viewer->pid_ns : nullptr, &mapping);
     });
@@ -519,6 +525,15 @@ void read_task_status(ProcTarget& query, StatusInfo& info, bool include_tables =
         return;
     }
     sync::IrqLockGuard guard(space->lock);
+    if (info.usage) {
+        auto& layout = info.usage->layout;
+        if (show_layout) {
+            layout = space->layout;
+        } else {
+            layout.start_code = 1;
+            layout.end_code = 1;
+        }
+    }
     if (include_tables && space->page_table) {
         info.table_pages = mm::sv39::user_table_pages(*space->page_table);
     }
@@ -795,18 +810,35 @@ char task_state_char(sched::TaskState state) {
     }
 }
 
+FileError image_access(const sched::Task& task, bool environment) {
+    using enum FileError;
+    if (!task.process || task.process->executing) {
+        return MINIOS_FS_ERROR_AGAIN_CODE;
+    }
+    if (environment) {
+        const auto* const viewer = sched::current();
+        if (!viewer || !proc::ptrace::ptrace_may_access(*viewer, task, false, true)) {
+            return MINIOS_FS_ERROR_ACCESS_CODE;
+        }
+    }
+    return MINIOS_FS_ERROR_NONE_CODE;
+}
+
 usize render_image(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
-    usize count = 0;
-    query.visit_process([&](sched::Task& task) {
-        const auto& process = *task.process;
-        sync::IrqLockGuard metadata(task.group_leader().state_lock);
-        const auto command = kind == ProcEntryKind::MINIOS_FS_PROCFS_CMDLINE_KIND;
-        const auto* const data = command ? process.cmdline : process.environ;
-        const auto size = command ? process.cmdline_len : process.environ_len;
-        count = size < capacity ? size : capacity;
-        memcpy(tmp, data, count);
+    const auto environment = kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+    mm::MmStruct* pinned = nullptr;
+    query.visit_process([&](const sched::Task& task) {
+        query.error = static_cast<i64>(image_access(task, environment));
+        if (!query.error) {
+            sync::IrqLockGuard guard(task.state_lock);
+            pinned = task.mm;
+            mm::mm_get(pinned);
+        }
     });
-    return count;
+    const AddressSpace space(pinned);
+    const auto source =
+        environment ? mm::ImageText::MINIOS_MM_IMAGE_ENVIRONMENT : mm::ImageText::MINIOS_MM_IMAGE_COMMAND_LINE;
+    return space ? mm::read_image_text(*space, source, tmp, capacity) : 0;
 }
 
 usize render_task_setting(ProcEntryKind kind, char* tmp, usize capacity, ProcTarget& query) {
@@ -891,6 +923,9 @@ usize render_oom_score(char* tmp, usize capacity, ProcTarget& query) {
 
 usize render_pid_stat(char* tmp, usize capacity, ProcTarget& query, bool thread) {
     constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_FIRST = 10;
+    constexpr u32 MINIOS_FS_PROCFS_STAT_CODE_FIRST = 26;
+    constexpr u32 MINIOS_FS_PROCFS_STAT_DATA_FIRST = 45;
+    constexpr char MINIOS_FS_PROCFS_STAT_ADDRESS_FORMAT[] = "%lu";
     constexpr u32 MINIOS_FS_PROCFS_STAT_EXIT_SIGNAL_FIELD = 38;
     constexpr char MINIOS_FS_PROCFS_STAT_SIGNED_FORMAT[] = "%d";
     StatUsage usage{thread};
@@ -917,6 +952,12 @@ usize render_pid_stat(char* tmp, usize capacity, ProcTarget& query, bool thread)
                             usage.children.major_faults, usage.own.user_ticks,        usage.own.system_ticks,
                             usage.children.user_ticks,   usage.children.system_ticks};
     constexpr u32 MINIOS_FS_PROCFS_STAT_USAGE_END = MINIOS_FS_PROCFS_STAT_USAGE_FIRST + sizeof(counters) / sizeof(u64);
+    const auto& layout = usage.layout;
+    const u64 code[] = {layout.start_code, layout.end_code, layout.start_stack};
+    const u64 data[] = {layout.start_data, layout.end_data,  layout.start_brk, layout.arg_start,
+                        layout.arg_end,    layout.env_start, layout.env_end};
+    constexpr u32 MINIOS_FS_PROCFS_STAT_CODE_END = MINIOS_FS_PROCFS_STAT_CODE_FIRST + sizeof(code) / sizeof(u64);
+    constexpr u32 MINIOS_FS_PROCFS_STAT_DATA_END = MINIOS_FS_PROCFS_STAT_DATA_FIRST + sizeof(data) / sizeof(u64);
     for (u32 field = 7; field <= 52; ++field) {
         if (field == 8) {
             append("%s", "-1");
@@ -934,12 +975,16 @@ usize render_pid_stat(char* tmp, usize capacity, ProcTarget& query, bool thread)
             append("%lu", info.rss_pages);
         } else if (field == 25) {
             append("%lu", ~0ULL);
+        } else if (field >= MINIOS_FS_PROCFS_STAT_CODE_FIRST && field < MINIOS_FS_PROCFS_STAT_CODE_END) {
+            append(MINIOS_FS_PROCFS_STAT_ADDRESS_FORMAT, code[field - MINIOS_FS_PROCFS_STAT_CODE_FIRST]);
         } else if (field == 32) {
             append("%lu", info.blocked);
         } else if (field == MINIOS_FS_PROCFS_STAT_EXIT_SIGNAL_FIELD) {
             append(MINIOS_FS_PROCFS_STAT_SIGNED_FORMAT, info.exit_signal);
         } else if (field == 39) {
             append("%u", info.last_cpu);
+        } else if (field >= MINIOS_FS_PROCFS_STAT_DATA_FIRST && field < MINIOS_FS_PROCFS_STAT_DATA_END) {
+            append(MINIOS_FS_PROCFS_STAT_ADDRESS_FORMAT, data[field - MINIOS_FS_PROCFS_STAT_DATA_FIRST]);
         } else if (field == 52 && info.state == sched::TaskState::MINIOS_SCHED_TASK_ZOMBIE_STATE) {
             append("%d", info.exit_code >= 0 ? (info.exit_code & 0xff) << 8 : -info.exit_code);
         } else {
@@ -1393,6 +1438,12 @@ i64 proc_open(File* file) {
         }
         ProcTarget query{pid};
         const auto found = query.visit([&](sched::Task& task) {
+            if (proc_key_kind(file->inode) == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND) {
+                query.error = static_cast<i64>(image_access(task, true));
+                if (query.error) {
+                    return;
+                }
+            }
             if (!task.pid_identity) {
                 task.pid_identity = fresh.release();
             }
@@ -1400,6 +1451,9 @@ i64 proc_open(File* file) {
         });
         if (!found) {
             return MINIOS_FS_PROCFS_TARGET_ESRCH_CODE;
+        }
+        if (query.error) {
+            return query.error;
         }
     }
     file->priv = view.release();
@@ -2156,7 +2210,8 @@ Inode* make_proc_file(Superblock* sb, u64 ino_num, ProcEntryKind kind, u32 pid =
     const auto auxv = kind == ProcEntryKind::MINIOS_FS_PROCFS_AUXV_KIND;
     const auto trace = kind == ProcEntryKind::MINIOS_FS_PROCFS_PERSONALITY_KIND ||
                        kind == ProcEntryKind::MINIOS_FS_PROCFS_SYSCALL_KIND;
-    const auto restricted = auxv || trace;
+    const auto protected_image = auxv || kind == ProcEntryKind::MINIOS_FS_PROCFS_ENVIRON_KIND;
+    const auto restricted = protected_image || trace;
     if (comm) {
         ino->iops = &MINIOS_FS_PROCFS_COMM_INODE_OPS;
         ino->fops = &MINIOS_FS_PROCFS_COMM_FILE_OPS;

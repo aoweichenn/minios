@@ -540,6 +540,74 @@ bool do_page_fault(MmStruct* mm, vaddr_t fault_va, u64 scause, u32* fault_signal
     return false;
 }
 
+namespace {
+// Read only anonymous user pages. A newly mapped zero page does not need
+// to be allocated just to inspect the argument range. Keep the VMA check
+// and the copy under the same lock, including after swap-in.
+bool read_image_chunk_locked(MmStruct& space, vaddr_t address, char* out, usize bytes) {
+    const auto page = address & ~(MINIOS_MM_PAGE_SIZE_BYTES - 1);
+    const auto* const area = mm_find_vma(&space, page);
+    if (!area || !(area->flags & MINIOS_MM_VMA_READ_MASK)) {
+        return false;
+    }
+    if (area->flags & (MINIOS_MM_VMA_FILE_MASK | MINIOS_MM_VMA_HUGETLB_MASK)) {
+        return false;
+    }
+    auto* const pte = sv39::lookup_pte_raw(space.page_table, page);
+    if (!pte || !*pte) {
+        memset(out, 0, bytes);
+        return true;
+    }
+    if (sv39::is_swap_pte(*pte) && !swap_in_locked(&space, page, area, pte, nullptr)) {
+        return false;
+    }
+    paddr_t pa = 0;
+    if (!translate_ptrace_page_locked(&space, page, pa)) {
+        return false;
+    }
+    memcpy(out, arch::direct_ptr<const u8>(pa) + (address - page), bytes);
+    return true;
+}
+}  // namespace
+
+usize read_image_text(MmStruct& space, ImageText kind, char* out, usize capacity) {
+    sync::IrqLockGuard guard(space.lock);
+    const auto& layout = space.layout;
+    const auto environment = kind == ImageText::MINIOS_MM_IMAGE_ENVIRONMENT;
+    auto address = environment ? layout.env_start : layout.arg_start;
+    auto end = environment ? layout.env_end : layout.arg_end;
+    if (!capacity || address >= end) {
+        return 0;
+    }
+    // A rewritten final argument terminator indicates setproctitle. The
+    // new title may extend into the directly adjacent environment only.
+    char last = 0;
+    const auto command = kind == ImageText::MINIOS_MM_IMAGE_COMMAND_LINE;
+    const auto title = command && read_image_chunk_locked(space, end - 1, &last, 1) && last;
+    if (title && end == layout.env_start) {
+        end = layout.env_end;
+    }
+    usize copied = 0;
+    while (copied < capacity && address < end) {
+        const auto remaining = end - address < capacity - copied ? end - address : capacity - copied;
+        const auto room = MINIOS_MM_PAGE_SIZE_BYTES - address % MINIOS_MM_PAGE_SIZE_BYTES;
+        const auto bytes = remaining < room ? remaining : room;
+        if (!read_image_chunk_locked(space, address, out + copied, bytes)) {
+            break;
+        }
+        if (title) {
+            for (usize i = 0; i < bytes; ++i) {
+                if (!out[copied + i]) {
+                    return copied + i + 1;
+                }
+            }
+        }
+        address += bytes;
+        copied += bytes;
+    }
+    return copied;
+}
+
 bool ptrace_read_memory(MmStruct* mm, vaddr_t addr, void* dst, usize len) {
     if (len == 0) {
         return true;

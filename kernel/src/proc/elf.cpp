@@ -59,7 +59,7 @@ bool valid_load_plan(const u8* data, usize size, const Elf64Ehdr& header, vaddr_
         if (start < mm::MINIOS_MM_USER_SPACE_START) {
             return false;
         }
-        if (segment.p_memsz > MINIOS_PROC_ELF_IMAGE_END - start) {
+        if (start >= MINIOS_PROC_ELF_IMAGE_END || segment.p_memsz > MINIOS_PROC_ELF_IMAGE_END - start) {
             return false;
         }
         const auto end = start + segment.p_memsz;
@@ -194,6 +194,8 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
         return res;
     }
     vaddr_t max_end = mm::MINIOS_MM_USER_SPACE_START;
+    mm::ImageLayout layout{};
+    layout.start_code = UINT64_MAX;
 
     for (u16 i = 0; i < header.e_phnum; ++i) {
         const auto segment = read_segment(elf_data, header, i);
@@ -222,6 +224,15 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
             pte_flags |= mm::sv39::MINIOS_MM_PTE_EXEC_MASK;
         }
 
+        const auto begin = load_bias + segment.p_vaddr;
+        const auto file_end = begin + segment.p_filesz;
+        if (segment.p_flags & MINIOS_PROC_ELF_EXEC_MASK) {
+            layout.start_code = begin < layout.start_code ? begin : layout.start_code;
+            layout.end_code = file_end > layout.end_code ? file_end : layout.end_code;
+        }
+        layout.start_data = begin > layout.start_data ? begin : layout.start_data;
+        layout.end_data = file_end > layout.end_data ? file_end : layout.end_data;
+
         if (!mm::mm_add_vma(mm, seg_start, seg_end, vm_flags)) {
             return res;
         }
@@ -241,8 +252,9 @@ LoadResult load_binary(mm::MmStruct* mm, const u8* elf_data, usize elf_size, vad
         return res;
     }
 
-    mm->brk_start = max_end;
-    mm->brk = max_end;
+    layout.start_brk = max_end;
+    layout.brk = max_end;
+    mm->layout = layout;
     res.ok = true;
     res.entry_pc = load_bias + header.e_entry;
     res.aux_entry = res.entry_pc;

@@ -121,22 +121,30 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
                             {MINIOS_PROC_AUXV_END_KEY, 0}};
 
     // argc、两个向量的空指针、各字符串的地址和 AT_NULL 结尾的辅助向量。
+    constexpr usize MINIOS_PROC_EXEC_TABLE_FIXED_WORDS = 3;
+    constexpr usize MINIOS_PROC_EXEC_TABLE_AUX_WORDS =
+        sizeof(aux) / sizeof(AuxEntry) * (sizeof(AuxEntry) / sizeof(u64));
     constexpr usize MINIOS_PROC_EXEC_TABLE_WORDS =
-        abi::MINIOS_ABI_EXEC_ARG_LIMIT + 3 + 2 * (sizeof(aux) / sizeof(AuxEntry));
+        abi::MINIOS_ABI_EXEC_ARG_LIMIT + MINIOS_PROC_EXEC_TABLE_FIXED_WORDS + MINIOS_PROC_EXEC_TABLE_AUX_WORDS;
     u64 words[MINIOS_PROC_EXEC_TABLE_WORDS]{};
-    usize n = 0;
-    words[n++] = argc;
-    for (usize i = 0; i < total; ++i) {
-        const auto copied = push_string(space, sp, values[i]);
+    // Push in reverse so that the strings themselves have the same order
+    // as their pointers and the environment immediately follows argv.
+    const auto n = total + MINIOS_PROC_EXEC_TABLE_FIXED_WORDS;
+    words[0] = argc;
+    auto& layout = space.layout;
+    layout.env_end = sp;
+    for (auto i = total; i; --i) {
+        if (i == argc) {
+            layout.arg_end = sp;
+            layout.env_start = sp;
+        }
+        const auto copied = push_string(space, sp, values[i - 1]);
         if (!copied) {
             return 0;
         }
-        words[n++] = sp;
-        if (i + 1 == argc) {
-            ++n;
-        }
+        words[i > argc ? i + 1 : i] = sp;
     }
-    ++n;
+    layout.arg_start = sp;
     memcpy(words + n, aux, sizeof(aux));
     const auto bytes = n * sizeof(u64) + sizeof(aux);
     constexpr usize MINIOS_PROC_EXEC_ABI_ALIGNMENT = 16;
@@ -149,6 +157,7 @@ vaddr_t linux_stack(mm::MmStruct& space, const LoadResult& image, const char* pa
     if (!space.auxv || !space.auxv->replace(aux, sizeof(aux))) {
         return 0;
     }
+    layout.start_stack = sp;
     return sp;
 }
 }  // namespace proc::elf
@@ -560,7 +569,7 @@ public:
     }
 
     // 从这里开始没有可失败的操作。切换页表后才能释放旧地址空间。
-    void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count, const ExecArgs& args) {
+    void commit(sched::Task& task, arch::trap::TrapFrame& frame, const char* path, usize count) {
         auto* const previous = task.mm;
         if (previous) {
             sync::IrqLockGuard policy(previous->lock);
@@ -617,11 +626,8 @@ public:
                     task.pdeath_signal.store(0);
                 }
                 sync::IrqLockGuard metadata(task.state_lock);
-                sched::set_cmdline(*task.process, args.values, args.argc);
                 memset(task.process->exe_path, 0, sizeof(task.process->exe_path));
                 strncpy(task.process->exe_path, path, sizeof(task.process->exe_path) - 1);
-                const auto env_count = args.count - args.argc;
-                sched::set_environ(*task.process, args.values + args.argc, env_count);
             }
             linux_abi::release_pipe_page();
             task.fd_table->close_on_exec(
@@ -681,7 +687,7 @@ i64 exec_linux(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name, va
     if (!elected) {
         return MINIOS_PROC_EXEC_BUSY_ERROR;
     }
-    next.commit(task, frame, path.data(), 0, *args);
+    next.commit(task, frame, path.data(), 0);
     sched::finish_exec();
     sched::complete_vfork(task);
     sched::ptrace_exec_event(task, frame, old_tid);
@@ -709,7 +715,7 @@ bool replace_image(sched::Task& task, arch::trap::TrapFrame& frame, vaddr_t name
     if (error) {
         return false;
     }
-    next.commit(task, frame, path.data(), count, *args);
+    next.commit(task, frame, path.data(), count);
     return true;
 }
 }  // namespace proc::syscall::detail

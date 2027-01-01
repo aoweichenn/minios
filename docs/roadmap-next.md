@@ -64,6 +64,8 @@
 
 [辅助向量读写与转储](next-progress.md#辅助向量读写与转储)已支持 `PR_SET_MM_AUXV`，并统一 procfs 和 ELF 转储的终止项处理，待统一验证。
 
+[ELF 地址与实时参数](next-progress.md#elf-地址与实时参数)已接入 `stat` 的地址字段、`cmdline`、`environ` 和 `NT_PRPSINFO`，待统一验证。
+
 [转储文件大小上限](next-progress.md#转储文件大小上限)已接入 `RLIMIT_CORE`、`%c` 占位符、按页裁剪和管道递归保护，待统一验证。
 
 [线程执行域与兼容标志](next-progress.md#线程执行域与兼容标志)已接入 `personality(2)`、procfs、`uname`、映射和权限变更，待统一验证。

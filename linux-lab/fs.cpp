@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -8739,7 +8740,118 @@ constexpr auto MINIOS_LAB_FS_CORE_LIMIT_BYTES = UINT64_C(65536);
 constexpr auto MINIOS_LAB_FS_CORE_SOFT_BYTES = UINT64_C(8192);
 constexpr rlimit MINIOS_LAB_FS_CORE_EXEC_LIMIT{MINIOS_LAB_FS_CORE_SOFT_BYTES, MINIOS_LAB_FS_CORE_LIMIT_BYTES};
 
-int32_t procmarker() {
+using LabImageAddress = decltype(LabCloneArgs::flags);
+struct LabImageLayout {
+    LabImageAddress code_start;
+    LabImageAddress code_end;
+    LabImageAddress stack;
+    LabImageAddress data_start;
+    LabImageAddress data_end;
+    LabImageAddress heap_start;
+    LabImageAddress args_start;
+    LabImageAddress args_end;
+    LabImageAddress env_start;
+    LabImageAddress env_end;
+};
+
+bool read_image_layout(const char* path, LabImageLayout& layout) {
+    constexpr auto MINIOS_LAB_FS_IMAGE_STAT_BYTES = 2048U;
+    constexpr auto MINIOS_LAB_FS_IMAGE_STAT_FIELDS = 64U;
+    constexpr auto MINIOS_LAB_FS_IMAGE_STAT_TAIL = 49U;
+    constexpr auto MINIOS_LAB_FS_IMAGE_STAT_BASE = 4U;
+    constexpr auto MINIOS_LAB_FS_IMAGE_CODE_FIELD = 26U;
+    constexpr auto MINIOS_LAB_FS_IMAGE_DATA_FIELD = 45U;
+    char text[MINIOS_LAB_FS_IMAGE_STAT_BYTES]{};
+    decltype(sizeof(text)) length = 0;
+    LabImageAddress pid = 0;
+    LabImageAddress fields[MINIOS_LAB_FS_IMAGE_STAT_FIELDS]{};
+    char state = 0;
+    if (!read_status_text(path, text, sizeof(text), length) || !parse_proc_stat(text, pid, state, fields, length)) {
+        return false;
+    }
+    if (length != MINIOS_LAB_FS_IMAGE_STAT_TAIL) {
+        return false;
+    }
+    auto index = MINIOS_LAB_FS_IMAGE_CODE_FIELD - MINIOS_LAB_FS_IMAGE_STAT_BASE;
+    layout.code_start = fields[index++];
+    layout.code_end = fields[index++];
+    layout.stack = fields[index];
+    index = MINIOS_LAB_FS_IMAGE_DATA_FIELD - MINIOS_LAB_FS_IMAGE_STAT_BASE;
+    layout.data_start = fields[index++];
+    layout.data_end = fields[index++];
+    layout.heap_start = fields[index++];
+    layout.args_start = fields[index++];
+    layout.args_end = fields[index++];
+    layout.env_start = fields[index++];
+    layout.env_end = fields[index];
+    return true;
+}
+
+constexpr char MINIOS_LAB_FS_IMAGE_SELF_STAT[] = "/proc/self/stat";
+constexpr char MINIOS_LAB_FS_IMAGE_ARGUMENTS[] = "/proc/self/cmdline";
+constexpr char MINIOS_LAB_FS_IMAGE_ENVIRONMENT[] = "/proc/self/environ";
+template<decltype(sizeof(0)) Length>
+bool image_text_matches(const char* path, const char (&expected)[Length]) {
+    char text[Length + 1]{};
+    decltype(sizeof(text)) length = 0;
+    if (!read_status_text(path, text, sizeof(text), length)) {
+        return false;
+    }
+    return length == Length - 1 && !memcmp(text, expected, length);
+}
+
+bool image_marker_layout(char** argv) {
+    constexpr char MINIOS_LAB_FS_IMAGE_VARIABLE[] = "MINIOS_ENV";
+    constexpr char MINIOS_LAB_FS_IMAGE_PREFIX[] = "MINIOS_ENV=";
+    constexpr char MINIOS_LAB_FS_IMAGE_ENV_ORIGINAL[] = "MINIOS_ENV=one\0SECOND=two\0";
+    constexpr char MINIOS_LAB_FS_IMAGE_ENV_CHANGED[] = "MINIOS_ENV=One\0SECOND=two\0";
+    constexpr char MINIOS_LAB_FS_IMAGE_ARG_CHANGED[] = "/musl\0Procmarker\0";
+    constexpr char MINIOS_LAB_FS_IMAGE_TITLE[] = "/musl Procmarker:MINIOS_ENV=One\0";
+    constexpr char MINIOS_LAB_FS_IMAGE_TITLE_SEPARATOR = ':';
+    constexpr char MINIOS_LAB_FS_IMAGE_WORD_SEPARATOR = ' ';
+    LabImageLayout image{};
+    auto* const value = getenv(MINIOS_LAB_FS_IMAGE_VARIABLE);
+    if (!value || !read_image_layout(MINIOS_LAB_FS_IMAGE_SELF_STAT, image)) {
+        return false;
+    }
+    if (!image.code_start || image.code_start >= image.code_end) {
+        return false;
+    }
+    if (!image.data_start || image.data_start > image.data_end) {
+        return false;
+    }
+    if (image.heap_start < image.data_end || !image.stack) {
+        return false;
+    }
+    if (image.args_start != reinterpret_cast<LabImageAddress>(argv[0]) || image.args_end != image.env_start) {
+        return false;
+    }
+    if (image.args_end - image.args_start != sizeof(MINIOS_LAB_FS_IMAGE_ARG_CHANGED) - 1 ||
+        image.env_end - image.env_start != sizeof(MINIOS_LAB_FS_IMAGE_ENV_ORIGINAL) - 1) {
+        return false;
+    }
+    if (image.env_start + sizeof(MINIOS_LAB_FS_IMAGE_PREFIX) - 1 != reinterpret_cast<LabImageAddress>(value)) {
+        return false;
+    }
+    const auto word_end = strlen(argv[0]);
+    const auto args_end = strlen(argv[1]);
+    const auto initial = argv[1][0];
+    const auto original = *value;
+    argv[1][0] = MINIOS_LAB_FS_IMAGE_ARG_CHANGED[word_end + 1];
+    *value = MINIOS_LAB_FS_IMAGE_ENV_CHANGED[sizeof(MINIOS_LAB_FS_IMAGE_PREFIX) - 1];
+    const auto changed = image_text_matches(MINIOS_LAB_FS_IMAGE_ARGUMENTS, MINIOS_LAB_FS_IMAGE_ARG_CHANGED) &&
+                         image_text_matches(MINIOS_LAB_FS_IMAGE_ENVIRONMENT, MINIOS_LAB_FS_IMAGE_ENV_CHANGED);
+    argv[0][word_end] = MINIOS_LAB_FS_IMAGE_WORD_SEPARATOR;
+    argv[1][args_end] = MINIOS_LAB_FS_IMAGE_TITLE_SEPARATOR;
+    const auto title = image_text_matches(MINIOS_LAB_FS_IMAGE_ARGUMENTS, MINIOS_LAB_FS_IMAGE_TITLE);
+    argv[0][word_end] = 0;
+    argv[1][args_end] = 0;
+    argv[1][0] = initial;
+    *value = original;
+    return changed && title;
+}
+
+int32_t procmarker(char** argv) {
     rlimit inherited{};
     if (getrlimit(RLIMIT_CORE, &inherited) || memcmp(&inherited, &MINIOS_LAB_FS_CORE_EXEC_LIMIT, sizeof(inherited))) {
         constexpr auto MINIOS_LAB_FS_CORE_EXEC_ERROR = 33;
@@ -8778,6 +8890,10 @@ int32_t procmarker() {
     }
     if (memcmp(buffer, MINIOS_LAB_FS_PROC_ENV_MARKER, length) != 0) {
         return 7;
+    }
+    if (!image_marker_layout(argv)) {
+        constexpr auto MINIOS_LAB_FS_IMAGE_LAYOUT_ERROR = 34;
+        return MINIOS_LAB_FS_IMAGE_LAYOUT_ERROR;
     }
     char comm[64]{};
     size_t comm_length = 0;
@@ -46951,7 +47067,7 @@ int32_t run(int32_t argc, char** argv) {
         return cgroup_reclaim_helper_process(argc, argv);
     }
     if (argc >= 2 && !strcmp(argv[1], "procmarker")) {
-        return procmarker();
+        return procmarker(argv);
     }
     if (argc >= 2 && !strcmp(argv[1], "filecapschild")) {
         return filecaps_child(argc, argv);

@@ -1340,7 +1340,6 @@ Task* spawn_user_task(const char* name, mm::MmStruct* mm, vaddr_t entry_pc, vadd
             }
             task->process->dumpable.store(false);
         }
-        set_cmdline(*task->process, cmdline, cmdline_count);
         if (cmdline_count && cmdline) {
             if (cmdline[0]) {
                 strncpy(task->process->exe_path, cmdline[0], sizeof(task->process->exe_path) - 1);
@@ -1635,12 +1634,8 @@ i64 try_publish_child(Task* child, proc::userns::UserNamespace* new_user_ns, boo
                 process.tty_index = parent->tty_index;
                 process.tty_generation = parent->tty_generation;
                 memcpy(process.exe_path, parent->exe_path, sizeof(process.exe_path));
-                process.cmdline_len = parent->cmdline_len;
-                memcpy(process.cmdline, parent->cmdline, sizeof(process.cmdline));
                 process.oom_score_adj.store(parent->oom_score_adj.load());
                 process.oom_score_adj_min = parent->oom_score_adj_min;
-                process.environ_len = parent->environ_len;
-                memcpy(process.environ, parent->environ, sizeof(process.environ));
                 if (options.share_io) {
                     get_io_context(parent->io);
                     put_io_context(process.io);

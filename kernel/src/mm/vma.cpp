@@ -246,8 +246,6 @@ MmStruct* mm_create() {
         return nullptr;
     }
     mm->vmas.init();
-    mm->brk_start = MINIOS_MM_USER_HEAP_BASE;
-    mm->brk = MINIOS_MM_USER_HEAP_BASE;
     sync::IrqLockGuard registry(g_spaces_lock);
     g_spaces.push_back(&mm->registry_link);
     return mm.release();
@@ -353,8 +351,7 @@ MmStruct* mm_clone_cow(MmStruct* src, proc::Cgroup* placement) {
         dst->linux_abi = src->linux_abi;
         dst->mdwe_flags = src->inherited_mdwe_locked();
         dst->thp_disable_flags = src->thp_disable_flags;
-        dst->brk_start = src->brk_start;
-        dst->brk = src->brk;
+        dst->layout = src->layout;
         dst->rss_pages = src->rss_pages;
         dst->mappings = src->mappings;
         // clone_user_cow splits every THP it visits, including on partial
@@ -1652,23 +1649,24 @@ vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk) {
     }
     RetiredMappings retired;
     sync::IrqLockGuard guard(mm->lock);
-    if (new_brk < mm->brk_start || new_brk >= MINIOS_MM_VMA_MAP_END) {
-        return mm->brk;
+    auto& layout = mm->layout;
+    if (new_brk < layout.start_brk || new_brk >= MINIOS_MM_VMA_MAP_END) {
+        return layout.brk;
     }
-    const auto old_end = align_up_page(mm->brk);
+    const auto old_end = align_up_page(layout.brk);
     const auto new_end = align_up_page(new_brk);
     if (new_end > old_end) {
         VmArea heap{};
         heap.flags = MINIOS_MM_VMA_READ_MASK | MINIOS_MM_VMA_WRITE_MASK | MINIOS_MM_VMA_ANON_MASK;
         if (!insert_locked(mm, heap, old_end, new_end - old_end, MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_MM_VMA_MAP_END)) {
-            return mm->brk;
+            return layout.brk;
         }
     } else if (new_end < old_end) {
         if (!erase_locked(mm, new_end, old_end, retired)) {
-            return mm->brk;
+            return layout.brk;
         }
     }
-    mm->brk = new_brk;
+    layout.brk = new_brk;
     return new_brk;
 }
 

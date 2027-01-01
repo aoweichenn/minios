@@ -145,6 +145,22 @@ private:
     u64 words_[abi::MINIOS_ABI_EXEC_AUXV_WORDS]{};
 };
 
+// Byte boundaries of the main ELF image. Argument and environment ranges
+// point at contiguous NUL-terminated strings, not the argv/envp pointer table.
+struct ImageLayout {
+    vaddr_t start_code = 0;
+    vaddr_t end_code = 0;
+    vaddr_t start_data = 0;
+    vaddr_t end_data = 0;
+    vaddr_t start_brk = 0;
+    vaddr_t brk = 0;
+    vaddr_t start_stack = 0;
+    vaddr_t arg_start = 0;
+    vaddr_t arg_end = 0;
+    vaddr_t env_start = 0;
+    vaddr_t env_end = 0;
+};
+
 // Per-process address space descriptor (analogous to Linux `struct mm_struct`)
 struct MmStruct {
     // 多个非线程进程可通过 CLONE_VM 共享地址空间，最后一个引用释放页表。
@@ -180,8 +196,8 @@ struct MmStruct {
     [[nodiscard]] u64 inherited_mdwe_locked() const {
         return (this->mdwe_flags & MINIOS_MM_MDWE_NO_INHERIT_MASK) ? 0 : this->mdwe_flags;
     }
-    vaddr_t brk_start = 0;
-    vaddr_t brk = 0;
+    // Guarded by lock after publication.
+    ImageLayout layout{.start_brk = MINIOS_MM_USER_HEAP_BASE, .brk = MINIOS_MM_USER_HEAP_BASE};
 
     // Bitmask of CPUs that have loaded this MmStruct's satp (Linux mm_cpumask)
     arch::CpuSet<> cpu_mask;
@@ -305,6 +321,17 @@ bool mm_mprotect(MmStruct* mm, vaddr_t start, usize length, u32 new_prot, bool* 
 
 // Linux-style brk() heap grow/shrink (returns current/new brk address)
 vaddr_t mm_brk(MmStruct* mm, vaddr_t new_brk);
+
+enum class ImageText : u8 {
+    MINIOS_MM_IMAGE_COMMAND_LINE,
+    MINIOS_MM_IMAGE_ENVIRONMENT,
+    MINIOS_MM_IMAGE_CORE_ARGUMENTS,
+};
+// Caller holds an authorized mm reference. Copy at most capacity bytes
+// into kernel memory, stopping at the first inaccessible page. Holds the
+// mm lock and can restore swapped anonymous pages. No file I/O. Linear
+// in bytes copied plus one VMA lookup per page.
+[[nodiscard]] usize read_image_text(MmStruct& space, ImageText kind, char* out, usize capacity);
 
 bool mm_munmap(MmStruct* mm, vaddr_t start, usize length);
 // MADV_DONTNEED：要求范围被现有 VMA 完全覆盖；撤销页表映射并释放驻留页，VMA 保留。

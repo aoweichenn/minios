@@ -3270,39 +3270,6 @@ bool next_signal(Delivery& out, arch::trap::TrapFrame* frame) {
         return true;
     }
 }
-namespace {
-void set_argument_block(char* destination, usize capacity, u32& destination_len, const char* const* values,
-                        usize count) {
-    usize used = 0;
-    if (values) {
-        for (usize i = 0; i < count; ++i) {
-            const auto* const value = values[i];
-            if (!value) {
-                break;
-            }
-            const auto length = strlen(value);
-            if (used + length + 1 > capacity) {
-                break;
-            }
-            memcpy(destination + used, value, length);
-            used += length;
-            destination[used++] = '\0';
-        }
-    }
-    destination_len = static_cast<u32>(used);
-    if (used < capacity) {
-        destination[used] = '\0';
-    }
-}
-}  // namespace
-
-void set_cmdline(Process& process, const char* const* values, usize count) {
-    set_argument_block(process.cmdline, sizeof(process.cmdline), process.cmdline_len, values, count);
-}
-
-void set_environ(Process& process, const char* const* values, usize count) {
-    set_argument_block(process.environ, sizeof(process.environ), process.environ_len, values, count);
-}
 
 }  // namespace sched
 

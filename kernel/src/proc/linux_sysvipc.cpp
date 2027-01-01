@@ -44,7 +44,6 @@ constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_UNLOCK_COMMAND = 12;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_COMMAND = 13;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_INFO_COMMAND = 14;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_STAT_ANY_COMMAND = 15;
-constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCKED_MODE = 02000;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETPID_COMMAND = 11;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETVAL_COMMAND = 12;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_GETALL_COMMAND = 13;
@@ -55,7 +54,6 @@ constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SEM_SETALL_COMMAND = 17;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_IPC_64_FLAG = 0x100;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_RDONLY_FLAG = 010000;
 constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_RND_FLAG = 020000;
-constexpr i32 MINIOS_PROC_LINUX_SYSVIPC_SHM_DEST_MODE = 01000;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_MODE_MASK = 0777;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION = 4;
 constexpr u32 MINIOS_PROC_LINUX_SYSVIPC_WRITE_PERMISSION = 2;
@@ -307,16 +305,13 @@ i64 highest_shm_index_locked(const IpcNamespace& ns) {
 }
 
 void fill_shm_info(const IpcNamespace& ns, LinuxShmInfo& info) {
-    static_assert(MINIOS_PROC_IPC_SHM_MAX_PAGES <= sizeof(u64) * __CHAR_BIT__);
     for (const auto& segment : ns.shm_segments) {
         if (!segment.used) {
             continue;
         }
         ++info.used_ids;
         info.shm_tot += segment.mapping_bytes / mm::MINIOS_MM_PAGE_SIZE_BYTES;
-        if (segment.file && segment.file->inode) {
-            info.shm_rss += fs::shm_resident_pages(*segment.file->inode);
-        }
+        info.shm_rss += segment.resident_pages();
     }
 }
 
@@ -382,13 +377,6 @@ IpcShmSegment* free_shm_slot_locked(IpcNamespace& ns) {
     return nullptr;
 }
 
-usize shm_nattch(const IpcShmSegment& segment) {
-    if (!segment.file || !segment.file->inode) {
-        return 0;
-    }
-    return mm::mm_count_shared_mappings(segment.file->inode);
-}
-
 // 调用者不持 ns->lock。关闭在删除标记置位且最后一个映射解除后的段文件。
 void reap_removed_shm(IpcNamespace& ns) {
     fs::File* files[MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT]{};
@@ -402,7 +390,7 @@ void reap_removed_shm(IpcNamespace& ns) {
             if (!segment.file) {
                 continue;
             }
-            if (shm_nattch(segment) != 0) {
+            if (segment.attachment_count() != 0) {
                 continue;
             }
             files[count++] = segment.file;
@@ -433,8 +421,7 @@ void fill_shm_status(const IpcShmSegment& segment, usize attach_count, const Pid
     status.shm_perm.gid = segment.gid;
     status.shm_perm.cuid = segment.cuid;
     status.shm_perm.cgid = segment.cgid;
-    status.shm_perm.mode = segment.mode | (segment.removed ? MINIOS_PROC_LINUX_SYSVIPC_SHM_DEST_MODE : 0) |
-                           (segment.locked ? MINIOS_PROC_LINUX_SYSVIPC_SHM_LOCKED_MODE : 0);
+    status.shm_perm.mode = segment.status_mode();
     status.shm_segsz = segment.size;
     status.shm_atime = static_cast<i64>(segment.atime);
     status.shm_dtime = static_cast<i64>(segment.dtime);
@@ -1390,7 +1377,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (!any && !ipc_allowed_segment(*ns, *segment, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            fill_shm_status(*segment, shm_nattch(*segment), task.pid_ns, status);
+            fill_shm_status(*segment, segment->attachment_count(), task.pid_ns, status);
             result = static_cast<i64>(segment->id);
         }
         if (!buffer) {
@@ -1426,7 +1413,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             if (!ipc_allowed_segment(*ns, *segment, process, MINIOS_PROC_LINUX_SYSVIPC_READ_PERMISSION)) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EACCES_CODE;
             }
-            const auto attach_count = shm_nattch(*segment);
+            const auto attach_count = segment->attachment_count();
             if (segment->removed && attach_count == 0) {
                 return MINIOS_PROC_LINUX_SYSVIPC_EINVAL_CODE;
             }
@@ -1475,7 +1462,7 @@ i64 ipc_shmctl(sched::Task& task, i32 shmid, i32 command, vaddr_t buffer) {
             }
             segment->removed = true;
             segment->key = 0;
-            if (shm_nattch(*segment) == 0) {
+            if (segment->attachment_count() == 0) {
                 release_file = segment->file;
                 *segment = IpcShmSegment{};
             }

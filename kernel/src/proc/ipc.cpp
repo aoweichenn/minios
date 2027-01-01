@@ -1,9 +1,19 @@
 #include <fs/vfs.hpp>
 #include <lib/string.hpp>
+#include <mm/vma.hpp>
 #include <proc/ipc.hpp>
 #include <proc/userns.hpp>
 
 namespace proc {
+usize IpcShmSegment::attachment_count() const {
+    return this->file && this->file->inode ? mm::mm_count_shared_mappings(this->file->inode) : 0;
+}
+
+usize IpcShmSegment::resident_pages() const {
+    static_assert(MINIOS_PROC_IPC_SHM_MAX_PAGES <= sizeof(u64) * __CHAR_BIT__);
+    return this->file && this->file->inode ? fs::shm_resident_pages(*this->file->inode) : 0;
+}
+
 namespace ipc {
 namespace {
 lib::Atomic<u64> g_next_ipc_namespace_id{MINIOS_PROC_IPC_NAMESPACE_FIRST_ID};

@@ -91,6 +91,19 @@ struct IpcShmSegment {
     sched::JobId lpid{};
     bool locked = false;
     fs::File* file = nullptr;
+
+    // Borrow the segment under its IPC namespace lock. The status flags
+    // are shared by shmctl and procfs and do not change permission checks.
+    [[nodiscard]] u32 status_mode() const {
+        constexpr u32 MINIOS_PROC_IPC_SHM_DEST_MODE = 01000;
+        constexpr u32 MINIOS_PROC_IPC_SHM_LOCKED_MODE = 02000;
+        return this->mode | (this->removed ? MINIOS_PROC_IPC_SHM_DEST_MODE : 0) |
+               (this->locked ? MINIOS_PROC_IPC_SHM_LOCKED_MODE : 0);
+    }
+    // No allocation. Counts shared VMAs in the address space registry.
+    [[nodiscard]] usize attachment_count() const;
+    // No allocation or I/O. Scans the segment's bounded tmpfs offsets.
+    [[nodiscard]] usize resident_pages() const;
 };
 
 struct IpcNamespace {

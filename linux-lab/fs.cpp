@@ -23771,6 +23771,122 @@ bool ipc_undo_capacity() {
     return true;
 }
 
+constexpr char MINIOS_LAB_FS_IPC_PROC_MSG_PATH[] = "/proc/sysvipc/msg";
+constexpr char MINIOS_LAB_FS_IPC_PROC_SEM_PATH[] = "/proc/sysvipc/sem";
+constexpr char MINIOS_LAB_FS_IPC_PROC_SHM_PATH[] = "/proc/sysvipc/shm";
+constexpr auto MINIOS_LAB_FS_IPC_PROC_ID_COLUMN = 1;
+constexpr auto MINIOS_LAB_FS_IPC_PROC_SIZE_COLUMN = 3;
+constexpr auto MINIOS_LAB_FS_IPC_PROC_COUNT_COLUMN = 4;
+constexpr auto MINIOS_LAB_FS_IPC_PROC_MSG_COLUMNS = 14;
+constexpr auto MINIOS_LAB_FS_IPC_PROC_SEM_COLUMNS = 10;
+constexpr auto MINIOS_LAB_FS_IPC_PROC_SHM_COLUMNS = 16;
+
+// Fixtures use a private IPC namespace containing one object of each type.
+// Small reads exercise the stability of a row across file offsets.
+struct IpcProcRow {
+    decltype(UINT64_C(0)) fields[MINIOS_LAB_FS_IPC_PROC_SHM_COLUMNS]{};
+
+    bool read_from(decltype(STDIN_FILENO) fd, decltype(sizeof(0)) columns) {
+        constexpr auto MINIOS_LAB_FS_IPC_PROC_BUFFER_BYTES = 512;
+        constexpr auto MINIOS_LAB_FS_IPC_PROC_READ_BYTES = 17;
+        char text[MINIOS_LAB_FS_IPC_PROC_BUFFER_BYTES]{};
+        decltype(sizeof(text)) used = 0;
+        while (used + MINIOS_LAB_FS_IPC_PROC_READ_BYTES < sizeof(text)) {
+            const auto count = read(fd, text + used, MINIOS_LAB_FS_IPC_PROC_READ_BYTES);
+            if (count < 0) {
+                return false;
+            }
+            if (!count) {
+                break;
+            }
+            used += static_cast<decltype(used)>(count);
+        }
+        const auto* cursor = strchr(text, '\n');
+        if (!cursor || columns > MINIOS_LAB_FS_IPC_PROC_SHM_COLUMNS) {
+            return false;
+        }
+        ++cursor;
+        for (decltype(used) index = 0; index < columns; ++index) {
+            while (*cursor == ' ') {
+                ++cursor;
+            }
+            const auto* start = cursor;
+            while (*cursor >= '0' && *cursor <= '9') {
+                ++cursor;
+            }
+            if (!parse_u64_token(start, static_cast<decltype(used)>(cursor - start), this->fields[index])) {
+                return false;
+            }
+        }
+        return *cursor == '\n' && !cursor[1];
+    }
+
+    bool load(const char* path, decltype(sizeof(0)) columns) {
+        const auto fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        const auto ok = this->read_from(fd, columns);
+        close(fd);
+        return ok;
+    }
+};
+
+bool ipc_proc_tables(decltype(STDIN_FILENO) queue) {
+    constexpr char MINIOS_LAB_FS_IPC_PROC_DIR[] = "/proc/sysvipc";
+    constexpr const char* MINIOS_LAB_FS_IPC_PROC_NAMES[] = {"msg", "sem", "shm"};
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_MODE = 0600;
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_MEMBERS = 3;
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_ATTACH_COLUMN = 6;
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_RSS_COLUMN = 14;
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_PAGE_BYTES = 4096;
+    constexpr auto MINIOS_LAB_FS_IPC_PROC_SENDER_COLUMN = 5;
+    for (const auto* const name : MINIOS_LAB_FS_IPC_PROC_NAMES) {
+        if (!directory_has_entry(MINIOS_LAB_FS_IPC_PROC_DIR, name, DT_REG)) {
+            return false;
+        }
+    }
+    IpcProcRow row{};
+    if (!row.load(MINIOS_LAB_FS_IPC_PROC_MSG_PATH, MINIOS_LAB_FS_IPC_PROC_MSG_COLUMNS)) {
+        return false;
+    }
+    if (row.fields[MINIOS_LAB_FS_IPC_PROC_ID_COLUMN] != static_cast<decltype(UINT64_C(0))>(queue) ||
+        row.fields[MINIOS_LAB_FS_IPC_PROC_COUNT_COLUMN] != 1) {
+        return false;
+    }
+    if (row.fields[MINIOS_LAB_FS_IPC_PROC_SIZE_COLUMN] != strlen(MINIOS_LAB_FS_IPC_CHILD_TEXT) ||
+        row.fields[MINIOS_LAB_FS_IPC_PROC_SENDER_COLUMN] != static_cast<decltype(UINT64_C(0))>(getpid())) {
+        return false;
+    }
+    const auto set = semget(IPC_PRIVATE, MINIOS_LAB_FS_IPC_PROC_MEMBERS, IPC_CREAT | MINIOS_LAB_FS_IPC_PROC_MODE);
+    if (set < 0) {
+        return false;
+    }
+    const auto sem_ok = row.load(MINIOS_LAB_FS_IPC_PROC_SEM_PATH, MINIOS_LAB_FS_IPC_PROC_SEM_COLUMNS) &&
+                        row.fields[MINIOS_LAB_FS_IPC_PROC_SIZE_COLUMN] == MINIOS_LAB_FS_IPC_PROC_MEMBERS;
+    if (semctl(set, 0, IPC_RMID) || !sem_ok) {
+        return false;
+    }
+    const auto segment = shmget(IPC_PRIVATE, 1, IPC_CREAT | MINIOS_LAB_FS_IPC_PROC_MODE);
+    if (segment < 0) {
+        return false;
+    }
+    auto* const address = shmat(segment, nullptr, 0);
+    if (address == reinterpret_cast<void*>(-1)) {
+        (void)shmctl(segment, IPC_RMID, nullptr);
+        return false;
+    }
+    *static_cast<volatile uint_least8_t*>(address) = 1;
+    const auto listed = row.load(MINIOS_LAB_FS_IPC_PROC_SHM_PATH, MINIOS_LAB_FS_IPC_PROC_SHM_COLUMNS);
+    const auto attached = row.fields[MINIOS_LAB_FS_IPC_PROC_ATTACH_COLUMN] == 1;
+    const auto resident = row.fields[MINIOS_LAB_FS_IPC_PROC_RSS_COLUMN] == MINIOS_LAB_FS_IPC_PROC_PAGE_BYTES;
+    const auto detached = shmdt(address) == 0;
+    const auto removed = shmctl(segment, IPC_RMID, nullptr) == 0;
+    const auto valid = listed && attached;
+    const auto released = detached && removed;
+    return (valid && resident) && released;
+}
+
 int32_t ipc_namespace_child() {
     if (!directory_has_entry("/proc/self/ns", "ipc")) {
         return 1;
@@ -23854,6 +23970,10 @@ int32_t ipc_namespace_child() {
     if (status.msg_qnum != 1 || status.msg_cbytes != child_length) {
         return 20;
     }
+    if (!ipc_proc_tables(queue)) {
+        constexpr auto MINIOS_LAB_FS_IPC_PROC_TABLE_ERROR = 55;
+        return MINIOS_LAB_FS_IPC_PROC_TABLE_ERROR;
+    }
     const auto grandchild = fork();
     if (grandchild < 0) {
         return 21;
@@ -23874,8 +23994,21 @@ int32_t ipc_namespace_child() {
     if (status.msg_qnum != 0 || status.msg_cbytes != 0) {
         return 25;
     }
+    const auto old_view = open(MINIOS_LAB_FS_IPC_PROC_MSG_PATH, O_RDONLY);
+    if (old_view < 0) {
+        constexpr auto MINIOS_LAB_FS_IPC_PROC_OPEN_ERROR = 56;
+        return MINIOS_LAB_FS_IPC_PROC_OPEN_ERROR;
+    }
     if (syscall(SYS_setns, root_fd, MINIOS_LAB_FS_USERNS_NEWIPC_FLAG) != 0) {
+        close(old_view);
         return 26;
+    }
+    IpcProcRow pinned{};
+    const auto read_old = pinned.read_from(old_view, MINIOS_LAB_FS_IPC_PROC_MSG_COLUMNS);
+    close(old_view);
+    if (!read_old || pinned.fields[MINIOS_LAB_FS_IPC_PROC_COUNT_COLUMN]) {
+        constexpr auto MINIOS_LAB_FS_IPC_PROC_PIN_ERROR = 57;
+        return MINIOS_LAB_FS_IPC_PROC_PIN_ERROR;
     }
     char restored_ns[64]{};
     if (!readlink_text("/proc/self/ns/ipc", restored_ns, sizeof(restored_ns))) {

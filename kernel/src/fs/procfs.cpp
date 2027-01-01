@@ -108,6 +108,10 @@ enum class ProcEntryKind : u8 {
     MINIOS_FS_PROCFS_IPV4_FORWARD_KIND = 77,
     MINIOS_FS_PROCFS_IPV6_FORWARD_KIND = 78,
     MINIOS_FS_PROCFS_IPV6_MC_FORWARD_KIND = 79,
+    MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND = 80,
+    MINIOS_FS_PROCFS_SYSVIPC_MSG_KIND = 81,
+    MINIOS_FS_PROCFS_SYSVIPC_SEM_KIND = 82,
+    MINIOS_FS_PROCFS_SYSVIPC_SHM_KIND = 83,
 };
 
 constexpr u64 MINIOS_FS_PROCFS_SYS_VM_INO = 126;
@@ -127,7 +131,9 @@ constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
 constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr u64 MINIOS_FS_PROCFS_PAGE_KIB = mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr usize MINIOS_FS_PROCFS_PID_INLINE_COUNT = 64;
-constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
+constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 14;
+constexpr u64 MINIOS_FS_PROCFS_SYSVIPC_DIR_INO = 140;
+constexpr char MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME[] = "sysvipc";
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
 constexpr u32 MINIOS_FS_PROCFS_KEY_PID_SHIFT = 28;
@@ -1189,6 +1195,17 @@ usize render_snapshot(ProcEntryKind kind, char* tmp, u32 pid = 0, u32 aux = 0) {
     return total < MINIOS_FS_PROCFS_BUFFER_BYTES ? total : MINIOS_FS_PROCFS_BUFFER_BYTES - 1;
 }
 
+isize read_snapshot_locked(File& file, const Snapshot& snapshot, void* buf, usize len) {
+    if (file.offset >= snapshot.size) {
+        return 0;
+    }
+    const auto available = snapshot.size - file.offset;
+    const auto count = len < available ? len : available;
+    memcpy(buf, snapshot.bytes + file.offset, count);
+    file.offset += count;
+    return static_cast<isize>(count);
+}
+
 isize proc_read(File* file, void* buf, usize len) {
     if (!file || !file->inode) {
         return -1;
@@ -1206,14 +1223,7 @@ isize proc_read(File* file, void* buf, usize len) {
         const auto kind = proc_key_kind(file->inode);
         snapshot->size = render_snapshot(kind, snapshot->bytes, proc_key_pid(file->inode), proc_key_aux(file->inode));
     }
-    if (file->offset >= snapshot->size) {
-        return 0;
-    }
-    const auto available = snapshot->size - file->offset;
-    const auto count = len < available ? len : available;
-    memcpy(buf, snapshot->bytes + file->offset, count);
-    file->offset += count;
-    return static_cast<isize>(count);
+    return read_snapshot_locked(*file, *snapshot, buf, len);
 }
 
 void proc_close(File* file) {
@@ -2342,6 +2352,195 @@ const InodeOps MINIOS_FS_PROCFS_SYS_FS_VERITY_INODE_OPS = {
     .readdir = proc_sys_fs_verity_readdir,
 };
 
+// Namespace references belong to the open description, not to the dentry.
+// Reads at offset zero refresh the rows, including after setns or fork.
+struct SysvipcView {
+    lib::ScopedOwner<proc::IpcNamespace, proc::ipc::put> ipc;
+    lib::ScopedOwner<proc::PidNamespace, proc::container::put_pid_ns> pid;
+    lib::ScopedOwner<proc::userns::UserNamespace, proc::userns::put> user;
+    Snapshot snapshot{};
+
+    explicit SysvipcView(const sched::Task& task)
+            : ipc(task.ipc_ns ? task.ipc_ns : proc::ipc::root()),
+              pid(task.pid_ns),
+              user(task.process ? task.process->user_ns : nullptr) {
+        proc::ipc::get(this->ipc.get());
+        proc::container::get_pid_ns(this->pid.get());
+        proc::userns::get(this->user.get());
+    }
+
+    [[nodiscard]] u32 uid(u32 id) const {
+        return proc::userns::from_kernel_or_overflow(this->user.get(), id,
+                                                     proc::userns::MapKind::MINIOS_PROC_USERNS_UID_MAP_KIND);
+    }
+    [[nodiscard]] u32 gid(u32 id) const {
+        return proc::userns::from_kernel_or_overflow(this->user.get(), id,
+                                                     proc::userns::MapKind::MINIOS_PROC_USERNS_GID_MAP_KIND);
+    }
+
+    template<usize Size>
+    void header(const char (&text)[Size]) {
+        static_assert(Size <= MINIOS_FS_PROCFS_BUFFER_BYTES);
+        memcpy(this->snapshot.bytes, text, Size);
+        this->snapshot.size = Size - 1;
+    }
+
+    template<typename... Args>
+    void append(const char* format, Args... args) {
+        auto& text = this->snapshot;
+        text.size += lib::ksnprintf(text.bytes + text.size, sizeof(text.bytes) - text.size, format, args...);
+    }
+
+    void messages_locked() {
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_MSG_HEADER[] =
+            "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  cgid"
+            "      stime      rtime      ctime\n";
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_MSG_FORMAT[] =
+            "%10d %10u  %4o  %10lu %10lu %5u %5u %5u %5u %5u %5u %10lu %10lu %10lu\n";
+        this->header(MINIOS_FS_PROCFS_SYSVIPC_MSG_HEADER);
+        for (const auto& queue : this->ipc->queues) {
+            if (queue.used) {
+                this->append(MINIOS_FS_PROCFS_SYSVIPC_MSG_FORMAT, queue.key, queue.id, queue.mode, queue.cbytes,
+                             queue.count, queue.lspid.visible(this->pid.get()), queue.lrpid.visible(this->pid.get()),
+                             this->uid(queue.uid), this->gid(queue.gid), this->uid(queue.cuid), this->gid(queue.cgid),
+                             queue.stime, queue.rtime, queue.ctime);
+            }
+        }
+    }
+
+    void semaphores_locked() {
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_SEM_HEADER[] =
+            "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n";
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_SEM_FORMAT[] = "%10d %10u  %4o %10u %5u %5u %5u %5u %10lu %10lu\n";
+        this->header(MINIOS_FS_PROCFS_SYSVIPC_SEM_HEADER);
+        for (const auto& set : this->ipc->sem_sets) {
+            if (set.used) {
+                this->append(MINIOS_FS_PROCFS_SYSVIPC_SEM_FORMAT, set.key, set.id, set.mode, set.nsems,
+                             this->uid(set.uid), this->gid(set.gid), this->uid(set.cuid), this->gid(set.cgid),
+                             set.otime, set.ctime);
+            }
+        }
+    }
+
+    void segments_locked() {
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_SHM_HEADER[] =
+            "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid"
+            "      atime      dtime      ctime                   rss                  swap\n";
+        constexpr char MINIOS_FS_PROCFS_SYSVIPC_SHM_FORMAT[] =
+            "%10d %10u  %4o %21lu %5u %5u  %5lu %5u %5u %5u %5u %10lu %10lu %10lu %21lu %21lu\n";
+        constexpr u64 MINIOS_FS_PROCFS_SYSVIPC_SWAP_BYTES = 0;
+        this->header(MINIOS_FS_PROCFS_SYSVIPC_SHM_HEADER);
+        for (const auto& segment : this->ipc->shm_segments) {
+            if (!segment.used) {
+                continue;
+            }
+            const auto attached = segment.attachment_count();
+            if (segment.removed && !attached) {
+                continue;
+            }
+            this->append(MINIOS_FS_PROCFS_SYSVIPC_SHM_FORMAT, segment.key, segment.id, segment.status_mode(),
+                         segment.size, segment.cpid.visible(this->pid.get()), segment.lpid.visible(this->pid.get()),
+                         attached, this->uid(segment.uid), this->gid(segment.gid), this->uid(segment.cuid),
+                         this->gid(segment.cgid), segment.atime, segment.dtime, segment.ctime,
+                         segment.resident_pages() * mm::MINIOS_MM_PAGE_SIZE_BYTES, MINIOS_FS_PROCFS_SYSVIPC_SWAP_BYTES);
+        }
+    }
+};
+
+// The longest table has 16 columns. Allow a full-width RV64 decimal value,
+// padding and separators for each column, and one extra row for the header.
+constexpr usize MINIOS_FS_PROCFS_SYSVIPC_LINE_BYTES = 384;
+constexpr usize MINIOS_FS_PROCFS_SYSVIPC_ROW_LIMIT =
+    (MINIOS_FS_PROCFS_BUFFER_BYTES - 1) / MINIOS_FS_PROCFS_SYSVIPC_LINE_BYTES - 1;
+static_assert(proc::MINIOS_PROC_IPC_MSG_QUEUE_LIMIT <= MINIOS_FS_PROCFS_SYSVIPC_ROW_LIMIT);
+static_assert(proc::MINIOS_PROC_IPC_SEM_SET_LIMIT <= MINIOS_FS_PROCFS_SYSVIPC_ROW_LIMIT);
+static_assert(proc::MINIOS_PROC_IPC_SHM_SEGMENT_LIMIT <= MINIOS_FS_PROCFS_SYSVIPC_ROW_LIMIT);
+
+i64 sysvipc_open(File* file) {
+    const auto* const task = sched::current();
+    if (!task) {
+        return static_cast<i64>(FileError::MINIOS_FS_ERROR_MISSING_CODE);
+    }
+    file->priv = new SysvipcView(*task);
+    return file->priv ? 0 : static_cast<i64>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
+}
+
+isize sysvipc_read(File* file, void* buffer, usize length) {
+    using enum ProcEntryKind;
+    sync::IrqLockGuard io(file->inode->io_lock);
+    auto& view = *static_cast<SysvipcView*>(file->priv);
+    if (!file->offset || !view.snapshot.size) {
+        const auto kind = proc_key_kind(file->inode);
+        sync::IrqLockGuard guard(view.ipc->lock);
+        if (kind == MINIOS_FS_PROCFS_SYSVIPC_MSG_KIND) {
+            view.messages_locked();
+        } else if (kind == MINIOS_FS_PROCFS_SYSVIPC_SEM_KIND) {
+            view.semaphores_locked();
+        } else {
+            view.segments_locked();
+        }
+    }
+    return read_snapshot_locked(*file, view.snapshot, buffer, length);
+}
+
+const FileOps MINIOS_FS_PROCFS_SYSVIPC_FILE_OPS = {
+    .read = sysvipc_read,
+    .close = [](File* file) { delete static_cast<SysvipcView*>(file->priv); },
+    .open = sysvipc_open,
+};
+
+struct SysvipcEntry {
+    const char* name;
+    ProcEntryKind kind;
+    u64 ino;
+};
+constexpr SysvipcEntry MINIOS_FS_PROCFS_SYSVIPC_ENTRIES[] = {
+    {"msg", ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_MSG_KIND, 141},
+    {"sem", ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_SEM_KIND, 142},
+    {"shm", ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_SHM_KIND, 143},
+};
+
+LookupResult sysvipc_lookup(Inode* dir, const char* name, Inode* cached) {
+    constexpr u32 MINIOS_FS_PROCFS_SYSVIPC_READ_MODE = 0444;
+    for (const auto& entry : MINIOS_FS_PROCFS_SYSVIPC_ENTRIES) {
+        if (strcmp(name, entry.name)) {
+            continue;
+        }
+        if (cached) {
+            return {cached};
+        }
+        auto* const inode = make_proc_file(dir->sb, entry.ino, entry.kind);
+        if (!inode) {
+            return {.failed = true, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
+        }
+        inode->mode = MINIOS_FS_PROCFS_SYSVIPC_READ_MODE;
+        inode->fops = &MINIOS_FS_PROCFS_SYSVIPC_FILE_OPS;
+        return {inode};
+    }
+    return {};
+}
+
+isize sysvipc_readdir(Inode*, DirEntryInfo* out, usize limit, usize skip) {
+    usize written = 0;
+    for (const auto& entry : MINIOS_FS_PROCFS_SYSVIPC_ENTRIES) {
+        if (written == limit) {
+            break;
+        }
+        if (skip) {
+            --skip;
+            continue;
+        }
+        auto& item = out[written++];
+        item = {};
+        memcpy(item.name, entry.name, strlen(entry.name) + 1);
+        item.ino = entry.ino;
+        item.type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+    }
+    return static_cast<isize>(written);
+}
+
+const InodeOps MINIOS_FS_PROCFS_SYSVIPC_DIR_OPS = {.lookup = sysvipc_lookup, .readdir = sysvipc_readdir};
+
 LookupResult proc_net_lookup(Inode*, const char* name, Inode*) {
     if (strcmp(name, "xfrm_state") == 0) {
         return {g_proc_xfrm_state};
@@ -2474,7 +2673,16 @@ const InodeOps MINIOS_FS_PROCFS_SYS_KERNEL_INODE_OPS = {
     .readdir = proc_sys_kernel_readdir,
 };
 
-LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
+LookupResult proc_lookup(Inode* dir, const char* name, Inode* cached) {
+    if (!strcmp(name, MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME)) {
+        if (cached) {
+            return {cached};
+        }
+        auto* const inode =
+            make_proc_dir(dir->sb, MINIOS_FS_PROCFS_SYSVIPC_DIR_INO, ProcEntryKind::MINIOS_FS_PROCFS_SYSVIPC_DIR_KIND,
+                          &MINIOS_FS_PROCFS_SYSVIPC_DIR_OPS, 0);
+        return {.inode = inode, .failed = !inode, .error = FileError::MINIOS_FS_ERROR_MEMORY_CODE};
+    }
     if (strcmp(name, "meminfo") == 0) {
         return {g_proc_meminfo};
     }
@@ -3227,9 +3435,9 @@ const InodeOps MINIOS_FS_PROCFS_NS_CGROUP_INODE_OPS = {
 isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
         "meminfo",     "stat",  "mounts",        "vmstat", "cgroups", "uptime", "version",
-        "filesystems", "locks", "seccomp_audit", "sys",    "net",     "self"};
+        "filesystems", "locks", "seccomp_audit", "sys",    "net",     "self",   MINIOS_FS_PROCFS_SYSVIPC_DIR_NAME};
     constexpr u64 MINIOS_FS_PROCFS_STATIC_INO_BASE = 100;
-    constexpr usize MINIOS_FS_PROCFS_STATIC_DIR_COUNT = 3;
+    constexpr usize MINIOS_FS_PROCFS_STATIC_DIR_COUNT = 4;
     constexpr auto MINIOS_FS_PROCFS_FIRST_STATIC_DIR =
         MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT - MINIOS_FS_PROCFS_STATIC_DIR_COUNT;
     usize written = 0;
@@ -3237,7 +3445,8 @@ isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
         auto& item = out[written];
         memset(&item, 0, sizeof(item));
         memcpy(item.name, names[skip], strlen(names[skip]) + 1);
-        item.ino = MINIOS_FS_PROCFS_STATIC_INO_BASE + skip;
+        item.ino = skip + 1 == MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT ? MINIOS_FS_PROCFS_SYSVIPC_DIR_INO
+                                                                   : MINIOS_FS_PROCFS_STATIC_INO_BASE + skip;
         item.type = skip >= MINIOS_FS_PROCFS_FIRST_STATIC_DIR ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE
                                                               : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
         ++written;

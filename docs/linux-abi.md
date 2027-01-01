@@ -71,6 +71,10 @@ make -s -j6 test-linux
 
 管道用例见 [pipe.cpp](../linux-lab/pipe.cpp)。[实验记录](pipeline-results.md)列出输入、命令、错误路径和实测耗时。程序在测试镜像中安装，正常课程启动不要求额外的 Linux 软件包。
 
+### `/proc/sysvipc`（待验证）
+
+`msg`、`sem` 和 `shm` 为只读文本表，依次列出消息队列、信号量集和共享内存段，使用 Linux RV64 的列顺序及八进制权限。`shm` 的 `size` 保留申请字节数，`rss`、`swap` 使用字节；`SHM_INFO` 以页为单位。打开后再调用 `setns` 不会改变该描述符的视图，重新打开则使用当前命名空间。
+
 ### `SEM_INFO` 与 `SHM_INFO`（待验证）
 
 `SEM_INFO` 用 `semusz` 返回已用集合数，`semaem` 返回其成员总数，`semmap` 保持系统容量。`SHM_INFO` 的 `shm_tot` 是按页向上取整的段容量，`shm_rss` 是其中已有缓存或后备的页数。仅创建或附加不会填满整个段。空命名空间的状态查询返回 0。

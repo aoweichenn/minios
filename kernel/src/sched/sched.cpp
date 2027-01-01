@@ -2393,4 +2393,29 @@ void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx) {
     }
 }
 
+void for_each_group_member(u32 tid, void (*fn)(Task*, void*), void* context) {
+    if (!tid || !fn) {
+        return;
+    }
+    const auto* const viewer = current();
+    const auto* const ns = viewer ? viewer->pid_ns : nullptr;
+    sync::IrqLockGuard registry(g_all_tasks_lock);
+    for (auto* node = g_all_tasks.next; node != &g_all_tasks; node = node->next) {
+        auto* const task = lib::container_of(node, &Task::all_link);
+        if (proc::container::pid_in_namespace(*task, ns) != tid) {
+            continue;
+        }
+        auto& leader = task->group_leader();
+        fn(&leader, context);
+        if (!leader.process) {
+            return;
+        }
+        auto& members = leader.process->members;
+        for (auto* link = members.next; link != &members; link = link->next) {
+            fn(lib::container_of(link, &Task::member_link), context);
+        }
+        return;
+    }
+}
+
 }  // namespace sched

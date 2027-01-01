@@ -180,5 +180,10 @@ u64 total_tasks();
 u64 total_switches();
 void dump_ps();
 void for_each_task(void (*fn)(Task* task, void* ctx), void* ctx);
+// Visit the leader and workers of a TID visible to the current caller.
+// No callbacks for an absent TID. Borrowed pointers are valid only in the
+// callback, with the registry locked; no blocking, allocation or re-entry.
+// O(tasks + group size) excluding callback work.
+void for_each_group_member(u32 tid, void (*fn)(Task*, void*), void* context);
 
 }  // namespace sched

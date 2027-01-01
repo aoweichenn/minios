@@ -11,6 +11,7 @@
 #include <fs/page_cache.hpp>
 #include <fs/verity.hpp>
 #include <fs/vfs.hpp>
+#include <lib/atomic.hpp>
 #include <lib/kprintf.hpp>
 #include <lib/owner.hpp>
 #include <lib/panic.hpp>
@@ -556,6 +557,52 @@ void append_worker(void* arg) {
         const auto saved = copy_to_path(source.get(), MINIOS_TEST_APPEND_TARGET_PATH, true);
         KASSERT(saved == MINIOS_ABI_FILE_PUBLISH_COMPLETE, "concurrent append");
         sched::yield();
+    }
+}
+
+struct ProcDirectoryGate {
+    sched::WaitQueueHead waiters;
+    lib::Atomic<bool> done{false};
+};
+
+void proc_directory_worker(void* context) {
+    auto& gate = *static_cast<ProcDirectoryGate*>(context);
+    sched::sleep_until(gate.waiters, [&] { return gate.done.load(); });
+}
+
+void test_proc_pid_directory() {
+    constexpr usize MINIOS_TEST_PROC_DIRECTORY_WORKERS = 65;
+    constexpr char MINIOS_TEST_PROC_DIRECTORY_PATH[] = "/proc";
+    constexpr char MINIOS_TEST_PROC_DIRECTORY_THREAD[] = "proc-list";
+    constexpr char MINIOS_TEST_PROC_DIRECTORY_WAIT[] = "proc-list-wait";
+    constexpr char MINIOS_TEST_PROC_DIRECTORY_FORMAT[] = "%u";
+    constexpr usize MINIOS_TEST_PROC_DIRECTORY_NAME_BYTES = 16;
+    ProcDirectoryGate gate{};
+    gate.waiters.init(MINIOS_TEST_PROC_DIRECTORY_WAIT);
+    u32 pids[MINIOS_TEST_PROC_DIRECTORY_WORKERS]{};
+    for (auto& pid : pids) {
+        auto* const worker = sched::kthread_create(MINIOS_TEST_PROC_DIRECTORY_THREAD, proc_directory_worker, &gate);
+        KASSERT(worker, "create proc directory worker");
+        pid = worker->pid;
+    }
+    TestFile directory(open(MINIOS_TEST_PROC_DIRECTORY_PATH, MINIOS_FS_OPEN_DIRECTORY_MASK));
+    KASSERT(directory, "open proc directory");
+    const auto snapshot = snapshot_directory(*directory);
+    KASSERT(snapshot == FileError::MINIOS_FS_ERROR_NONE_CODE, "snapshot proc directory");
+    usize matched = 0;
+    for (usize i = 0; i < directory->directory.count && matched < MINIOS_TEST_PROC_DIRECTORY_WORKERS; ++i) {
+        char expected[MINIOS_TEST_PROC_DIRECTORY_NAME_BYTES]{};
+        (void)lib::ksnprintf(expected, sizeof(expected), MINIOS_TEST_PROC_DIRECTORY_FORMAT, pids[matched]);
+        if (!strcmp(directory->directory.entries[i].name, expected)) {
+            ++matched;
+        }
+    }
+    KASSERT(matched == MINIOS_TEST_PROC_DIRECTORY_WORKERS, "proc directory lost or reordered visible PIDs");
+    gate.done.store(true);
+    gate.waiters.wake_all();
+    for (const auto pid : pids) {
+        const auto status = sched::wait_pid(pid);
+        KASSERT(!status, "reap proc directory worker");
     }
 }
 
@@ -2130,6 +2177,7 @@ void check_filesystems() {
     test_unlink_directory_rules();
     test_tmpfs_reclaim();
     test_minifs_lifecycle();
+    test_proc_pid_directory();
     // --- Test 1: tmpfs + hard links + negative dentry ---
     File* f =
         open("/tmp/hello.txt", MINIOS_FS_OPEN_RDWR_MODE | MINIOS_FS_OPEN_CREATE_MASK | MINIOS_FS_OPEN_TRUNCATE_MASK);

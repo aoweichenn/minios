@@ -126,8 +126,7 @@ constexpr usize MINIOS_FS_PROCFS_BUFFER_BYTES = 4096;
 constexpr u64 MINIOS_FS_PROCFS_KIB_BYTES = 1024;
 constexpr u64 MINIOS_FS_PROCFS_HUGETLB_KIB = mm::sv39::MINIOS_MM_SV39_MEGAPAGE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
 constexpr u64 MINIOS_FS_PROCFS_PAGE_KIB = mm::MINIOS_MM_PAGE_SIZE_BYTES / MINIOS_FS_PROCFS_KIB_BYTES;
-constexpr usize MINIOS_FS_PROCFS_PID_ENTRY_LIMIT = 64;
-constexpr usize MINIOS_FS_PROCFS_TID_ENTRY_LIMIT = 128;
+constexpr usize MINIOS_FS_PROCFS_PID_INLINE_COUNT = 64;
 constexpr usize MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT = 13;
 constexpr usize MINIOS_FS_PROCFS_LOCK_ENTRY_LIMIT = 64;
 constexpr u32 MINIOS_FS_PROCFS_KEY_KIND_SHIFT = 56;
@@ -2527,31 +2526,6 @@ LookupResult proc_lookup(Inode* dir, const char* name, Inode*) {
     return {inode};
 }
 
-struct ProcPidList {
-    u32 pids[MINIOS_FS_PROCFS_PID_ENTRY_LIMIT]{};
-    usize count = 0;
-    const proc::PidNamespace* pid_ns = nullptr;
-};
-
-void collect_proc_pid(sched::Task* task, void* raw) {
-    auto& list = *static_cast<ProcPidList*>(raw);
-    if (!task) {
-        return;
-    }
-    const auto pid = proc::container::pid_in_namespace(*task, list.pid_ns);
-    if (!pid) {
-        return;
-    }
-    for (usize i = 0; i < list.count; ++i) {
-        if (list.pids[i] == pid) {
-            return;
-        }
-    }
-    if (list.count < MINIOS_FS_PROCFS_PID_ENTRY_LIMIT) {
-        list.pids[list.count++] = pid;
-    }
-}
-
 usize format_pid_name(char* out, u32 pid) {
     char digits[16]{};
     usize count = 0;
@@ -2923,89 +2897,151 @@ const InodeOps MINIOS_FS_PROCFS_FDINFO_DIR_INODE_OPS = {
     .readdir = proc_fd_readdir,
 };
 
+u32 task_directory_owner(const Inode* dir) {
+    const auto pid = proc_key_pid(dir);
+    const auto* const viewer = sched::current();
+    return !pid && viewer ? viewer->visible_pid() : pid;
+}
+
+struct GroupMembership {
+    const proc::PidNamespace* pid_ns;
+    u32 tid;
+    bool present = false;
+};
+
+void match_group_member(sched::Task* task, void* raw) {
+    auto& query = *static_cast<GroupMembership*>(raw);
+    if (proc::container::pid_in_namespace(*task, query.pid_ns) == query.tid) {
+        query.present = true;
+    }
+}
+
 LookupResult proc_task_lookup(Inode* dir, const char* name, Inode*) {
     u32 tid = 0;
     if (!parse_pid(name, tid) || !tid) {
         return {};
     }
-    auto* const owner = resolve_visible_task(proc_key_pid(dir));
-    if (!owner || !owner->process) {
-        return {};
-    }
-    auto* const target = resolve_visible_task(tid);
-    if (!target || !target->process) {
-        return {};
-    }
-    if (target->process != owner->process) {
+    const auto* const viewer = sched::current();
+    GroupMembership query{viewer ? viewer->pid_ns : nullptr, tid};
+    sched::for_each_group_member(task_directory_owner(dir), match_group_member, &query);
+    if (!query.present) {
         return {};
     }
     return {make_proc_pid_dir(dir->sb, g_proc_next_ino.fetch_add(1), tid)};
 }
 
-struct ProcTaskList {
-    u32 tids[MINIOS_FS_PROCFS_TID_ENTRY_LIMIT]{};
+struct VisibleIds {
+    const proc::PidNamespace* pid_ns;
+    u32 group_member;
+    u32* ids;
+    usize capacity;
     usize count = 0;
-    const proc::PidNamespace* pid_ns = nullptr;
-    const sched::Process* process = nullptr;
 };
 
-void collect_proc_task(sched::Task* task, void* raw) {
-    auto& list = *static_cast<ProcTaskList*>(raw);
-    if (!task || !task->process) {
-        return;
-    }
-    if (task->process != list.process) {
-        return;
-    }
-    if (task->reap_ready) {
+void collect_visible_id(sched::Task* task, void* raw) {
+    auto& list = *static_cast<VisibleIds*>(raw);
+    if (!list.group_member && task->leader) {
         return;
     }
     const auto tid = proc::container::pid_in_namespace(*task, list.pid_ns);
     if (!tid) {
         return;
     }
-    if (list.count >= MINIOS_FS_PROCFS_TID_ENTRY_LIMIT) {
-        return;
+    if (list.count < list.capacity) {
+        list.ids[list.count] = tid;
     }
-    list.tids[list.count++] = tid;
+    ++list.count;
 }
 
-isize proc_task_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+void collect_visible_ids(VisibleIds& list) {
+    list.count = 0;
+    if (list.group_member) {
+        sched::for_each_group_member(list.group_member, collect_visible_id, &list);
+    } else {
+        sched::for_each_task(collect_visible_id, &list);
+    }
+}
+
+// PID allocation order can differ from numeric order after clone3 set_tid
+// and a worker exec. Sort only the detached ID array, outside the registry.
+constexpr usize MINIOS_FS_PROCFS_ID_HEAP_ARITY = 2;
+void sift_ids(u32* ids, usize root, usize count) {
+    while (root < count / MINIOS_FS_PROCFS_ID_HEAP_ARITY) {
+        auto child = root * MINIOS_FS_PROCFS_ID_HEAP_ARITY + 1;
+        if (child + 1 < count && ids[child] < ids[child + 1]) {
+            ++child;
+        }
+        if (ids[root] >= ids[child]) {
+            return;
+        }
+        const auto saved = ids[root];
+        ids[root] = ids[child];
+        ids[child] = saved;
+        root = child;
+    }
+}
+
+void sort_visible_ids(u32* ids, usize count) {
+    for (auto index = count / MINIOS_FS_PROCFS_ID_HEAP_ARITY; index; --index) {
+        sift_ids(ids, index - 1, count);
+    }
+    while (count > 1) {
+        --count;
+        const auto saved = ids[count];
+        ids[count] = ids[0];
+        ids[0] = saved;
+        sift_ids(ids, 0, count);
+    }
+}
+
+void free_visible_ids(u32* ids) {
+    delete[] ids;
+}
+
+isize visible_id_entries(u32 group_member, DirEntryInfo* out, usize max_entries, usize skip) {
+    constexpr u64 MINIOS_FS_PROCFS_PID_INO_BASE = 1000;
+    constexpr u64 MINIOS_FS_PROCFS_TID_INO_BASE = 7000;
+    constexpr usize MINIOS_FS_PROCFS_PID_GROW_FACTOR = 2;
     if (!max_entries) {
         return 0;
     }
-    auto* const owner = resolve_visible_task(proc_key_pid(dir));
-    if (!owner || !owner->process) {
-        return 0;
-    }
     const auto* const viewer = sched::current();
-    ProcTaskList tasks{};
-    tasks.pid_ns = viewer ? viewer->pid_ns : nullptr;
-    tasks.process = owner->process;
-    sched::for_each_task(collect_proc_task, &tasks);
-    for (usize i = 1; i < tasks.count; ++i) {
-        const auto value = tasks.tids[i];
-        usize j = i;
-        while (j > 0 && tasks.tids[j - 1] > value) {
-            tasks.tids[j] = tasks.tids[j - 1];
-            --j;
+    u32 local[MINIOS_FS_PROCFS_PID_INLINE_COUNT]{};
+    VisibleIds tasks{viewer ? viewer->pid_ns : nullptr, group_member, local, MINIOS_FS_PROCFS_PID_INLINE_COUNT};
+    collect_visible_ids(tasks);
+    lib::ScopedOwner<u32, free_visible_ids> grown(nullptr);
+    if (tasks.count > tasks.capacity) {
+        tasks.capacity = tasks.count * MINIOS_FS_PROCFS_PID_GROW_FACTOR;
+        grown.reset(new u32[tasks.capacity]);
+        if (!grown) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE);
         }
-        tasks.tids[j] = value;
+        tasks.ids = grown.get();
+        collect_visible_ids(tasks);
+        if (tasks.count > tasks.capacity) {
+            return static_cast<isize>(FileError::MINIOS_FS_ERROR_AGAIN_CODE);
+        }
     }
     if (skip >= tasks.count) {
         return 0;
     }
+    sort_visible_ids(tasks.ids, tasks.count);
     const auto available = tasks.count - skip;
     const auto n = max_entries < available ? max_entries : available;
     for (usize i = 0; i < n; ++i) {
         memset(&out[i], 0, sizeof(out[i]));
-        const auto tid = tasks.tids[skip + i];
+        const auto tid = tasks.ids[skip + i];
         (void)format_pid_name(out[i].name, tid);
-        out[i].ino = 7000 + tid;
+        out[i].ino = (group_member ? MINIOS_FS_PROCFS_TID_INO_BASE : MINIOS_FS_PROCFS_PID_INO_BASE) + tid;
         out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
         out[i].size = 0;
     }
     return static_cast<isize>(n);
+}
+
+isize proc_task_readdir(Inode* dir, DirEntryInfo* out, usize max_entries, usize skip) {
+    const auto owner = task_directory_owner(dir);
+    return owner ? visible_id_entries(owner, out, max_entries, skip) : 0;
 }
 
 const InodeOps MINIOS_FS_PROCFS_TASK_DIR_INODE_OPS = {
@@ -3192,38 +3228,27 @@ isize proc_readdir(Inode*, DirEntryInfo* out, usize max_entries, usize skip) {
     const char* const names[MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT] = {
         "meminfo",     "stat",  "mounts",        "vmstat", "cgroups", "uptime", "version",
         "filesystems", "locks", "seccomp_audit", "sys",    "net",     "self"};
-    ProcPidList pids{};
-    const auto* const viewer = sched::current();
-    pids.pid_ns = viewer ? viewer->pid_ns : nullptr;
-    sched::for_each_task(collect_proc_pid, &pids);
-    const auto total = MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT + pids.count;
-    if (skip >= total) {
-        return 0;
+    constexpr u64 MINIOS_FS_PROCFS_STATIC_INO_BASE = 100;
+    constexpr usize MINIOS_FS_PROCFS_STATIC_DIR_COUNT = 3;
+    constexpr auto MINIOS_FS_PROCFS_FIRST_STATIC_DIR =
+        MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT - MINIOS_FS_PROCFS_STATIC_DIR_COUNT;
+    usize written = 0;
+    while (skip < MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT && written < max_entries) {
+        auto& item = out[written];
+        memset(&item, 0, sizeof(item));
+        memcpy(item.name, names[skip], strlen(names[skip]) + 1);
+        item.ino = MINIOS_FS_PROCFS_STATIC_INO_BASE + skip;
+        item.type = skip >= MINIOS_FS_PROCFS_FIRST_STATIC_DIR ? InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE
+                                                              : InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
+        ++written;
+        ++skip;
     }
-    const auto available = total - skip;
-    const auto n = max_entries < available ? max_entries : available;
-    for (usize i = 0; i < n; ++i) {
-        memset(&out[i], 0, sizeof(out[i]));
-        const auto index = skip + i;
-        if (index < MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT) {
-            const auto* const name = names[index];
-            memcpy(out[i].name, name, strlen(name) + 1);
-            out[i].ino = 100 + index;
-            const bool directory = strcmp(name, "self") == 0 || strcmp(name, "sys") == 0 || strcmp(name, "net") == 0;
-            if (directory) {
-                out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
-            } else {
-                out[i].type = InodeType::MINIOS_FS_INODE_REGULAR_TYPE;
-            }
-        } else {
-            const auto pid = pids.pids[index - MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT];
-            (void)format_pid_name(out[i].name, pid);
-            out[i].ino = 1000 + pid;
-            out[i].type = InodeType::MINIOS_FS_INODE_DIRECTORY_TYPE;
-        }
-        out[i].size = 0;
+    if (written == max_entries) {
+        return static_cast<isize>(written);
     }
-    return n;
+    const auto count =
+        visible_id_entries(0, out + written, max_entries - written, skip - MINIOS_FS_PROCFS_STATIC_ENTRY_COUNT);
+    return count < 0 ? count : static_cast<isize>(written) + count;
 }
 
 const InodeOps MINIOS_FS_PROCFS_DIR_INODE_OPS = {

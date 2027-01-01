@@ -8009,7 +8009,8 @@ int32_t procinfo_child() {
     return 0;
 }
 
-bool directory_has_entry(const char* path, const char* wanted, decltype(dirent::d_type) expected_type = DT_UNKNOWN) {
+bool directory_entry_matches(const char* path, const char* wanted, decltype(dirent::d_type) expected_type,
+                             bool expect_present) {
     const auto fd = open(path, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         return false;
@@ -8017,8 +8018,12 @@ bool directory_has_entry(const char* path, const char* wanted, decltype(dirent::
     char buffer[2048]{};
     for (;;) {
         const auto bytes = syscall(SYS_getdents64, fd, buffer, sizeof(buffer));
+        if (bytes < 0 && errno == EINTR) {
+            continue;
+        }
         if (bytes <= 0) {
-            break;
+            close(fd);
+            return !bytes && !expect_present;
         }
         size_t offset = 0;
         while (offset + 19 <= static_cast<size_t>(bytes)) {
@@ -8038,17 +8043,27 @@ bool directory_has_entry(const char* path, const char* wanted, decltype(dirent::
             while (name_len < max_name && name[name_len]) {
                 ++name_len;
             }
+            if (name_len == max_name) {
+                close(fd);
+                return false;
+            }
             if (name_len == strlen(wanted) && memcmp(name, wanted, name_len) == 0) {
                 constexpr auto MINIOS_LAB_FS_DIRENT_TYPE_OFFSET = 18;
                 const auto type = entry[MINIOS_LAB_FS_DIRENT_TYPE_OFFSET];
                 close(fd);
-                return expected_type == DT_UNKNOWN || expected_type == type;
+                return expect_present && (expected_type == DT_UNKNOWN || expected_type == type);
             }
             offset += records;
         }
+        if (offset != static_cast<decltype(sizeof(buffer))>(bytes)) {
+            close(fd);
+            return false;
+        }
     }
-    close(fd);
-    return false;
+}
+
+bool directory_has_entry(const char* path, const char* wanted, decltype(dirent::d_type) expected_type = DT_UNKNOWN) {
+    return directory_entry_matches(path, wanted, expected_type, true);
 }
 
 bool maps_line_contains(const char* maps, const char* prefix, const char* needle) {
@@ -11063,18 +11078,90 @@ bool locks_text_has(const char* text, uint64_t expected_pid, uint64_t expected_i
 
 struct LabProcTaskContext {
     int32_t release_fd;
-    volatile int32_t tid;
+    int32_t ready_fd;
 };
 
 void* lab_proc_task_worker(void* raw) {
     auto* const context = static_cast<LabProcTaskContext*>(raw);
-    context->tid = static_cast<int32_t>(syscall(SYS_gettid));
+    const auto tid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (!write_all_fd(context->ready_fd, &tid, sizeof(tid))) {
+        return nullptr;
+    }
     char byte = 0;
     ssize_t result = 0;
     do {
         result = read(context->release_fd, &byte, 1);
     } while (result < 0 && errno == EINTR);
     return nullptr;
+}
+
+bool wide_task_directory() {
+    constexpr auto MINIOS_LAB_FS_TASK_DIRECTORY_WORKERS = 128;
+    constexpr auto MINIOS_LAB_FS_TASK_DIRECTORY_NAME_BYTES = 16;
+    constexpr auto MINIOS_LAB_FS_TASK_DIRECTORY_PIPE_ENDS = 2;
+    constexpr char MINIOS_LAB_FS_TASK_DIRECTORY_ROOT[] = "/proc";
+    constexpr char MINIOS_LAB_FS_TASK_DIRECTORY_MEMBERS[] = "/proc/self/task";
+    decltype(LabProcTaskContext::ready_fd) ready[MINIOS_LAB_FS_TASK_DIRECTORY_PIPE_ENDS]{};
+    decltype(LabProcTaskContext::release_fd) release[MINIOS_LAB_FS_TASK_DIRECTORY_PIPE_ENDS]{};
+    if (pipe(ready) != 0) {
+        return false;
+    }
+    if (pipe(release) != 0) {
+        close(ready[0]);
+        close(ready[1]);
+        return false;
+    }
+    LabProcTaskContext context{release[0], ready[1]};
+    pthread_t workers[MINIOS_LAB_FS_TASK_DIRECTORY_WORKERS]{};
+    auto created = 0;
+    pid_t last = 0;
+    bool ok = true;
+    while (created < MINIOS_LAB_FS_TASK_DIRECTORY_WORKERS) {
+        if (pthread_create(&workers[created], nullptr, lab_proc_task_worker, &context) != 0) {
+            ok = false;
+            break;
+        }
+        ++created;
+        if (!read_exact_fd(ready[0], &last, sizeof(last))) {
+            ok = false;
+            break;
+        }
+    }
+    char name[MINIOS_LAB_FS_TASK_DIRECTORY_NAME_BYTES]{};
+    if (ok) {
+        ok = last > 0 && format_decimal(name, sizeof(name), last);
+    }
+    if (ok) {
+        ok = directory_has_entry(MINIOS_LAB_FS_TASK_DIRECTORY_MEMBERS, name, DT_DIR);
+    }
+    if (ok) {
+        ok = directory_entry_matches(MINIOS_LAB_FS_TASK_DIRECTORY_ROOT, name, DT_UNKNOWN, false);
+    }
+    if (ok) {
+        constexpr auto MINIOS_LAB_FS_TASK_STATUS_PATH_BYTES = 64;
+        constexpr auto MINIOS_LAB_FS_TASK_STATUS_TEXT_BYTES = 512;
+        constexpr char MINIOS_LAB_FS_TASK_STATUS_TGID[] = "Tgid:";
+        char path[MINIOS_LAB_FS_TASK_STATUS_PATH_BYTES]{};
+        char text[MINIOS_LAB_FS_TASK_STATUS_TEXT_BYTES]{};
+        auto length = sizeof(text);
+        ok = format_pid_status_path(path, sizeof(path), last);
+        if (ok) {
+            ok = read_status_text(path, text, sizeof(text), length);
+        }
+        if (ok) {
+            ok = status_number_equals(text, MINIOS_LAB_FS_TASK_STATUS_TGID, getpid());
+        }
+    }
+    close(release[1]);
+    for (auto i = 0; i < created; ++i) {
+        if (pthread_join(workers[i], nullptr) != 0) {
+            ok = false;
+        }
+    }
+    close(ready[0]);
+    close(ready[1]);
+    close(release[0]);
+    return ok;
 }
 
 int32_t procinfo_task_directory_checks() {
@@ -11086,7 +11173,7 @@ int32_t procinfo_task_directory_checks() {
     if (pipe(ready) != 0 || pipe(release) != 0) {
         return 2;
     }
-    LabProcTaskContext context{release[0], 0};
+    LabProcTaskContext context{release[0], ready[1]};
     pthread_t worker{};
     if (pthread_create(&worker, nullptr, lab_proc_task_worker, &context) != 0) {
         close(ready[0]);
@@ -11096,11 +11183,10 @@ int32_t procinfo_task_directory_checks() {
         return 3;
     }
     constexpr uint32_t MINIOS_LAB_FS_PROC_TASK_WAIT_LIMIT = 1000000U;
-    for (uint32_t attempt = 0; attempt < MINIOS_LAB_FS_PROC_TASK_WAIT_LIMIT && context.tid == 0; ++attempt) {
-        sched_yield();
-    }
-    const auto tid = static_cast<uint32_t>(context.tid);
-    if (!tid) {
+    pid_t worker_id = 0;
+    const auto published = read_exact_fd(ready[0], &worker_id, sizeof(worker_id));
+    const auto tid = static_cast<uint32_t>(worker_id);
+    if (!published || !tid) {
         close(release[1]);
         (void)pthread_join(worker, nullptr);
         close(ready[0]);
@@ -11258,6 +11344,10 @@ int32_t procinfo_task_directory_checks() {
     }
     if (!removed) {
         return 21;
+    }
+    if (!wide_task_directory()) {
+        constexpr auto MINIOS_LAB_FS_TASK_DIRECTORY_ERROR = 22;
+        return MINIOS_LAB_FS_TASK_DIRECTORY_ERROR;
     }
     return 0;
 }

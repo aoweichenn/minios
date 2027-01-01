@@ -7270,6 +7270,11 @@ FileError snapshot_directory(File& file) {
             return FileError::MINIOS_FS_ERROR_MEMORY_CODE;
         }
         const auto count = dir->iops->readdir(dir, entries, capacity, 0);
+        if (count == static_cast<isize>(FileError::MINIOS_FS_ERROR_MEMORY_CODE) ||
+            count == static_cast<isize>(FileError::MINIOS_FS_ERROR_AGAIN_CODE)) {
+            delete[] entries;
+            return static_cast<FileError>(count);
+        }
         if (count < 0 || static_cast<usize>(count) > capacity) {
             delete[] entries;
             return FileError::MINIOS_FS_ERROR_IO_CODE;
